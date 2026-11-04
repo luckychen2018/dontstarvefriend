@@ -164,6 +164,8 @@ class Console:
             import threading
 
             self.http_srv = ThreadingHTTPServer(("127.0.0.1", port), serve.Handler)
+            # 把自己注册给 serve：REST 端点才能反过来控制「开始/暂停 AI」。
+            serve.set_controller(self)
             threading.Thread(target=self.http_srv.serve_forever, daemon=True).start()
             self.log(f"观测服务已就绪：http://127.0.0.1:{port}/", "ok")
         except OSError as e:
