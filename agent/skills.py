@@ -20,7 +20,7 @@ from pathlib import Path
 import knowledge
 import recipes
 from world import World, dist
-from worldmap import WorldMap
+from worldmap import REVEAL, WorldMap
 
 SKILLS: dict[str, object] = {}
 
@@ -28,6 +28,10 @@ SKILLS: dict[str, object] = {}
 # explored/resource 记忆，角色就"忘了自己探过哪"、从头扫——落盘后重启也能接着扫。
 ROOT = Path(__file__).resolve().parent.parent
 WORLDMAP_STATE = ROOT / "logs" / "worldmap_state.json"
+
+# 往返扫描的单列长度（段数）：扫满这么多段（×leg≈14 格 ≈ 84 格）就折返横移。
+# 太长会扫到海（转沿海绕，横移失效）；太短则频繁折返、覆盖慢。
+SCAN_LEN = 6
 
 
 def skill(fn):
@@ -74,6 +78,22 @@ class Ctx:
         # 上一段走的朝向。挑方向时给它加权，让连续几段大致同向，
         # 而不是每四秒重摇一次、走出锯齿线在原地打转。
         self.last_heading: float | None = None
+        # 往返扫描（割草机式覆盖）：内陆探索不再"原路折返"，而是持续扫一列、
+        # 到头横移一列、反向再扫，把整片区域铺满。没有它，角色每次都是一条
+        # 直线穿到海边再绕一圈，地图中间的大片内陆永远扫不到。
+        # scan_dir = 扫描方向；scan_shift = 横移方向（垂直扫描轴）；横移步长 =
+        # 2×视野宽，保证相邻两列扫描带不露缝（视野半径 20，两列中心距 40）。
+        self.scan_dir: float | None = None
+        # 横移的**绝对方向**（世界坐标里的固定角度，如"北"）。第一次折返时定，
+        # 之后固定不变——保证 Z 字形往同一侧推进。不能存"相对扫描轴的侧向"
+        # （+1/-1），因为扫描轴每次折返都反转，相对侧向会跟着翻，横移就
+        # 变成"北、南、北、南"来回，覆盖退化成一条线。
+        self.scan_shift: float | None = None
+        self.scan_shift_remain = 0.0
+        # 当前扫描列已走的段数。扫满 SCAN_LEN 段就折返横移——光靠"前方已探"
+        # 触发折返不够：单一大陆上角色扫到头是海（撞墙转沿海绕），内陆
+        # "前方已探"很少发生，扫满一定长度主动折返才能铺开成"面"。
+        self.scan_legs = 0
         # 世界地图记忆：哪片区域有什么资源、哪些采空了。这是
         # "缺石头去矿区、缺树枝去树林"的基础——没有它，AI 只会走到哪采到哪。
         self.map = WorldMap()
@@ -461,12 +481,53 @@ def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
             ctx.coast_walk = None
             ctx.coast_start = None
             ctx.coast_dist = 0.0
+        ctx.scan_dir = None  # 卡死打乱了扫描轴，重新选
+        ctx.scan_shift = None
         ang = math.atan2(hz - pz, hx - px)
         return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
 
-    if away > 90 and not coastal:
-        ang = math.atan2(hz - pz, hx - px)
-        return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
+    # 往返扫描（割草机式全覆盖）：内陆探索的主策略。角色持续朝 scan_dir 扫，
+    # 扫满 SCAN_LEN 段（或前方已探）就掉头、横移一列（2×视野宽）、反向再扫。
+    # 这取代了旧的 "away>90 原路返回 home"——原路返回只会反复扫同一条直线，
+    # 覆盖面积是一条带，而不是一个面。这是"往没视野的地方走"的关键。
+    if not coastal:
+        if ctx.scan_dir is None:
+            # 还没开始扫：选"前方最空"的方向作为扫描轴
+            best_a, best_f = 0.0, -1.0
+            for i in range(8):
+                a = i * math.pi / 4
+                f = ctx.map.freshness(px, pz, a)
+                if f > best_f:
+                    best_a, best_f = a, f
+            ctx.scan_dir = best_a
+            ctx.scan_legs = 0
+        # 横移阶段：沿垂直方向走完剩余横移距离，再进入下一列扫描
+        if ctx.scan_shift_remain > 0 and ctx.scan_shift is not None:
+            step = min(leg, ctx.scan_shift_remain)
+            ctx.scan_shift_remain -= step
+            ctx.last_heading = ctx.scan_shift
+            return (px + math.cos(ctx.scan_shift) * step,
+                    pz + math.sin(ctx.scan_shift) * step)
+        # 扫描阶段：前方还有空白、且这一列没扫满，就继续扫
+        ctx.scan_legs += 1
+        if ctx.map.freshness(px, pz, ctx.scan_dir) > 0.1 and ctx.scan_legs < SCAN_LEN:
+            ctx.last_heading = ctx.scan_dir
+            return (px + math.cos(ctx.scan_dir) * leg,
+                    pz + math.sin(ctx.scan_dir) * leg)
+        # 这一列扫到头了：掉头 + 横移一列（横移步长 = 2×视野宽，不漏缝）
+        ctx.scan_dir = (ctx.scan_dir + math.pi) % (2 * math.pi)
+        ctx.scan_legs = 0
+        if ctx.scan_shift is None:
+            # 第一次折返：确定横移的绝对方向（更空的一侧），之后固定不变。
+            f1 = ctx.map.freshness(px, pz, ctx.scan_dir + math.pi / 2)
+            f2 = ctx.map.freshness(px, pz, ctx.scan_dir - math.pi / 2)
+            ctx.scan_shift = ctx.scan_dir + (math.pi / 2 if f1 >= f2 else -math.pi / 2)
+        ctx.scan_shift_remain = REVEAL * 2
+        step = min(leg, ctx.scan_shift_remain)
+        ctx.scan_shift_remain -= step
+        ctx.last_heading = ctx.scan_shift
+        return (px + math.cos(ctx.scan_shift) * step,
+                pz + math.sin(ctx.scan_shift) * step)
 
     angles = [i * math.pi / 6 for i in range(12)]
     random.shuffle(angles)
@@ -478,7 +539,7 @@ def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
         # 全局覆盖："这个方向前方探过没"。没探过的区块越多越值得去——这是
         # "把全图扫开"的根。之前只有 novelty（离最近走过的点远），没有全局
         # 覆盖概念，所以角色只躲开刚走的路、却不去找空白区，看起来就是瞎走。
-        freshness = ctx.map.freshness(px, pz, ang, leg)
+        freshness = ctx.map.freshness(px, pz, ang)
 
         density = 0
         for e in w.entities:
@@ -503,7 +564,7 @@ def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
         # 与海岸垂直的切线方向加分，贴着海岸线绕图。
         coast_avoid = ctx.map.coast_avoid(ang)
         coast_parallel = ctx.map.coast_parallel(ang)
-        score = (novelty + freshness * 10.0 + density * 2.5 + home_pull - back_track * 30
+        score = (novelty + freshness * 14.0 + density * 2.5 + home_pull - back_track * 30
                  - blocked * 8 - coast_avoid * 12.0 + coast_parallel * 6.0)
         # 刚逃开的方向别再回去。扣分而不是禁止：被逼到死角时仍可走，
         # 但只要有别的选择就选别的。
@@ -608,6 +669,11 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
                 ctx.coast_start = (px, pz)
                 ctx.coast_dist = 0.0
             ctx.coast_walk = ang - math.pi / 2
+            # 撞海打断了往返扫描的扫描轴：沿海绕结束后重新选方向，而不是
+            # 还朝老方向（很可能又指向海）扫。
+            ctx.scan_dir = None
+            ctx.scan_legs = 0
+            ctx.scan_shift = None
         # 路过就伸手。不采的话，走一小时背包还是 0/15——
         # 旧版这里只捡"地上的和能吃的"，三棵 sapling 就在 5 格外也不碰。
         # 饿的时候（饱食 <50%）更要积极：采食物植物 + 多捡掉落物——

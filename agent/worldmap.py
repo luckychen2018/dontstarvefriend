@@ -29,6 +29,12 @@ def _cell(x: float, z: float) -> tuple[int, int]:
 # 地图 300×300 格也就 37×37≈1400 个区块，set 存得下、查询是 O(1)。
 BLOCK = 8
 
+# 视野揭示半径（世界格）：玩家周围这个范围内的地图都算"看过了"。
+# 取值与 mod 的实体采样半径 RADIUS=20 一致——mod 每 0.4 秒采样玩家周围
+# 20 格内的实体，说明 20 格内的东西我们都"看得见"，20 格之外才是
+# "没视野的未知区"。这是"有没有视野"的准确模型。
+REVEAL = 20
+
 
 def _block(x: float, z: float) -> tuple[int, int]:
     return (int(x) // BLOCK, int(z) // BLOCK)
@@ -66,7 +72,19 @@ class WorldMap:
         except Exception:  # noqa: BLE001
             return
         self.visited.add(_cell(px, pz))
-        self.explored.add(_block(px, pz))
+        # 视野圆覆盖：玩家周围 REVEAL 格内的区块都算"看过了"，不只是脚下
+        # 那一个。之前只标站立点所在的 8×8 区块，严重低估了"已揭示"——
+        # 玩家走过的路径两侧其实都看到了，却没被标记，于是 freshness 把
+        # "其实看过的地方"误判成"没去过"，探索方向就糊了。视野圆才是
+        # "有没有视野"的正确记录。
+        r = math.ceil(REVEAL / BLOCK)
+        bx0, bz0 = _block(px, pz)
+        for bx in range(bx0 - r, bx0 + r + 1):
+            for bz in range(bz0 - r, bz0 + r + 1):
+                cx = bx * BLOCK + BLOCK / 2.0
+                cz = bz * BLOCK + BLOCK / 2.0
+                if math.hypot(cx - px, cz - pz) <= REVEAL + BLOCK * 0.7:
+                    self.explored.add((bx, bz))
         for e in w.entities:
             prod = e.get("product")
             if not prod:
@@ -122,21 +140,21 @@ class WorldMap:
                 n += 1
         return n
 
-    def freshness(self, px: float, pz: float, ang: float, leg: float) -> float:
-        """该方向 leg 距离处的"未探索度"：0 = 已探过，1 = 全新。
+    def freshness(self, px: float, pz: float, ang: float) -> float:
+        """该方向的"未探索度"：0 = 前方都已探明，1 = 前方是大片没视野的空白。
 
-        沿方向取 3 个采样点（0.5/1.0/1.5 倍 leg），看每个点所在的区块有没有
-        被 explore 过；没探过记一分。这是"往没去过的地方走、把全图扫开"的
-        全局依据——之前的 _heading 只比"离最近走过的点远"，没有这个全局覆盖
-        概念，所以角色看起来是瞎走。
+        采样点取在视野半径（REVEAL=20）之外——20 格内刚被 observe 标成
+        explored，测不出"前方空白"。要看 24/40/56 格处是不是还没探过，
+        那才是"没视野、该去的地方"。
 
-        只查采样点所在区块本身，不查 3×3 邻域：邻域会把斜向的"探过"也算进来，
-        朝北走却因为东边探过而被判成"半探过"，方向就糊了。
+        之前采样 0.5/1.0/1.5 倍 leg（约 7/14/21 格），几乎全落在视野圆内、
+        都算"探过"，于是 freshness 处处为 0，选方向就退化成"离刚走过的点
+        远一点"，而不是"往没视野的空白推"。这就是"不往没视野的地方走"的根。
         """
         fresh = 0
-        for frac in (0.5, 1.0, 1.5):
-            x = px + math.cos(ang) * leg * frac
-            z = pz + math.sin(ang) * leg * frac
+        for d in (24.0, 40.0, 56.0):
+            x = px + math.cos(ang) * d
+            z = pz + math.sin(ang) * d
             if _block(x, z) not in self.explored:
                 fresh += 1
         return fresh / 3.0
