@@ -60,6 +60,12 @@ class Ctx:
         # 打分避让走不出来——达到阈值就强制回撤内陆（朝 home），
         # 而不是继续往边角里钻。"看不到边角"的根子就是缺这一手。
         self.stuck_streak = 0
+        # 沿海绕圈（探索主策略）：撞到海后，贴海岸走一整圈，摸清大陆轮廓。
+        # coast_walk = 沿海走的切线方向（弧度）；coast_start = 开始绕圈的位置，
+        # 走回它附近 = 一圈闭合；coast_dist = 累计绕行距离（走够远才可能闭合）。
+        self.coast_walk: float | None = None
+        self.coast_start: tuple[float, float] | None = None
+        self.coast_dist = 0.0
         # 刚逃离的危险方位。逃开不等于安全：探索挑方向时如果又朝那边走，
         # 就是"跑一段、被追上、再跑一段"——血就是这么一格一格磨掉的。
         # 用"还剩几段路"计数而不是时间戳，离线模拟里时钟不走。
@@ -422,13 +428,19 @@ def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
     hx, hz = ctx.home
     away = math.hypot(px - hx, pz - hz)
 
+    # 沿海绕圈时，离家远 / 连续撞墙都是正常的——绕大陆一整圈本来就要走远、
+    # 海岸拐弯本来就会撞墙（每撞一次更新切线方向继续绕）。这两条"回撤内陆"
+    # 的限制只在内陆扫图时生效，否则角色沿海走远一点就被拉回去，永远绕不完
+    # 一圈（模拟实测：沿海往东 98 格就触发了 away>90 回头，绕行被打断）。
+    coastal = ctx.coast_walk is not None
+
     # 连续撞墙太多次 = 困在海岸边角/死角，四面八方都是海。别再按 novelty
     # 打分往边角里钻，直接朝 home（内陆）回撤，走出去再重新探。
-    if ctx.stuck_streak >= 3:
+    if ctx.stuck_streak >= 3 and not coastal:
         ang = math.atan2(hz - pz, hx - px)
         return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
 
-    if away > 90:
+    if away > 90 and not coastal:
         ang = math.atan2(hz - pz, hx - px)
         return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
 
@@ -487,6 +499,16 @@ def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
                 score += 12.0
             elif diff < 0.9:
                 score += 4.0
+        # 沿海绕圈（探索主策略）：撞海后贴海岸走一整圈，摸清大陆拓扑轮廓。
+        # 切线方向给最高红利，压过动量（+12）和 freshness（+10），让角色
+        # 贴着海岸线绕，而不是被"往没探过的内陆钻"拉走。这是真人开图第一步：
+        # 先沿海绕一圈，知道地图大概多大、什么形状，再进内陆扫。
+        if ctx.coast_walk is not None:
+            diff = abs((ang - ctx.coast_walk + math.pi) % (2 * math.pi) - math.pi)
+            if diff < 0.3:
+                score += 16.0
+            elif diff < 0.9:
+                score += 6.0
         if score > best_score:
             best, best_score = (tx, tz), score
     ctx.last_heading = math.atan2(best[1] - pz, best[0] - px)
@@ -525,6 +547,14 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
             # 而忘掉——这是和旧版的本质区别：旧版撞完海转头就忘。
             ctx.blocked.clear()
             ctx.stuck_streak = 0
+            # 沿海绕：累计绕行距离；绕回起点（走了足够远 + 回到起点附近）
+            # 就是一圈走完了，转内陆扫，别一直贴着海岸空转。
+            if ctx.coast_walk is not None and ctx.coast_start is not None:
+                ctx.coast_dist += leg_dist
+                if ctx.coast_dist > 150 and dist(w.pos, ctx.coast_start) < 20:
+                    ctx.coast_walk = None
+                    ctx.coast_start = None
+                    ctx.coast_dist = 0.0
         else:
             reason = detail
             px, pz = w.pos
@@ -533,12 +563,17 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
             ctx.blocked.append(ang)
             ctx.blocked = ctx.blocked[-6:]
             # 撞墙 ≈ 海。记进持久地图，_heading 会据此：朝海方向扣分、
-            # 沿海切线方向加分。连续撞墙（stuck_streak）达到阈值就回撤内陆，
-            # 不继续往海岸凹角里钻。
+            # 沿海切线方向加分。连续撞墙（stuck_streak）达到阈值就回撤内陆。
             ctx.map.record_coast(ang)
             ctx.stuck_streak += 1
-            # 不 break：撞墙后下一段会自动选"沿海切线"方向绕过去，而不是
-            # 撞一下就放弃探索。真卡死在死角时，stuck_streak 会触发回撤。
+            # 主动沿海绕：撞到海就贴海岸走（逆时针、海在右侧），摸清大陆轮廓。
+            # 这是探索主策略——先沿海绕一整圈，知道地图大概多大、什么形状，
+            # 再进内陆扫。每次撞海都更新切线方向（海岸拐弯时切线跟着拐），
+            # 起点只在第一次撞海时记，走回它附近 = 一圈闭合。
+            if ctx.coast_start is None:
+                ctx.coast_start = (px, pz)
+                ctx.coast_dist = 0.0
+            ctx.coast_walk = ang - math.pi / 2
         # 路过就伸手。不采的话，走一小时背包还是 0/15——
         # 旧版这里只捡"地上的和能吃的"，三棵 sapling 就在 5 格外也不碰。
         # 饿的时候（饱食 <50%）更要积极：采食物植物 + 多捡掉落物——
