@@ -621,11 +621,14 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
     return True, f"走了 {done}/{legs} 段，现在 {w.brief() if w else '?'}"
 
 
-def _harvest_passing(ctx: Ctx, limit: int = 1, within: float = 7.0) -> int:
+def _harvest_passing(ctx: Ctx, limit: int = 1, within: float = 4.0) -> int:
     """走路顺手采。真人不会空手走过一棵树枝苗。
 
     只采一两种、限次数：N 段路不该变成一场采集作业，但一路什么都
     不碰就完全学不到东西——没树枝没草，火把和营火永远凑不齐。
+    半径从 7 收到 4：gather 的 BufferedAction 会自动走向目标，7 格内
+    有个植物在探索方向反面时，角色会"走一段→折返去采→再折返继续"，
+    这就是用户看到的"去捡东西走一半又折返"。脚下 4 格内的才顺手采。
     """
     w = ctx.refresh()
     if not w or w.is_full:
@@ -700,8 +703,10 @@ def _pickup_nearby(ctx: Ctx, limit: int = 3, food: bool = True) -> None:
     if len(w.inventory) > 12:
         return
 
-    # 掉落物：距离阈值放宽到 22（seeds 常在 15~20 格外，14 格会漏掉救命粮——
-    # 真机饿到 26% 时 seeds 就在 15.68 格，差 1.68 格没捡）。
+    # 掉落物距离阈值：饿时（food=True）放宽到 22（seeds 常在 15~20 格外，
+    # 14 格会漏掉救命粮）；不饿时收到 6（只捡脚下，避免 BufferedAction
+    # 自动走远折返——用户看到的"去捡东西走一半折返"）。
+    max_dist = 22 if food else 6
     # 排序：食物掉落物 > 工具原料（燧石/石头/金块/原木）> 其他杂料，距离次之。
     # 燧石是斧头/镐子的原料、石头是火坑的原料，缺了科技和建家链就断，
     # 不能排在杂料后面。
@@ -715,14 +720,14 @@ def _pickup_nearby(ctx: Ctx, limit: int = 3, food: bool = True) -> None:
     for e in dropped:
         if picked >= limit:
             break
-        if float(e.get("dist") or 99) > 22:
+        if float(e.get("dist") or 99) > max_dist:
             continue
         name = str(e.get("prefab"))
         if name in ("poop", "guano", "rot", "spoiled_food", "ash"):
             continue
         if w.count(name) >= 20:   # 那一堆已经满了，捡不进来
             continue
-        if ctx.act("pickup", kind=name, radius=8, wait=1.2)[0]:
+        if ctx.act("pickup", kind=name, radius=int(max_dist), wait=1.2)[0]:
             picked += 1
 
 
@@ -1028,9 +1033,10 @@ def craft(ctx: Ctx, name: str = "axe", count: int = 1) -> tuple[bool, str]:
         if made:
             # 工具造出来就立刻拿手上：不装备的话，下一步"砍树"前置条件
             # 还是不满足，会再绕一圈回来。
-            # 火把例外：白天举着就是干烧 75 秒耐久，等天黑再举。
+            # 火把例外：黄昏天还没黑、不会掉血，举着就是干烧 75 秒耐久。
+            # 用户点破"火把黄昏就点了"——只在真正的夜晚（night）才点火把。
             want_equip = name in ("axe", "pickaxe") or (
-                name == "torch" and (w2.is_dusk or w2.is_night))
+                name == "torch" and w2.is_night)
             # 已经自动装备了就不用再 equip（再 equip 会在背包里找不到，白报错）。
             if want_equip and w2.equipped != name:
                 ctx.act("equip", name=name)
@@ -1053,11 +1059,12 @@ def ensure_light(ctx: Ctx) -> tuple[bool, str]:
     # 等它灭了再动手，中间那几个动作就是纯黑的。
     low = w.hand_fuel is not None and w.hand_fuel < 0.25
 
-    # 白天有太阳，举着火把纯属浪费：耐久一直在掉，而你根本用不到光。
-    # 所以白天只备不举——造出来的放包里，等天黑再换上手。
-    daytime = w.phase == "day"
+    # 白天/黄昏天都没黑、不会掉血，举火把纯属浪费耐久。
+    # 只有真正的夜晚（night）才需要光。用户点破"火把黄昏就点了"——
+    # 黄昏该干活/赶路，而不是烧着一根火把等天黑。
+    daytime = w.phase != "night"  # day 和 dusk 都不需要光
     if daytime and w.equipped == "torch" and not low:
-        return True, "白天有太阳，火把先留着"
+        return True, "天没黑，火把先留着"
 
     if w.equipped == "torch" and not low:
         return True, "手持火把"

@@ -174,12 +174,12 @@ class Drive:
         sd = max(0.0, 1.0 - w.sanity)      # 理智缺口
 
         # ---- 光：夜里没光 = 直接死，gain 拉满 ----
+        # 只有真正的夜晚（night）才需要点火把/生营火。黄昏天没黑、不会掉血，
+        # 用户点破"火把黄昏就点了"——黄昏不触发 ensure_light，留给干正事。
         if dark:
             out.append(Option("ensure_light", {}, 1.00, 0.1,
                               f"夜里没光（手 {w.equipped or '空'}，包 {w.count('torch')} 火把，"
                               f"草 {w.count('cutgrass')} 枝 {w.count('twigs')}）"))
-        elif dusk_dark and w.count("cutgrass") >= 2 and w.count("twigs") >= 2:
-            out.append(Option("ensure_light", {}, 0.45, 0.1, "先把火把备好，天黑就来不及了"))
 
         # ---- 威胁：打得过就打，打不过就跑 ----
         if threat is not None:
