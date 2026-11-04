@@ -4,6 +4,9 @@ refs/
 # 里面可能有 API key，不要提交
 config/llm.json
 
+# 运行时配置（面板勾选框的状态，每次勾选会变，不是源码）
+config/play.json
+
 # 运行时数据（频繁变化、跨局累积，不是源码）
 logs/
 experiments/
