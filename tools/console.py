@@ -121,6 +121,9 @@ class Console:
         # 不设限流的话，代码一旦坏了会"崩→自动拉起→再崩"无限循环。
         self._auto_restart_at = 0.0
         self._auto_restart_count = 0
+        # 内核重启中标志：杀进程是异步的（后台线程），期间再触发就跳过，
+        # 否则死亡时 watchdog + 热更新一起触发，会并发杀/起多个内核。
+        self._restarting = False
         # 外部内核查询的缓存（tasklist 不便宜，refresh 0.7 秒一轮）
         self._ext_check_at = 0.0
         self._ext_alive = False
@@ -221,28 +224,48 @@ class Console:
         return True
 
     def _restart_kernel(self) -> None:
-        was = (self.proc is not None and self.proc.poll() is None)
-        if was:
-            try:
-                self.proc.terminate()
-                self.proc.wait(timeout=5)
-            except Exception:  # noqa: BLE001
+        """重启内核。杀旧进程会阻塞（terminate/taskkill 可能卡几秒），必须放
+        后台线程——它在 refresh 循环（Tk 主线程）里被 watchdog / 热更新触发，
+        同步执行会卡死 UI，正是用户报的"死亡/取消勾选时面板卡死"。"""
+        if self._restarting:
+            return
+        self._restarting = True
+        threading.Thread(target=self._restart_kernel_bg, daemon=True).start()
+
+    def _restart_kernel_bg(self) -> None:
+        """后台：杀旧进程（可能阻塞），杀完回主线程 spawn + 记日志。"""
+        try:
+            was = (self.proc is not None and self.proc.poll() is None)
+            if was:
                 try:
-                    self.proc.kill()
+                    self.proc.terminate()
+                    self.proc.wait(timeout=5)
                 except Exception:  # noqa: BLE001
-                    pass
-        else:
-            ext = self._external_kernel()
-            if ext is not None:
-                subprocess.run(["taskkill", "/PID", str(ext), "/F"],
-                               capture_output=True, text=True,
-                               encoding="utf-8", errors="replace",
-                               creationflags=_NO_WINDOW)
-        self.proc = None
-        self.log_pos = 0
-        self._spawn_kernel()
-        if self.proc is not None:
-            self.log(f"内核已热重启（{self.agent_mode}，pid {self.proc.pid}）", "ok")
+                    try:
+                        self.proc.kill()
+                    except Exception:  # noqa: BLE001
+                        pass
+            else:
+                ext = self._external_kernel()
+                if ext is not None:
+                    subprocess.run(["taskkill", "/PID", str(ext), "/F"],
+                                   capture_output=True, text=True,
+                                   encoding="utf-8", errors="replace",
+                                   creationflags=_NO_WINDOW)
+            self.proc = None
+        finally:
+            self._restarting = False
+
+        def finish() -> None:
+            self.log_pos = 0
+            self._spawn_kernel()
+            if self.proc is not None:
+                self.log(f"内核已热重启（{self.agent_mode}，pid {self.proc.pid}）", "ok")
+
+        try:
+            self.root.after(0, finish)
+        except Exception:  # noqa: BLE001 - 面板已关，after 会抛
+            pass
 
     def _should_auto_restart(self) -> bool:
         """内核意外退出时，要不要自动拉起。三道闸防误拉/防死循环：
