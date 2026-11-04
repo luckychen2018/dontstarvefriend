@@ -197,8 +197,25 @@ class Drive:
             else:
                 out.append(Option("flee", {}, 0.45 + 0.45 * pd, 0.15, f"{name} 在附近"))
 
+        # ---- 食物储备：饱食掉到 60% 就主动补，别等饿到濒死才找 ----
+        # 用户点破"没提前准备食物"：之前不饿（饱食>80%）时一颗食物都不采，
+        # 等饿（<80%）才现找，来不及。60%~80% 是"储备"窗口，顺手囤食物。
+        if 0.60 <= w.hunger < 0.80 and w.food_total < 6:
+            near = self._visible_food(w)
+            if near is not None:
+                out.append(Option("gather", {"product": near[0], "target": 6},
+                                  0.42, 0.35,
+                                  f"饱食 {w.hunger:.0%}，顺手采 {near[0]} 囤着（食物 {w.food_total}）"))
+            elif w.nearest_huntable(14.0) is not None:
+                out.append(Option("hunt", {}, 0.42, 0.35, "有猎物，打点肉囤着"))
+
         # ---- 饥饿 ----
         if hd > 1.0 - self.FULL["hunger"]:
+            # 狩猎优先：打鸟得肉比采浆果划算（肉饱食高、能烤），而且这是
+            # 稳定肉来源——之前 attack 只打 hostile，饿死在知更鸟旁边也不动手。
+            if w.nearest_huntable(14.0) is not None:
+                out.append(Option("hunt", {}, 0.62 + 0.38 * hd, 0.35,
+                                  f"饱食 {w.hunger:.0%}，附近有猎物，打来吃"))
             if w.food_total >= 2:
                 out.append(Option("cook_and_eat", {"keep": 1}, 0.55 + 0.45 * hd, 0.15,
                                   f"饱食 {w.hunger:.0%}，先吃"))
@@ -406,8 +423,12 @@ class Drive:
             if self.tech_rank == 0:
                 out.append(Option("tech_up", {"rank": 1}, 0.62, 0.55,
                                   "还没有科技机器：背包、箱子、二本全挂在它后面"))
-            if self.tech_rank >= 1 and not self.base_built and w.day >= 2:
-                out.append(Option("build_base", {}, 0.42, 0.60,
+            # 火坑（firepit = 2木12石）无科技门槛（tech=NONE），不用等科技机器。
+            # 之前错误地挂在 tech_rank>=1 后面，逼角色先找金子造科技机器才能安家，
+            # 结果"没早点建家"——火坑是家的核心（永久光源、省火把），第 2 天就该立。
+            # 箱子（需科技）由 build_base 技能内部自行处理：没科技就只造火坑。
+            if not self.base_built and w.day >= 2:
+                out.append(Option("build_base", {}, 0.45, 0.60,
                                   "该有个落脚点了：火坑省火把，箱子省格子"))
 
         # ---- 背包：只要草和枝、不占手，黄昏也能做（有科技机器就行）----

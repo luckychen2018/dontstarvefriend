@@ -1282,6 +1282,41 @@ def rest(ctx: Ctx, secs: float = 24.0) -> tuple[bool, str]:
 
 
 @skill
+def hunt(ctx: Ctx, radius: float = 14.0, max_kills: int = 2) -> tuple[bool, str]:
+    """猎杀无害动物得肉（稳定食物来源）。
+
+    robin/crow/rabbit 掉 morsel（肉）。这地图常规食物（浆果/胡萝卜）稀少，
+    打鸟是最可靠的肉来源——之前 attack 只打 hostile，角色饿死在知更鸟旁边
+    也不会动手。mod 的 attack 加 hunt=1 参数后，才能打"无害可猎"目标。
+    """
+    killed = 0
+    for _ in range(10):
+        w = ctx.refresh()
+        if not w:
+            return False, "读不到状态"
+        if _torch_conflict(w):
+            return False, f"{_torch_conflict(w)}，先不打"
+        t = w.nearest_huntable(radius)
+        if t is None:
+            break
+        before = w.count("morsel")
+        ok, detail = ctx.act("attack", hunt=1, radius=radius, wait=2.0)
+        if not ok:
+            break
+        ctx.wait(0.6)
+        # 鸟/兔子死了掉肉，弯腰捡起来。
+        _pickup_nearby(ctx, limit=1, food=True)
+        w2 = ctx.refresh(force=True)
+        if w2 and w2.count("morsel") > before:
+            killed += 1
+        if killed >= max_kills:
+            break
+    if killed == 0:
+        return False, "没猎到（猎物跑了/没打中）"
+    return True, f"猎到 {killed} 只，得肉"
+
+
+@skill
 def fight(ctx: Ctx, radius: float = 10.0, retreat_at: float = 0.4) -> tuple[bool, str]:
     """打到附近的敌对目标消失为止；血掉到 retreat_at 就撤。
 

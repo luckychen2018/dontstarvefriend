@@ -232,6 +232,33 @@ class World:
             out.append(e)
         return out
 
+    def huntables(self, radius: float = 14.0) -> list[dict]:
+        """附近可以猎来吃的动物（无害、能打、打死掉肉）。
+
+        robin/crow/rabbit 掉 morsel（肉）。这是这地图最可靠的肉来源——
+        没有它，AI 饿死在知更鸟旁边也不会动手（attack 只打 hostile）。
+        判据与 threats() 正好互补：有 attack cap 且在无害白名单里。
+        """
+        HARMLESS = {
+            "robin", "crow", "rabbit", "bird", "mole", "puffin", "seagull",
+            "wobster", "butterfly",
+        }
+        out = []
+        for e in self.entities:
+            if "attack" not in (e.get("caps") or []):
+                continue
+            if str(e.get("prefab")) not in HARMLESS:
+                continue
+            if float(e.get("dist") or 99) > radius:
+                continue
+            out.append(e)
+        out.sort(key=lambda e: float(e.get("dist") or 99))
+        return out
+
+    def nearest_huntable(self, radius: float = 14.0) -> dict | None:
+        hs = self.huntables(radius)
+        return hs[0] if hs else None
+
     def hostile_speed(self, e: dict) -> float | None:
         """这只东西追得上我吗。
 

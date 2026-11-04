@@ -1272,14 +1272,23 @@ local function execute_command(c)
     elseif cmd == "attack" then
         -- 打最近的敌对目标。判定用"有 combat 组件 + hostile 标签"：
         -- 只看 combat 会把兔子和蝴蝶也算进来，AI 就会去砍兔子（浪费斧头耐久）。
+        -- hunt=1 时反过来：打"有 combat 但非 hostile"的无害猎物（robin/rabbit），
+        -- 这是稳定肉来源——没有它，AI 饿死在知更鸟旁边也不会动手。
         local radius = tonumber(c.radius) or 10
+        local hunt = c.hunt == 1 or c.hunt == "1" or c.hunt == true
         local target, dist = nearest(function(e)
             if e == player or e:HasTag("player") then return false end
             local h = e.components.health
             if h == nil or h:IsDead() then return false end
-            return e.components.combat ~= nil and e:HasTag("hostile")
+            if e.components.combat == nil then return false end
+            if hunt then
+                return not e:HasTag("hostile")
+            end
+            return e:HasTag("hostile")
         end, radius)
-        if target == nil then return false, "半径内没有敌对目标" end
+        if target == nil then
+            return false, hunt and "半径内没有可猎的动物" or "半径内没有敌对目标"
+        end
         perform(G.BufferedAction(player, target, G.ACTIONS.ATTACK))
         return true, string.format("攻击 %s（距离 %.1f，血 %s）",
             tostring(target.prefab), dist or -1,
