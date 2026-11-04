@@ -811,6 +811,9 @@ def _pickup_kind(ctx: Ctx, kind: str, max_dist: float = 12.0, budget: int = 10) 
         w = ctx.refresh()
         if not w or w.is_full:
             break
+        # 弯腰捡掉落物时角色同样站桩，是威胁贴脸空窗（与 mine 连挥同款，
+        # 第 7 次死亡 tallbird 就是在这一片捡金块时摸上来的）。捡之前先让位。
+        ctx.reflex(w)
         best, best_d = None, max_dist
         for e in w.dropped():
             if e.get("prefab") != kind:
@@ -876,6 +879,12 @@ def mine(ctx: Ctx, kind: str = "rocks", target: int = 4,
         for _ in range(18):
             ctx._sleep(0.6)
             w2 = ctx.refresh(force=True)
+            # 挖矿连挥的这十几秒角色站在矿边不动，是威胁贴脸的空窗——之前
+            # 这里只 refresh 不 reflex，tallbird（护巢型，金矿/冰矿区常有）
+            # 摸到脸上也不跑（第 7 次死亡：挖 rock_ice 时被 tallbird 打死）。
+            # 与 gather 第 7 死同款漏洞，补上让位，威胁在场立刻逃。
+            if w2:
+                ctx.reflex(w2)
             if w2 and w2.count(kind) > before:
                 break
         # 石头碎成一地要弯腰捡——专门捡 kind（金块/石头）捡干净，再顺手捡杂料。

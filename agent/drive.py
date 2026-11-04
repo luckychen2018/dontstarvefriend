@@ -168,8 +168,14 @@ class Drive:
         out: list[Option] = []
         dark = w.is_night and not self._lit(w)
         dusk_dark = w.is_dusk and not self._lit(w)
-        threats = w.threats(12.0)
-        threat = threats[0] if threats else None
+        # ---- 威胁：看广（感知 40 格）、动近（15 格内才反应）----
+        # 采样半径已扩到 60 格，威胁在 40 格内都能看见。但"跑/打"只在威胁
+        # 靠近到 15 格内才触发——远处的高脚鸟只是"知道它在哪"，它还没追过来，
+        # 不必现在就丢下手里的活。这是"看广、动近"在威胁上的体现：眼睛看得
+        # 远，动作只在眼前。
+        threats = w.threats(40.0)
+        near = [t for t in threats if float(t.get("dist") or 99) < 15.0]
+        threat = near[0] if near else None
         hd = max(0.0, 1.0 - w.hunger)      # 饥饿缺口
         pd = max(0.0, 1.0 - w.hp)          # 血量缺口
         sd = max(0.0, 1.0 - w.sanity)      # 理智缺口
@@ -190,7 +196,7 @@ class Drive:
             faster = spd is not None and spd >= self._my_speed()
             # 只在一对一、血够高时才硬拼。两只猎犬一起上，
             # 五下砍死一只的十秒里，另一只会把血磨掉一截——那不是勇敢，是算术不划算。
-            if (armed and w.hp >= 0.80 and len(threats) == 1
+            if (armed and w.hp >= 0.80 and len(near) == 1
                     and (faster or float(threat.get("dist") or 99) < 6)):
                 # 硬拼的前提：血够、有武器。赢了不但解围，还掉肉（补饥饿）。
                 out.append(Option("fight", {}, 0.55 + 0.35 * pd, 0.5,
@@ -505,6 +511,17 @@ class Drive:
                     o.cost += 1.5 + 1.5 * pd   # 低血时冒险代价陡增
                 elif o.skill == "cook_and_eat":
                     o.gain += 0.35 * pd        # 吃熟食能回血，血越空越要吃
+
+        # 饥饿濒死时，挖矿/砍树这类"为未来囤料"的动作要显著降权——它们不
+        # 解决眼前的饿，却把角色钉在矿边/树边挨饿、被护巢怪（tallbird）贴脸。
+        # 第 7 次死亡（tallbird）：饱食 19% 还在执着挖金矿（"金块稀有"），
+        # 而不是先觅食，最后饿着肚子死在矿区。饥饿越深，囤料越不值。
+        if w.hunger < 0.30:
+            hoard = {"mine", "chop", "tech_up", "build_base", "make_backpack"}
+            for o in out:
+                if o.skill in hoard:
+                    # 饱食 30%→0%，cost 从 0 线性涨到 2.5，把囤料压到觅食/吃之下
+                    o.cost += 2.5 * (0.30 - w.hunger) / 0.30
         return out
 
     # ------------------------------------------------------------------

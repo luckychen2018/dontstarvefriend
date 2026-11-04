@@ -15,7 +15,12 @@ local TAG = "[AIPROBE]"
 -- 20 不是 10 的翻倍炫技：Python 侧的威胁判断按“hound 10格/秒 × 采样滞后”
 -- 需要 ~18 格的提前量。感知只有 10 的话，上层一切“提前逃跑”都是空话——
 -- 看见它的时候它已经在脸上了。代价是 state.json 变大，实体截断在 30 个兜着。
-local RADIUS = 20
+-- 感知半径（看广）：像真人一样看得很远，威胁、资源在 60 格内都看得见。
+-- 之前是 20，等于只盯着眼前一小圈，高脚鸟/猎犬到了 20 格内才被看到，
+-- 远处的资源点、威胁全都不知道。
+local RADIUS = 60
+-- 操作半径（动近）：掉落物只捡近处的。捡木头/金块就捡最近几个，不跑远。
+local ACTION_RADIUS = 15
 local SAMPLE_INTERVAL = 2.0
 
 -- 引擎的 io.open 不是标准实现：带盘符的绝对路径一律返回 "invalid filepath"，
@@ -378,11 +383,21 @@ local function entity_detail(e)
 end
 
 local function collect_entities(px, pz)
-    local found = {}
+    -- "看广、动近"的分层采样：
+    --   生物（有 combat）→ 看远（60 格全记），威胁要提前感知
+    --   资源点（work/pick/harvest）→ 看远，缺料导航用
+    --   掉落物（dropped）→ 动近（15 格内才记），捡东西就近
+    --   其他 → 中等（30 格）
+    local creatures, resources, nearby = {}, {}, {}
     local ents = safe(function()
         return G.TheSim:FindEntities(px, 0, pz, RADIUS, nil, { "FX", "NOCLICK", "DECOR", "INLIMBO", "player" })
     end, nil)
-    if ents == nil then return found end
+    if ents == nil then return {} end
+
+    local function has(caps, want)
+        for _, c in ipairs(caps) do if c == want then return true end end
+        return false
+    end
 
     for _, e in ipairs(ents) do
         if e ~= nil and e:IsValid() and e ~= player then
@@ -392,23 +407,50 @@ local function collect_entities(px, pz)
                 local dist = math.sqrt(dx * dx + dz * dz)
                 local caps = entity_capabilities(e)
                 if #caps > 0 then
-                    table.insert(found, {
+                    local detail = entity_detail(e)
+                    local rec = {
                         prefab = e.prefab or "?",
                         dist = dist,
                         x = pos[1],
                         z = pos[3],
                         caps = caps,
-                        detail = entity_detail(e),
-                    })
+                        detail = detail,
+                    }
+                    if has(caps, "attack") then
+                        table.insert(creatures, rec)
+                    elseif detail.dropped then
+                        if dist <= ACTION_RADIUS then table.insert(nearby, rec) end
+                    elseif has(caps, "work") or has(caps, "pick") or has(caps, "harvest") then
+                        table.insert(resources, rec)
+                    elseif dist <= 30 then
+                        table.insert(nearby, rec)
+                    end
                 end
             end
         end
     end
 
-    table.sort(found, function(a, b) return a.dist < b.dist end)
-    local trimmed = {}
-    for i = 1, math.min(#found, 30) do trimmed[i] = found[i] end
-    return trimmed
+    local function bydist(a, b) return a.dist < b.dist end
+    table.sort(creatures, bydist)
+    table.sort(resources, bydist)
+    table.sort(nearby, bydist)
+
+    -- 合并：生物全记（威胁感知优先），资源记最近的 RESOURCE_MAX 个（导航），
+    -- 掉落物/其他就近。总上限 MAX，防 state.json 过大。
+    local RESOURCE_MAX, MAX = 40, 90
+    local found, n = {}, 0
+    for _, r in ipairs(creatures) do n = n + 1; found[n] = r end
+    for i, r in ipairs(resources) do
+        if i > RESOURCE_MAX then break end
+        n = n + 1; found[n] = r
+    end
+    for _, r in ipairs(nearby) do n = n + 1; found[n] = r end
+    if n > MAX then
+        local trimmed = {}
+        for i = 1, MAX do trimmed[i] = found[i] end
+        found = trimmed
+    end
+    return found
 end
 
 local function sample_sea(px, pz, radius)
