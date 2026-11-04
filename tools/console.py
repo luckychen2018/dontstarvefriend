@@ -783,8 +783,17 @@ class Console:
             env = dict(os.environ)
             env["PYTHONIOENCODING"] = "utf-8"
             env["PYTHONUTF8"] = "1"
+            # 内核必须用 pythonw（无控制台）启动。sys.executable 在面板被
+            # python.exe（有控制台）拉起时会指向 python.exe，那样每拉起一个
+            # 内核就弹一个 cmd 黑框——"死亡开下一局跳出很多 cmd"就是它。
+            # 所以这里强制换成同目录的 pythonw.exe，没有才退回 sys.executable。
+            exe = sys.executable
+            if os.name == "nt" and not exe.lower().endswith("pythonw.exe"):
+                cand = Path(exe).with_name("pythonw.exe")
+                if cand.exists():
+                    exe = str(cand)
             self.proc = subprocess.Popen(
-                [sys.executable, str(ROOT / "agent" / "kernel.py"), "--agent", self.agent_mode],
+                [exe, str(ROOT / "agent" / "kernel.py"), "--agent", self.agent_mode],
                 cwd=str(ROOT),
                 stdout=out,
                 stderr=subprocess.STDOUT,
@@ -801,22 +810,36 @@ class Console:
         走位是引擎已经接下的 WALKTO——内核死了这些还会跑十几秒，
         看起来就是"按了停止，人物还在动"。
         所以顺序必须是：先把决策源断干净，再发 stop 让游戏取消动作。
+
+        关键：_kill_kernels 里有 taskkill（会阻塞几百毫秒到几秒），必须在
+        后台线程跑，否则点「暂停 AI」时 Tk 主线程被卡住、UI 假死——
+        这正是"点暂停就卡死"的根因。UI 先立即返回，杀进程在后台进行。
         """
-        killed = self._kill_kernels()
-        # 让游戏自己停手：取消排队动作 + 停住走位 + 让连挥让位。
-        # 这一步和杀进程是两件事，少做一步就会"人在动"。
         self.ai_stopped = True
         self._was_alive = False
+        # 让游戏自己停手：取消排队动作 + 停住走位 + 让连挥让位。
         self.send("stop")
-
-        if killed:
-            self.log(f"AI 已停止（内核 {'/'.join(str(k) for k in killed)}）", "info")
-        else:
-            self.log("AI 本来就没在跑，已让游戏取消当前动作", "info")
         self.lbl_plan.config(text="（已停止）", fg=DIM)
         self.lbl_say.config(text="")
+        self.log("正在停止 AI……", "info")
+        threading.Thread(target=self._kill_kernels_bg, daemon=True).start()
         # 确认游戏真的停下来了，而不是只在面板上显示「已停止」
         self.root.after(900, self._confirm_stop)
+
+    def _kill_kernels_bg(self) -> None:
+        """后台杀掉内核，杀完回主线程补一句日志。"""
+        killed = self._kill_kernels()
+
+        def report() -> None:
+            if killed:
+                self.log(f"AI 已停止（内核 {'/'.join(str(k) for k in killed)}）", "info")
+            else:
+                self.log("AI 本来就没在跑，已让游戏取消当前动作", "info")
+
+        try:
+            self.root.after(0, report)
+        except Exception:  # noqa: BLE001 - 面板都关了的话 after 会抛
+            pass
 
     def _kill_kernels(self) -> list[int]:
         """杀掉所有在跑的内核，返回被杀掉的 PID。
@@ -833,10 +856,27 @@ class Console:
             pids.append(ext)
 
         reg_dir = ROOT / "logs" / "kernels"
+        cutoff = time.time() - 2 * 3600  # 登记文件超过 2 小时一律作废
         for f in reg_dir.glob("*.pid"):
             try:
                 pid = int(f.read_text(encoding="utf-8").strip())
             except Exception:  # noqa: BLE001
+                try:
+                    f.unlink()
+                except Exception:  # noqa: BLE001
+                    pass
+                continue
+            # 太老的登记文件：内核早不可能是这个 pid（Windows 会重用 PID），
+            # 拿它去 taskkill 可能误杀重用了这个 PID 的无关进程——直接清掉。
+            try:
+                stale = f.stat().st_mtime < cutoff
+            except OSError:
+                stale = True
+            if stale:
+                try:
+                    f.unlink()
+                except Exception:  # noqa: BLE001
+                    pass
                 continue
             if self._pid_alive(pid):
                 pids.append(pid)
