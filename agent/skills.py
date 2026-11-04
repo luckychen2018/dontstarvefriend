@@ -1318,35 +1318,37 @@ def hunt(ctx: Ctx, radius: float = 14.0, max_kills: int = 2) -> tuple[bool, str]
 
 @skill
 def fight(ctx: Ctx, radius: float = 10.0, retreat_at: float = 0.4) -> tuple[bool, str]:
-    """打到附近的敌对目标消失为止；血掉到 retreat_at 就撤。
+    """打1走1（kiting）对付近战怪；血掉到 retreat_at 就撤。
 
-    为什么需要它：猎犬 10 格/秒，人 6 格/秒——打不过也跑不掉。
-    手里有斧头时硬拼是唯一出路（斧头 34 伤害，猎犬 150 血 ≈ 5 下）。
-    撤退线按"还能挨几下"估：血 40% 以下再打就是赌运气。
+    猎犬 10 格/秒，人 6 格/秒——打不过也跑不掉，只能打。但站桩硬拼会被咬掉
+    大半管血。kiting：打一下 → 后退躲它这一口 → 再翻身打，mod 侧循环执行，
+    这里只发一次 kite 指令然后监控（狗死收工 / 血低就逃）。
     """
-    hits = 0
-    for _ in range(24):
+    w = ctx.refresh()
+    if not w:
+        return False, "读不到状态"
+    if _torch_conflict(w):
+        flee(ctx)
+        return False, f"{_torch_conflict(w)}，打不了，先跑"
+    t = w.nearest_threat(radius)
+    if t is None:
+        return True, "没有威胁"
+    # 发一次 kite：mod 侧会打1走1循环，直到狗死或被新指令（如 flee）打断。
+    ok, detail = ctx.act("kite", radius=radius, wait=1.0)
+    if not ok:
+        return False, detail
+    # 监控：血低就逃，狗死就收工。
+    for _ in range(60):
         w = ctx.refresh()
         if not w:
-            return False, "读不到状态"
-        if _torch_conflict(w):
-            flee(ctx)
-            return False, f"{_torch_conflict(w)}，打不了，先跑"
+            continue
         if w.hp < retreat_at:
             flee(ctx)
             return False, f"血 {w.hp:.0%}，撤了"
-        t = w.nearest_threat(radius)
-        if t is None:
-            return True, f"威胁清掉了（打了 {hits} 下）"
-        ok, detail = ctx.act("attack", radius=radius, wait=1.4)
-        if not ok:
-            # 目标跑出范围/已经死了，重新判定一次
-            if ctx.refresh(force=True) and w.nearest_threat(radius) is None:
-                return True, f"威胁清掉了（打了 {hits} 下）"
-            return False, detail
-        hits += 1
-        ctx.wait(0.8)
-    return False, f"打了 {hits} 下还没解决"
+        if w.nearest_threat(radius) is None:
+            return True, "威胁清掉了（打1走1）"
+        ctx.wait(0.6)
+    return False, "打了 30 秒还没解决"
 
 
 @skill

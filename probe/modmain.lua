@@ -1072,6 +1072,50 @@ local function start_hammer_loop(target, hammer_item)
 end
 
 -- ============================================================
+-- 打1走1（kiting）：猎犬这类近战怪的攻击有前摇，打完立刻后退躲开它
+-- 这一口，再翻身打。站桩硬拼会被猎犬（10 格/秒 > 人 6 格/秒）咬掉大半管血。
+-- 节奏：打一下 → 0.4s 后退 3.5 格 → 0.6s 再打，约 1 秒一个周期。
+-- ============================================================
+local function start_kite_loop(target)
+    chop_gen = chop_gen + 1
+    local mygen = chop_gen
+    local hits = 0
+    local function strike()
+        if mygen ~= chop_gen then return end
+        if player == nil or not player:IsValid() then return end
+        if target == nil or not target:IsValid() then return end
+        local hp = target.components ~= nil and target.components.health or nil
+        if hp == nil or hp:IsDead() then
+            log("击杀 %s，共 %d 下（打1走1）", tostring(target.prefab), hits)
+            return
+        end
+        if hits >= 30 then
+            log("kite 中止：打了 %d 下还没死", hits)
+            return
+        end
+        perform(G.BufferedAction(player, target, G.ACTIONS.ATTACK))
+        hits = hits + 1
+        player:DoTaskInTime(0.4, retreat)
+    end
+    local function retreat()
+        if mygen ~= chop_gen then return end
+        if player == nil or not player:IsValid() then return end
+        if target == nil or not target:IsValid() then return end
+        local ppos = safe(function() return { player.Transform:GetWorldPosition() } end, nil)
+        local tpos = safe(function() return { target.Transform:GetWorldPosition() } end, nil)
+        if ppos == nil or tpos == nil then return end
+        local dx, dz = ppos[1] - tpos[1], ppos[3] - tpos[3]
+        local dist = math.sqrt(dx * dx + dz * dz)
+        if dist < 0.01 then dx, dz, dist = 1, 0, 1 end
+        dx, dz = dx / dist, dz / dist
+        local rx, rz = ppos[1] + dx * 3.5, ppos[3] + dz * 3.5
+        perform(G.BufferedAction(player, nil, G.ACTIONS.WALKTO, nil, G.Vector3(rx, 0, rz)))
+        player:DoTaskInTime(0.6, strike)
+    end
+    strike()
+end
+
+-- ============================================================
 -- 连续挖矿：和砍树同构，只是动作换成 MINE
 --
 -- 为什么必须是 MINE 而不是复用 CHOP：石头的 workable.action 是 MINE，
@@ -1293,6 +1337,20 @@ local function execute_command(c)
         return true, string.format("攻击 %s（距离 %.1f，血 %s）",
             tostring(target.prefab), dist or -1,
             tostring(safe(function() return target.components.health.currenthealth end, "?")))
+
+    elseif cmd == "kite" then
+        -- 打1走1（kiting）：打最近的敌对目标，打完后退躲它这一口，再翻身打。
+        -- 猎犬 10 格/秒 > 人 6 格/秒，站桩硬拼会被咬掉大半管血。
+        local radius = tonumber(c.radius) or 10
+        local target, dist = nearest(function(e)
+            if e == player or e:HasTag("player") then return false end
+            local h = e.components.health
+            if h == nil or h:IsDead() then return false end
+            return e.components.combat ~= nil and e:HasTag("hostile")
+        end, radius)
+        if target == nil then return false, "半径内没有敌对目标" end
+        start_kite_loop(target)
+        return true, string.format("kite %s（距离 %.1f）", tostring(target.prefab), dist or -1)
 
     elseif cmd == "hammer" then
         -- 锤掉野外的可锤结构（猪头棒、猪人房、箱子…）。
