@@ -1260,11 +1260,22 @@ local function execute_command(c)
 
     elseif cmd == "mine" then
         local radius = tonumber(c.radius) or 15
+        -- gold=1 时只挖金矿（prefab=rock2，掉 goldnugget），普通石头是 rock1。
+        -- 金块是科技链的硬通货：一本要 1 金、冰箱要 2 金，必须能专门挖金矿。
+        local gold = c.gold == 1 or c.gold == "1" or c.gold == true
         local target, dist = nearest(function(e)
             local wk = e.components.workable
-            return wk ~= nil and wk.action == G.ACTIONS.MINE and wk.workleft > 0
+            if wk == nil or wk.action ~= G.ACTIONS.MINE or wk.workleft <= 0 then
+                return false
+            end
+            if gold then
+                return e.prefab == "rock2"
+            end
+            return true
         end, radius)
-        if target == nil then return false, "半径内没有可挖的石头" end
+        if target == nil then
+            return false, gold and "半径内没有金矿" or "半径内没有可挖的石头"
+        end
         -- 没带镐子就明说，别让上层以为"挖了但没掉东西"。
         -- 引擎对 MINE 的工具校验是在动作执行时做的，提前判断能省一次空挥。
         local hand = player.components ~= nil and player.components.inventory ~= nil

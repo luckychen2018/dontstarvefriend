@@ -759,9 +759,11 @@ def mine(ctx: Ctx, kind: str = "rocks", target: int = 4,
         w = ctx.refresh()
         if w and w.count(kind) >= target:
             return True, f"挖到 {kind}×{w.count(kind)}"
-        ok, detail = ctx.act("mine", radius=radius, wait=3.0)
+        # 挖金块时让 mod 只挖金矿（rock2），否则会挖到普通石头（只掉 rocks）。
+        ok, detail = ctx.act("mine", gold=(1 if kind == "goldnugget" else 0),
+                              radius=radius, wait=3.0)
         if not ok:
-            # 附近没有可挖的石头：这不是"卡住"，是这一带本来就空。
+            # 附近没有可挖的石头/金矿：这不是"卡住"，是这一带本来就空。
             # 走一段再找，比把半径放大到 40 反复失败有用。
             explore(ctx, legs=1)
             continue
