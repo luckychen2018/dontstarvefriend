@@ -17,6 +17,8 @@
   POST /api/agent/start                远程触发「开始 AI」
   POST /api/agent/stop                 远程触发「暂停 AI」
   GET  /api/agent/status               查询 AI 是否在跑（running/pid）
+  POST /api/game/close                 远程关闭游戏（先停 AI 再关）
+  POST /api/game/launch                远程启动游戏（走 Steam 协议）
 
 只用标准库，不引依赖；默认只绑 127.0.0.1，不对外网开放。
 """
@@ -203,21 +205,28 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": str(exc)}, 500)
 
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 的约定
-        """远程控制 AI 开始/暂停。
+        """远程控制：AI 开始/暂停、游戏启动/关闭。
 
-        Tk 不是线程安全的：start_agent/stop_agent 里会碰界面控件，直接在这个
-        HTTP 线程里调会崩。所以用 root.after(0, ...) 把动作调度回 Tk 主线程，
-        这里只负责"受理"，真正执行在下一帧。
+        Tk 不是线程安全的：这些方法里会碰界面控件，直接在这个 HTTP 线程里调会崩。
+        所以用 root.after(0, ...) 把动作调度回 Tk 主线程，这里只负责"受理"，
+        真正执行在下一帧。
         """
         u = urlparse(self.path)
+        # 端点 -> 面板方法名。都是幂等的：已在跑/已关的方法内部会判断并跳过。
+        actions = {
+            "/api/agent/start": "start_agent",
+            "/api/agent/stop": "stop_agent",
+            "/api/game/close": "close_game",
+            "/api/game/launch": "launch_game",
+        }
         try:
-            if u.path in ("/api/agent/start", "/api/agent/stop"):
+            method = actions.get(u.path)
+            if method is not None:
                 if _controller is None:
                     self._json({"error": "面板未注册控制接口"}, 503)
                     return
-                action = "start" if u.path.endswith("start") else "stop"
-                _controller.root.after(0, getattr(_controller, f"{action}_agent"))
-                self._json({"ok": True, "action": action, "dispatched": True})
+                _controller.root.after(0, getattr(_controller, method))
+                self._json({"ok": True, "action": method, "dispatched": True})
                 return
             self._json({"error": "unknown endpoint", "path": u.path}, 404)
         except Exception as exc:  # noqa: BLE001
