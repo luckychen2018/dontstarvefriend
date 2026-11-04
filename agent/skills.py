@@ -1171,6 +1171,24 @@ def cook(ctx: Ctx) -> tuple[bool, str]:
 
 
 @skill
+def eat_sanity(ctx: Ctx) -> tuple[bool, str]:
+    """吃烤绿蘑菇回理智（+15 san/个）。绿蘑菇生吃 -50 理智，必须烤熟才回。
+
+    用户点破"绿蘑菇是好东西"——但它的正确用法是烤熟吃，不是生吃。
+    cook 技能会把 green_cap 烤成 green_cap_cooked，这里负责吃它回理智。
+    """
+    w = ctx.refresh()
+    if not w:
+        return False, "读不到状态"
+    if w.count("green_cap_cooked") <= 0:
+        return False, "没有烤绿蘑菇"
+    ok, detail = ctx.act("eat", kind="green_cap_cooked", wait=2.0)
+    if not ok:
+        return False, detail
+    return True, "吃了烤绿蘑菇，回理智"
+
+
+@skill
 def cook_and_eat(ctx: Ctx, until: float = 0.9, keep: int = 1) -> tuple[bool, str]:
     """吃到饱为止，不是吃一口就停。
 

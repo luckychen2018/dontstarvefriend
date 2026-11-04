@@ -276,8 +276,18 @@ class Drive:
             sanity_gain = 0.30 + 0.75 * sd
             if w.sanity < 0.30:
                 sanity_gain += 0.25      # 濒临刷怪线，额外加码
+            # 吃烤绿蘑菇：回 15 理智/个，比摘花（+5）高效得多，优先吃。
+            # 绿蘑菇生吃 -50 理智，必须烤熟（green_cap_cooked）才回——用户点的"好东西"。
+            if w.count("green_cap_cooked") > 0:
+                out.append(Option("eat_sanity", {}, sanity_gain + 0.10, 0.10,
+                                  f"理智 {w.sanity:.0%}，吃烤绿蘑菇（+15 理智）"))
             out.append(Option("gather", {"product": "petals", "target": 6},
                               sanity_gain, 0.35, f"理智 {w.sanity:.0%}，采花稳住"))
+            # 附近有绿蘑菇就挖：烤熟吃回 15 理智，是比花瓣更值的好东西
+            if any(str(e.get("product")) == "green_cap" for e in w.entities):
+                out.append(Option("gather", {"product": "green_cap", "target": 3},
+                                  sanity_gain + 0.05, 0.40,
+                                  f"理智 {w.sanity:.0%}，挖绿蘑菇（烤熟回理智）"))
 
         # ---- 能力储备：火把 ----
         # 收益必须给得高。储备是"延迟收益"，纯按即时缺口算永远输给探索——

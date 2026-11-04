@@ -889,10 +889,14 @@ local function pick_food(kind, allow_harm)
             local badtype = ed.foodtype ~= nil and BAD_FOODTYPE[ed.foodtype]
             local hunger = ed.hungervalue or 0
             local health = ed.healthvalue or 0
+            local sanity = ed.sanityvalue or 0
             local want = (kind == nil or kind == "" or kind == "any" or it.prefab == kind)
             if want and not badtype then
-                if health < 0 then
-                    -- 掉血的先记着：快饿死时它仍然是食物
+                -- 掉血 OR 掉大量理智（绿蘑菇生吃 -50 理智）的都算"有害食物"，
+                -- 快饿死时才吃。之前只看掉血，绿蘑菇 health=0 不掉血，
+                -- 会被当"安全食物"生吃掉 50 理智——理智是隐形的血，掉狠了
+                -- 会刷 crawlinghorror。所以这里把"掉理智"也算进去。
+                if health < 0 or sanity < -10 then
                     if hunger > fallback_hunger then
                         fallback, fallback_hunger = it, hunger
                     end
