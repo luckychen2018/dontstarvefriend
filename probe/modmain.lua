@@ -493,26 +493,55 @@ local WATCHED_RECIPES = {
     "tent", "pighouse", "birdcage", "dryingrack", "razor", "heatrock",
 }
 
+-- 判断 recipe.level 要求的科技树，builder 的 accessible_tech_trees 够不够。
+-- recipe.level 是表（如 {SCIENCE=1} 表示要一本），accessible_tech_trees 也是表。
+-- 参考 DS-AI 的 CanPrototypeRecipe，但修掉它那个"空 buildertree 短路返回 true"
+-- 的 bug：任一科技项不够就必须返回 false，别把"没科技"误判成"能造"。
+local function can_prototype(recipetree, buildertree)
+    if recipetree == nil then return true end
+    if type(recipetree) ~= "table" then return true end  -- 非表（异常结构）保守放行
+    for k, v in pairs(recipetree) do
+        if type(v) == "number" and v > 0 then
+            local bk = nil
+            if type(buildertree) == "table" then
+                bk = safe(function() return buildertree[tostring(k)] end, nil)
+            end
+            if bk == nil or (type(bk) == "number" and bk < v) then
+                return false
+            end
+        end
+    end
+    return true
+end
+
 -- 单个配方的可造状态：{ name, ok } 或 { name, ok=false, locked } 或
 -- { name, ok=false, need={...} }。GetRecipe 返回 nil = 这个 DLC 没有它，
 -- 直接跳过，别把"海难配方"当成"原版缺料"。
+--
+-- 关键教训（实测踩出来的）：builder:CanBuild 在 DS 单机版**不查科技**，
+-- 只查材料。所以 backpack（SCIENCE_ONE，4草4枝）在没科学机器时也会返回
+-- true——上一版直接拿 CanBuild 判 ok，结果 D0 开局 AI 以为能造背包、反复
+-- MakeRecipe 被引擎拒。科技必须单独用 recipe.level vs accessible_tech_trees
+-- 判（KnowsRecipe 或 can_prototype），材料用 inventory:Has 判。
 local function recipe_status(builder, name)
     local recipe = safe(function() return G.GetRecipe(name) end, nil)
     if recipe == nil then return nil end
-    if safe(function() return builder:CanBuild(name) end, false) then
-        return { name = name, ok = true }
+
+    -- 科技判定先行：没 KnowsRecipe 且科技树不够原型化 → locked。
+    local knows = safe(function() return builder:KnowsRecipe(name) end, false)
+    if not knows then
+        local tech = safe(function() return builder.accessible_tech_trees end, nil)
+        if not can_prototype(recipe.level, tech) then
+            return { name = name, ok = false, locked = true }
+        end
     end
-    local out = { name = name, ok = false }
-    if not safe(function() return builder:KnowsRecipe(name) end, true) then
-        out.locked = true
-        return out
-    end
-    -- 没解锁就不查缺料；解锁了还造不出，就是材料不够，列出缺什么。
+
+    -- 材料判定：逐个 ingredient 用 inventory:Has 查，缺了就列出明细。
     local inv = safe(function()
         return builder.inst ~= nil and builder.inst.components.inventory or nil
     end, nil)
+    local need = {}
     if inv ~= nil then
-        local need = {}
         for _, ing in pairs(recipe.ingredients or {}) do
             local amt = math.max(1, math.ceil(ing.amount * (builder.ingredientmod or 1)))
             local has = safe(function() return inv:Has(ing.type, amt, true) end, false)
@@ -520,9 +549,9 @@ local function recipe_status(builder, name)
                 table.insert(need, string.format("%s x%d", tostring(ing.type), amt))
             end
         end
-        if #need > 0 then out.need = need end
     end
-    return out
+    if #need > 0 then return { name = name, ok = false, need = need } end
+    return { name = name, ok = true }
 end
 
 
@@ -592,12 +621,21 @@ local function sample_state()
                             safe(function()
                                 local ed = it.components.edible
                                 if ed ~= nil then
-                                    food_stats[it.prefab] = {
-                                        health = ed.healthvalue or 0,
-                                        hunger = ed.hungervalue or 0,
-                                        sanity = ed.sanityvalue or 0,
-                                        ftype = ed.foodtype or "GENERIC",
-                                    }
+                                    local ft = ed.foodtype or "GENERIC"
+                                    -- 只记"真正能当食物"的。DS 的 edible 组件
+                                    -- 默认 healthvalue/hungervalue 都是 10，草和
+                                    -- 树枝（ROUGHAGE）没覆盖默认值，读出来就是
+                                    -- 10/10——但那不是"吃草回 10 血"，是材料。
+                                    -- 这些 foodtype 一律当非食物跳过，别污染上层。
+                                    if ft ~= "ROUGHAGE" and ft ~= "WOOD"
+                                            and ft ~= "ELEMENTAL" and ft ~= "HORRIBLE" then
+                                        food_stats[it.prefab] = {
+                                            health = ed.healthvalue or 0,
+                                            hunger = ed.hungervalue or 0,
+                                            sanity = ed.sanityvalue or 0,
+                                            ftype = ft,
+                                        }
+                                    end
                                 end
                                 return true
                             end, nil)
@@ -1604,6 +1642,33 @@ local function execute_command(c)
         log("newgame：已触发重试流程（slot %s）", tostring(slot))
         return true, "开始下一局（slot " .. tostring(slot) .. "，走重试流程）"
 
+    elseif cmd == "loadgame" then
+        -- 加载指定存档槽（不删档）。全自动闭环用它把"冷启动停在主菜单"补上：
+        -- 游戏起来后，面板发 loadgame slot=1，直接进第一个存档的世界。
+        -- 与 newgame 的区别：newgame 是 DeleteSlot+重建（死亡重试），
+        -- loadgame 是纯加载已存在的档，只换世界不碰存档文件。
+        local StartNextInstance = gv("StartNextInstance")
+        local RESET_ACTION = gv("RESET_ACTION")
+        if StartNextInstance == nil or RESET_ACTION == nil then
+            return false, "加载存档所需的全局不可用（StartNextInstance/RESET_ACTION）"
+        end
+        local target = tonumber(c.slot) or tonumber(c.slot_id) or 1
+        local SaveGameIndex = gv("SaveGameIndex")
+        local cur = nil
+        if SaveGameIndex ~= nil then
+            cur = safe(function() return SaveGameIndex:GetCurrentSaveSlot() end, nil)
+        end
+        -- 已经在同一个槽的世界里：再加载一遍等于原地重进，浪费一次 worldgen，
+        -- 直接报成功让上层别空转。
+        if cur ~= nil and tonumber(cur) == target then
+            return true, "已在目标槽 " .. tostring(target) .. " 的世界里"
+        end
+        safe(function()
+            StartNextInstance({ reset_action = RESET_ACTION.LOAD_SLOT, save_slot = target })
+        end, nil)
+        log("loadgame：已触发加载存档（slot %s）", tostring(target))
+        return true, "正在加载存档 slot " .. tostring(target)
+
     elseif cmd == "noop" then
         return true, "空指令"
 
@@ -1807,14 +1872,60 @@ end
 AddGamePostInit(function()
     environment_report()
     attach_keys()
+    try_autoload()
 end)
 
 ----------------------------------------------------------------------------
--- 关于"自动载入存档"：同样**没有**。
+-- 冷启动自动载入存档（autoload）
 --
--- 曾经接管 SaveIndex:Load，在冷启动时自动 LOAD_SLOT 到 autoload.txt 指定的档。
--- 问题是它绕过了玩家的选择：档一旦坏掉，游戏每次冷启动都会自动栽进去，
--- 玩家连主菜单都出不来。现在进哪一档完全由玩家在前端点。
+-- 全自动闭环需要"游戏起来后自己进世界"，而不是停在主菜单等人点。
+-- 配置放 autoload.txt（mod 目录下，Python 面板可写、Lua 可读）：
+--   0 / off / 空  = 关（默认，行为与以前完全一致）
+--   1 / 2 / ...   = 冷启动后自动加载该 slot
 --
--- 面板上的「开始 AI」只做一件事：附到当前已经在跑的角色身上。
+-- 守卫（吸取上一次"自动载入"被删掉的教训，那次是档坏掉会连主菜单都出不来）：
+--   1. 只在"没有世界、没有玩家"时触发——一旦玩家手动进了世界，绝不打扰；
+--   2. 只尝试一次（加载失败不循环重试），且不删档、不新建，纯 LOAD_SLOT；
+--   3. 用 _autoload_tried 防 AddGamePostInit 多次触发重复加载。
+-- 最坏情况：档坏/加载失败 → 停留在主菜单，人手动接手，和没开 autoload 一样。
+local _autoload_tried = false
+local function try_autoload()
+    if _autoload_tried then return end
+    _autoload_tried = true
+    local raw = read_file(EXCHANGE .. "autoload.txt")
+    if raw == nil then return end
+    local slot = tonumber(string.match(tostring(raw), "%d+"))
+    if slot == nil or slot < 1 then return end
+    -- 已经进了世界就不打扰（玩家手动进档也算数）
+    if get_world() ~= nil or get_player() ~= nil then
+        log("autoload：已在世界中，跳过自动载入（slot %d）", slot)
+        return
+    end
+    local StartNextInstance = gv("StartNextInstance")
+    local RESET_ACTION = gv("RESET_ACTION")
+    if StartNextInstance == nil or RESET_ACTION == nil then
+        log("autoload：加载所需全局不可用，跳过")
+        return
+    end
+    -- 主菜单可能还没就绪，稍等再加载，让引擎把 UI/存档索引初始化完。
+    local function do_load()
+        safe(function()
+            StartNextInstance({ reset_action = RESET_ACTION.LOAD_SLOT, save_slot = slot })
+        end, nil)
+        log("autoload：已触发自动载入 slot %d", slot)
+    end
+    local w = get_world()
+    if w ~= nil then
+        w:DoTaskInTime(2.0, do_load)
+    else
+        -- 没有世界对象时用全局时钟兜底（主菜单也可能有 TheWorld 的 stub）
+        local scheduler = gv("TheSim")
+        if scheduler ~= nil and scheduler.DoTaskInTime ~= nil then
+            scheduler:DoTaskInTime(2.0, do_load)
+        else
+            safe(do_load, nil)
+        end
+    end
+end
+
 ----------------------------------------------------------------------------
