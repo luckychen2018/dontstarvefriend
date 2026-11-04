@@ -21,6 +21,7 @@ from world import World, FOOD_WORDS
 
 import desires
 import experience
+import strategy
 
 
 @dataclass
@@ -276,11 +277,13 @@ class Drive:
             sanity_gain = 0.30 + 0.75 * sd
             if w.sanity < 0.30:
                 sanity_gain += 0.25      # 濒临刷怪线，额外加码
-            # 吃烤绿蘑菇：回 15 理智/个，比摘花（+5）高效得多，优先吃。
-            # 绿蘑菇生吃 -50 理智，必须烤熟（green_cap_cooked）才回——用户点的"好东西"。
-            if w.count("green_cap_cooked") > 0:
-                out.append(Option("eat_sanity", {}, sanity_gain + 0.10, 0.10,
-                                  f"理智 {w.sanity:.0%}，吃烤绿蘑菇（+15 理智）"))
+            # 吃能回理智的食物（烤绿蘑菇 +15 等），从策略知识库查——比摘花（+5）
+            # 高效得多。绿蘑菇生吃 -50 理智，知识库里记的是"烤熟才回"。
+            for f in strategy.sanity_food():
+                if w.count(f) > 0:
+                    out.append(Option("eat_sanity", {"kind": f}, sanity_gain + 0.10, 0.10,
+                                      f"理智 {w.sanity:.0%}，吃 {f}（回理智）"))
+                    break
             out.append(Option("gather", {"product": "petals", "target": 6},
                               sanity_gain, 0.35, f"理智 {w.sanity:.0%}，采花稳住"))
             # 附近有绿蘑菇就挖：烤熟吃回 15 理智，是比花瓣更值的好东西

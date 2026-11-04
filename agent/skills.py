@@ -1178,21 +1178,21 @@ def cook(ctx: Ctx) -> tuple[bool, str]:
 
 
 @skill
-def eat_sanity(ctx: Ctx) -> tuple[bool, str]:
-    """吃烤绿蘑菇回理智（+15 san/个）。绿蘑菇生吃 -50 理智，必须烤熟才回。
+def eat_sanity(ctx: Ctx, kind: str = "green_cap_cooked") -> tuple[bool, str]:
+    """吃能回理智的食物（烤绿蘑菇 +15 等）。绿蘑菇生吃 -50 理智，必须烤熟才回。
 
-    用户点破"绿蘑菇是好东西"——但它的正确用法是烤熟吃，不是生吃。
-    cook 技能会把 green_cap 烤成 green_cap_cooked，这里负责吃它回理智。
+    吃哪种由 drive 从策略知识库（strategy.sanity_food()）查出来传进来，
+    这里只管执行。用户点破"绿蘑菇是好东西"——正确用法是烤熟吃，不是生吃。
     """
     w = ctx.refresh()
     if not w:
         return False, "读不到状态"
-    if w.count("green_cap_cooked") <= 0:
-        return False, "没有烤绿蘑菇"
-    ok, detail = ctx.act("eat", kind="green_cap_cooked", wait=2.0)
+    if w.count(kind) <= 0:
+        return False, f"没有 {kind}"
+    ok, detail = ctx.act("eat", kind=kind, wait=2.0)
     if not ok:
         return False, detail
-    return True, "吃了烤绿蘑菇，回理智"
+    return True, f"吃了 {kind}，回理智"
 
 
 @skill
