@@ -431,7 +431,8 @@ def chop(ctx: Ctx, target: int = 4, radius: float = 16.0) -> tuple[bool, str]:
             if not still_there:
                 break
         # 树倒后原木掉在地上，不会自己进背包——必须弯腰捡。
-        # food=False：这时候要的是木头，不是绕路去摘浆果。
+        # 专门捡 log 捡干净（掉得远/多也不会漏），再顺手捡其他杂料。
+        _pickup_kind(ctx, "log")
         _pickup_nearby(ctx, limit=4, food=False)
     return False, "砍树超时"
 
@@ -797,6 +798,34 @@ def _pickup_nearby(ctx: Ctx, limit: int = 3, food: bool = True) -> None:
             picked += 1
 
 
+def _pickup_kind(ctx: Ctx, kind: str, max_dist: float = 12.0, budget: int = 10) -> int:
+    """把地上的 kind 掉落物捡进背包，捡到这一片没有/预算用完为止。
+
+    砍树/挖矿的产物是"掉在地上"的，不捡进背包 count 就不涨。通用的
+    _pickup_nearby 按"食物>重要原料>杂料"排序、limit 小，而且 food=False 时
+    只捡 6 格内——目标产物（尤其金块）掉得稍远、或数量一多，就排在后面
+    被漏掉。这就是"挖完金矿没捡完就走"的根子。这里专门捡 kind、捡干净。
+    """
+    got = 0
+    for _ in range(budget):
+        w = ctx.refresh()
+        if not w or w.is_full:
+            break
+        best, best_d = None, max_dist
+        for e in w.dropped():
+            if e.get("prefab") != kind:
+                continue
+            d = float(e.get("dist") or 99)
+            if d < best_d:
+                best, best_d = e, d
+        if best is None:
+            break
+        if not ctx.act("pickup", kind=kind, radius=int(max_dist), wait=1.2)[0]:
+            break
+        got += 1
+    return got
+
+
 # ---------------------------------------------------------------- 从零到有
 # 这一组解决的是"目标离手边很远"的问题：想背背包，得先有科技机器；
 # 想有科技机器，得先有 4 块石头；想有石头，得先有镐子。
@@ -849,6 +878,10 @@ def mine(ctx: Ctx, kind: str = "rocks", target: int = 4,
             w2 = ctx.refresh(force=True)
             if w2 and w2.count(kind) > before:
                 break
+        # 石头碎成一地要弯腰捡——专门捡 kind（金块/石头）捡干净，再顺手捡杂料。
+        # 只靠 _pickup_nearby(limit=4, food=False) 会漏：金块和燧石/石头同级、
+        # 按距离排，掉得远就轮不到，count 不涨，mine 以为没挖够就走了。
+        _pickup_kind(ctx, kind)
         _pickup_nearby(ctx, limit=4, food=False)
     w = ctx.refresh()
     return False, f"没挖够 {kind}（{w.count(kind) if w else 0}/{target}）"
