@@ -61,7 +61,7 @@ class Drive:
 
     # 状态"满了"的标准。留一点缓冲：补满的最后一段往往要跑很远，
     # 性价比低；而 70% 以下才开始补，又常常来不及。
-    FULL = {"hp": 0.75, "hunger": 0.80, "sanity": 0.55}
+    FULL = {"hp": 0.75, "hunger": 0.65, "sanity": 0.55}
     # 火把不在这里：它是光源不是武器。把它算进"武装"会让角色在夜里
     # 举着火把去跟猎犬硬拼——那等于先把光扔掉再送死。
     WEAPONS = ("axe", "spear", "pickaxe")
@@ -218,11 +218,12 @@ class Drive:
 
         # ---- 饥饿 ----
         if hd > 1.0 - self.FULL["hunger"]:
-            # 狩猎优先：打鸟得肉比采浆果划算（肉饱食高、能烤），而且这是
-            # 稳定肉来源——之前 attack 只打 hostile，饿死在知更鸟旁边也不动手。
-            if w.nearest_huntable(14.0) is not None:
-                out.append(Option("hunt", {}, 0.62 + 0.38 * hd, 0.35,
-                                  f"饱食 {w.hunger:.0%}，附近有猎物，打来吃"))
+            # 狩猎只在猎物很近时才打：鸟(robin/crow)受惊会飞，14 格外追着打
+            # 全是白费（真机一晚上 hunt 13 次全"猎物跑了/没打中"）。8 格内
+            # 还有可能追上，远了就放弃，把时间留给砍树挖矿推科技。
+            if w.nearest_huntable(8.0) is not None:
+                out.append(Option("hunt", {}, 0.55 + 0.35 * hd, 0.35,
+                                  f"饱食 {w.hunger:.0%}，猎物就在跟前，打来吃"))
             if w.food_total >= 2:
                 out.append(Option("cook_and_eat", {"keep": 1}, 0.55 + 0.45 * hd, 0.15,
                                   f"饱食 {w.hunger:.0%}，先吃"))
