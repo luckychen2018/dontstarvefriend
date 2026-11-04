@@ -205,6 +205,10 @@ class World:
         按这个判断，AI 会被一只兔子吓得到处跑。
         交给知识库判定——有 hostile 标签才算威胁；
         知识库里没有记录的（陌生物种）保守处理，仍算威胁。
+
+        但 hostile 标签覆盖不全：引擎只给"无条件敌对"的（hound/spider）打
+        hostile；高脚鸟 tallbird 是"护巢才主动攻击"、没有 hostile 标签，
+        却会主动追打路过的玩家。这种漏在下面的 AGGRESSIVE 名单里补。
         """
         import knowledge
 
@@ -216,6 +220,9 @@ class World:
             "robin", "crow", "butterfly", "rabbit", "bird",
             "fireflies", "mole", "puffin", "seagull", "wobster",
         }
+        # 会主动攻击玩家、但引擎没打 hostile 标签的（护巢/领地型）。高脚鸟
+        # tallbird 就是典型——不识别就会被活活打死、既不躲也不反击。
+        AGGRESSIVE = {"tallbird"}
 
         out = []
         for e in self.entities:
@@ -223,11 +230,12 @@ class World:
                 continue
             if float(e.get("dist") or 99) > radius:
                 continue
-            info = knowledge.prefab(str(e.get("prefab")))
+            name = str(e.get("prefab"))
+            info = knowledge.prefab(name)
             if info is not None:
-                if "hostile" not in (info.get("tags") or []):
+                if "hostile" not in (info.get("tags") or []) and name not in AGGRESSIVE:
                     continue
-            elif str(e.get("prefab")) in HARMLESS:
+            elif name in HARMLESS:
                 continue
             out.append(e)
         return out
