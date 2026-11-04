@@ -1143,7 +1143,7 @@ def craft(ctx: Ctx, name: str = "axe", count: int = 1) -> tuple[bool, str]:
             # 还是不满足，会再绕一圈回来。
             # 火把例外：黄昏天还没黑、不会掉血，举着就是干烧 75 秒耐久。
             # 用户点破"火把黄昏就点了"——只在真正的夜晚（night）才点火把。
-            want_equip = name in ("axe", "pickaxe") or (
+            want_equip = name in ("axe", "pickaxe", "flowerhat") or (
                 name == "torch" and w2.is_night)
             # 已经自动装备了就不用再 equip（再 equip 会在背包里找不到，白报错）。
             if want_equip and w2.equipped != name:

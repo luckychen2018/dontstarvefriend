@@ -291,6 +291,13 @@ class Drive:
                     out.append(Option("eat_sanity", {"kind": f}, sanity_gain + 0.10, 0.10,
                                       f"理智 {w.sanity:.0%}，吃 {f}（回理智）"))
                     break
+            # 造花环（flowerhat = 12 花瓣）戴上持续回理智。采花本身不回理智——
+            # 攒了一背包花瓣却不造花环，就是"采花死循环"（真机卡了 20+ 次
+            # gather petals 已够/超时，理智还是 37%）。花瓣够 12 就造花环戴上。
+            if w.count("petals") >= 12 and w.count("flowerhat") == 0 \
+                    and w.equipped != "flowerhat":
+                out.append(Option("craft", {"name": "flowerhat"}, sanity_gain + 0.15, 0.20,
+                                  f"理智 {w.sanity:.0%}，造花环戴上回理智（花瓣 {w.count('petals')}）"))
             out.append(Option("gather", {"product": "petals", "target": 6},
                               sanity_gain, 0.35, f"理智 {w.sanity:.0%}，采花稳住"))
             # 附近有绿蘑菇就挖：烤熟吃回 15 理智，是比花瓣更值的好东西
