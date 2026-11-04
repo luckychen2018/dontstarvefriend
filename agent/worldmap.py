@@ -15,8 +15,10 @@
 
 from __future__ import annotations
 
+import json
 import math
 import time
+from pathlib import Path
 
 
 def _cell(x: float, z: float) -> tuple[int, int]:
@@ -174,6 +176,40 @@ class WorldMap:
 
     def seen_count(self, product: str) -> int:
         return len(self.resources.get(product, set()))
+
+    # ------------------------------------------------------------ 持久化
+
+    def save(self, path) -> None:
+        """把探图成果（已探区块 + 资源索引）落盘。
+
+        内存态在热重启（改代码触发的内核重启）里会清零——不清的话，每改
+        一次代码，角色就"忘了自己探过哪"，从头再扫一遍，这就是"原地打转"
+        的一个来源。存的是跨重启仍有价值的：explored（探图覆盖）和
+        resources（资源点），coast 是时效的、visited 是路径点，都不存。
+        """
+        try:
+            data = {
+                "explored": [[int(x), int(z)] for x, z in self.explored],
+                "resources": {k: [[int(x), int(z)] for x, z in v]
+                              for k, v in self.resources.items()},
+            }
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+            Path(path).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        except Exception:  # noqa: BLE001 - 存档失败不影响决策
+            pass
+
+    def load(self, path) -> None:
+        """读回探图成果。文件不存在或坏了就空手回来，不抛异常。"""
+        try:
+            p = Path(path)
+            if not p.exists():
+                return
+            data = json.loads(p.read_text(encoding="utf-8"))
+            self.explored |= {tuple(c) for c in data.get("explored") or []}
+            for k, pts in (data.get("resources") or {}).items():
+                self.resources.setdefault(k, set()).update(tuple(c) for c in pts)
+        except Exception:  # noqa: BLE001
+            return
 
     # ------------------------------------------------------------ 概览
 

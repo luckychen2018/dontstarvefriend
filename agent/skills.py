@@ -15,6 +15,7 @@ from __future__ import annotations
 import math
 import random
 import time
+from pathlib import Path
 
 import knowledge
 import recipes
@@ -22,6 +23,11 @@ from world import World, dist
 from worldmap import WorldMap
 
 SKILLS: dict[str, object] = {}
+
+# 探图成果的存档路径。热重启（改代码触发的内核重启）会清掉内存里的
+# explored/resource 记忆，角色就"忘了自己探过哪"、从头扫——落盘后重启也能接着扫。
+ROOT = Path(__file__).resolve().parent.parent
+WORLDMAP_STATE = ROOT / "logs" / "worldmap_state.json"
 
 
 def skill(fn):
@@ -65,6 +71,9 @@ class Ctx:
         # 世界地图记忆：哪片区域有什么资源、哪些采空了。这是
         # "缺石头去矿区、缺树枝去树林"的基础——没有它，AI 只会走到哪采到哪。
         self.map = WorldMap()
+        # 读回上次的探图成果（热重启不丢）。存档坏/没有就空手开始。
+        self.map.load(WORLDMAP_STATE)
+        self._map_save_at = 0.0
         self.utterances: list[str] = []
         self.stats = {"acts": 0, "ok": 0, "fail": 0}
         self._last_flee = 0.0
@@ -82,6 +91,12 @@ class Ctx:
             # 顺手把视野里的资源记进地图。每次采样都记，set 去重，
             # 探过的区域越多，地图越全，缺料时导航越准。
             self.map.observe(w)
+            # 每隔 30 秒把探图成果落一次盘，热重启不丢。不每 0.4 秒写——
+            # 写 JSON 是毫秒级但架不住频率，节流一下。
+            now = time.monotonic()
+            if now - self._map_save_at > 30.0:
+                self.map.save(WORLDMAP_STATE)
+                self._map_save_at = now
         return self.world
 
     # ---------- 表达 ----------
@@ -461,12 +476,17 @@ def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
             if abs((da - ang + math.pi) % (2 * math.pi) - math.pi) < 1.0:
                 score -= 25
         # 动量：顺着上一段的方向走。十二向每段重摇一次的话，相邻两段
-        # 能差 180°，走出来的是一条来回摆的锯齿线——五分钟后人还在出生点
-        # 附近（日志里坐标 (11,-211)→(36,-179)→(28,-169) 就是这么绕的）。
+        # 能差 180°，走出来的是一条来回摆的锯齿线。权重必须够大、而且要
+        # **精确分档**：12 向间隔 30°，若 diff<0.9（51°）才加分，那
+        # last_heading 附近的 3 个方向都拿同样的分、打平后又随机，方向照样
+        # 乱跳（模拟实测：-150→180→-150→-120 横穿）。只有"最接近"（<17°）
+        # 那个方向给高分红利，才能真的持续走；撞到头才折返。
         if ctx.last_heading is not None:
             diff = abs((ang - ctx.last_heading + math.pi) % (2 * math.pi) - math.pi)
-            if diff < 0.9:
-                score += 3.0
+            if diff < 0.3:
+                score += 12.0
+            elif diff < 0.9:
+                score += 4.0
         if score > best_score:
             best, best_score = (tx, tz), score
     ctx.last_heading = math.atan2(best[1] - pz, best[0] - px)
