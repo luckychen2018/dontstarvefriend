@@ -259,6 +259,23 @@ class World:
         hs = self.huntables(radius)
         return hs[0] if hs else None
 
+    def gold_rocks(self, radius: float = 20.0) -> list[dict]:
+        """附近的金矿（prefab=rock2，挖了掉 goldnugget）。
+
+        金块是科技链硬通货（一本要 1 金、冰箱要 2 金），而金矿比普通石头
+        （rock1）稀有得多，看到就该挖——之前只在"造科技缺金"时才挖，平时
+        路过金矿看都不看，用户抓到的"碰到金矿也不挖一下"。
+        """
+        out = []
+        for e in self.entities:
+            if str(e.get("prefab")) != "rock2":
+                continue
+            if float(e.get("dist") or 99) > radius:
+                continue
+            out.append(e)
+        out.sort(key=lambda e: float(e.get("dist") or 99))
+        return out
+
     def hostile_speed(self, e: dict) -> float | None:
         """这只东西追得上我吗。
 

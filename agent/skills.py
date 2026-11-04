@@ -307,6 +307,11 @@ def gather(ctx: Ctx, product: str = "cutgrass", target: int = 6,
         for _ in range(22):          # 最多约 13 秒，够走到 60 格外再采一次
             ctx._sleep(0.6)
             w2 = ctx.refresh(force=True)
+            # 等采集的这十几秒里角色站着不动，是猎犬贴脸的空窗——之前这里
+            # 只 refresh 不 reflex，hound 咬到脸上了也不跑（第 7 次死亡 D4：
+            # 濒死采浆果时被猎犬带走）。补上让位，威胁在场立刻逃。
+            if w2:
+                ctx.reflex(w2)
             if w2 and w2.count(product) > before:
                 got = True
                 break

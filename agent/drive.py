@@ -227,7 +227,11 @@ class Drive:
                 # 采什么由眼前有什么决定，不写死 berries。
                 # 写死的结果是：附近没有浆果丛时，半径一路放大到 60 格还在找，
                 # 满屏"半径 X 内没有可采集的 berries"——而旁边可能就有一丛胡萝卜。
-                near = self._visible_food(w)
+                # 濒死时把"可见食物"的搜索半径拉大：30 格内没有，不代表
+                # 60 格外没有——第 7 次死亡（D4 饥饿）里就是 30 格视野内空、
+                # 却不去看更远的浆果丛/胡萝卜，一路乱走饿死。
+                scan = 60.0 if w.hunger < 0.30 else 30.0
+                near = self._visible_food(w, max_dist=scan)
                 if near is not None:
                     out.append(Option("gather", {"product": near[0], "target": 4},
                                       0.55 + 0.50 * hd, 0.40,
@@ -241,8 +245,18 @@ class Drive:
                     # gather 技能内部会用 map.find 导航到已探明的最近食物点，
                     # 而不是靠运气乱走。
                     if w.hunger < 0.20:
+                        # 第 7 次死亡（D4 饥饿→猎犬补刀）：濒死时把 berries
+                        # 当唯一兜底是错的——浆果是可再生周期长的资源，这世
+                        # 早期已把地图上有限的浆果丛采秃，濒死时 map.find 找不到、
+                        # _visible_food 也没有，gather 只能 fallback explore 乱走，
+                        # 活活饿死。而 robin/crow/rabbit 是可再生、分布广的稳定
+                        # 肉源。所以濒死兜底改成：先狩猎（扩大搜索半径），
+                        # 采浆果降为次选，两条都上，谁分高选谁。
+                        if w.nearest_huntable(28.0) is not None:
+                            out.append(Option("hunt", {}, 0.82 + 0.50 * hd, 0.40,
+                                              f"饱食 {w.hunger:.0%} 濒死，附近有猎物，打来吃"))
                         out.append(Option("gather", {"product": "berries", "target": 4},
-                                          0.80 + 0.50 * hd, 0.45,
+                                          0.66 + 0.50 * hd, 0.45,
                                           f"饱食 {w.hunger:.0%} 濒死，去已知食物点找 berries"))
                     else:
                         out.append(Option("explore", {"legs": 2},
@@ -283,7 +297,9 @@ class Drive:
         torch_have = w.count("torch") + (1 if w.equipped == "torch" else 0)
         if not w.is_night and not w.fire():
             dusk = w.is_dusk
-            budget_grass, budget_twigs = 20, 20
+            # 草、枝"多多益善"：火把、绳子、木甲、陷阱、建筑全从这两样取料，
+            # 20（1 组）太容易见底，提到 40（2 组）——用户明确要"多多益善"。
+            budget_grass, budget_twigs = 40, 40
             grass = w.count("cutgrass")
             twigs = w.count("twigs")
             # 黄昏：草枝够 2 先做火把（保命），不管底仓满没满
@@ -343,10 +359,19 @@ class Drive:
         # 建筑与烹饪整条链都是死的。资源不是状态，是"以后能做的事"的原料。
         # 只白天砍：黄昏/夜里手上要么举火把、要么在火堆旁，换斧头会丢光，
         # 用户抓到过"举着火把砍树"——就是这里放开了 dusk。
-        if (w.is_day and w.count("log") < 4
+        if (w.is_day and w.count("log") < 8
                 and (w.count("axe") > 0 or w.equipped == "axe")):
-            out.append(Option("chop", {"target": 4}, 0.45 if w.count("log") < 2 else 0.35,
-                              0.45, f"木头 {w.count('log')} 个，砍点备着"))
+            out.append(Option("chop", {"target": 8}, 0.45 if w.count("log") < 4 else 0.35,
+                              0.45, f"木头 {w.count('log')} 个，砍点备着（一本4+火坑2+营火2）"))
+
+        # ---- 金矿：稀有资源，看到就挖 ----
+        # 金块是科技链硬通货（一本 1 金、冰箱 2 金），金矿（rock2）比普通
+        # 石头稀有得多。之前只在"造科技缺金"时才挖，平时路过金矿看都不看，
+        # 用户抓到的"碰到金矿也不挖一下"。看到就挖，收益压过普通石头。
+        if w.is_day and w.gold_rocks(20.0):
+            # 金矿稀有，看到就挖，优先级压过草枝/石头这些普通储备（0.47/0.31）。
+            out.append(Option("mine", {"kind": "goldnugget", "target": 8}, 0.72, 0.45,
+                              "附近有金矿，挖了（金块稀有）"))
 
         # ---- 资源储备：石头。火坑 12 石、科技 4 石、墙和工具都要它 ----
         # 石头是"建家"和"科技"的硬通货。常备 1 组（20），不满才挖、满了就停。
@@ -432,10 +457,12 @@ class Drive:
                                   "该有个落脚点了：火坑省火把，箱子省格子"))
 
         # ---- 背包：只要草和枝、不占手，黄昏也能做（有科技机器就行）----
+        # 背包是最实用的装备（8 格 → 15 格），用户明确"抓紧造"。一本一立起来
+        # 就马上做，优先级压过建家（0.45），仅次于科技机器。
         if not dark and self.tech_rank >= 1 and w.equipped != "backpack" \
                 and w.count("backpack") == 0:
-            out.append(Option("make_backpack", {}, 0.50, 0.35,
-                              "15 格不够周转，造背包（4 草 4 枝）"))
+            out.append(Option("make_backpack", {}, 0.58, 0.35,
+                              "背包还没造：8 格不够周转，先造（4 草 4 枝）"))
 
         # ---- 夜里：举着火把就继续干，别站着 ----
         # 以前这里有个 rest 选项，结果是"天一黑就杵着不动"。
