@@ -411,6 +411,20 @@ def chop(ctx: Ctx, target: int = 4, radius: float = 16.0) -> tuple[bool, str]:
     return False, "砍树超时"
 
 
+def _sea_center(sea_dirs: list[int]) -> float | None:
+    """海方向的平均方位（弧度，处理角度环绕）。无海返回 None。
+
+    数据来自 mod 的地形采样（GetTileAtPoint == GROUND.IMPASSABLE），是
+    "看得见地形"的唯一真实来源。没有它时，沿海绕只能靠"撞墙"反推，而撞墙
+    也可能是撞树/石头——切线方向于是跑偏（用户看到的"顺着海岸走却折返向下"）。
+    """
+    if not sea_dirs:
+        return None
+    sx = sum(math.cos(math.radians(a)) for a in sea_dirs)
+    sz = sum(math.sin(math.radians(a)) for a in sea_dirs)
+    return math.atan2(sz, sx)
+
+
 def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
     """挑方向：既要有新鲜度，也要有东西可捡。
 
@@ -543,6 +557,16 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
             return False, "读不到状态"
         if w.is_night and not w.fire() and w.equipped != "torch":
             return False, "天黑了，不能继续乱走"
+        # 主动看海：mod 采到了周围地形，海在哪个方向是算出来的，不是撞出来的。
+        # 周围 8 格内有海 → 直接贴海岸绕，切线方向 = 海中心方向 - 90°（逆时针、
+        # 海在右侧）。这取代了旧版"撞到海才沿海绕"——提前看到海岸线就不会
+        # 撞上去再折返，切线方向也不会被"撞树误判成海"带偏。
+        sea_center = _sea_center(w.sea_dirs)
+        if sea_center is not None:
+            if ctx.coast_start is None:
+                ctx.coast_start = w.pos
+                ctx.coast_dist = 0.0
+            ctx.coast_walk = sea_center - math.pi / 2
         tx, tz = _heading(ctx, w, leg_dist)
         ok, detail = ctx.goto(tx, tz, timeout=12.0)
         if ok:

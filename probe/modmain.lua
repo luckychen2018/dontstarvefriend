@@ -411,6 +411,31 @@ local function collect_entities(px, pz)
     return trimmed
 end
 
+local function sample_sea(px, pz, radius)
+    -- 采样 8 个方向、半径 radius 处的地面类型，返回"是海"的方向角度列表。
+    -- 海 = GROUND.IMPASSABLE（原版 RoG 大陆边界外的水/虚空）。
+    --
+    -- 这是"看得见地形"的关键：没有它，上层只能靠"goto 失败"反推"前方是海"，
+    -- 但 goto 失败也可能是撞树/石头/被打断——于是沿海绕的切线方向是瞎猜的，
+    -- 表现出来就是"顺着海岸走着走着折返向下、方向跑偏"。
+    -- 有了真实地面类型，海岸线在哪一侧、切线朝哪走，都是算出来的，不是猜的。
+    local map = safe(function() return gv("TheWorld").Map end, nil)
+    if map == nil then return nil end
+    local ground = gv("GROUND")
+    local sea = {}
+    for deg = 0, 315, 45 do
+        local rad = deg * 3.14159265 / 180.0
+        local x = px + math.cos(rad) * radius
+        local z = pz + math.sin(rad) * radius
+        local tile = safe(function() return map:GetTileAtPoint(x, 0, z) end, nil)
+        if tile ~= nil and ground ~= nil and tile == ground.IMPASSABLE then
+            table.insert(sea, deg)
+        end
+    end
+    return sea
+end
+
+
 local function sample_state()
     if player == nil or not player:IsValid() then return nil end
 
@@ -509,6 +534,13 @@ local function sample_state()
     table.insert(parts, string.format('"temperature":%s,', num(wi.temperature, 1)))
     table.insert(parts, string.format('"time_scale":%s', num(safe(function() return G.TheSim:GetTimeScale() end, nil), 2)))
     table.insert(parts, "},")
+
+    -- 地形采样：周围 8 个方向哪几个是海。这是上层"沿海绕、探全图"的真实依据。
+    local sea = sample_sea(px, pz, 8.0)
+    table.insert(parts, string.format(
+        '"ground":{"sea":[%s]},',
+        (sea ~= nil and #sea > 0) and table.concat(sea, ",") or ""
+    ))
 
     local ents = collect_entities(px, pz)
     local ent_parts = {}

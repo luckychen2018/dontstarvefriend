@@ -33,9 +33,23 @@ class World:
         self.player = self.raw.get("player") or {}
         self.info = self.raw.get("world") or {}
         self.entities = self.raw.get("entities") or []
+        self.ground = self.raw.get("ground") or {}
 
     def __bool__(self) -> bool:
         return bool(self.player)
+
+    @property
+    def sea_dirs(self) -> list[int]:
+        """周围 8 个方向里，哪几个是海（角度，0/45/.../315）。
+
+        数据来自 mod 的地形采样（GetTileAtPoint == GROUND.IMPASSABLE）。
+        这是"看得见地形"的唯一真实来源——没有它，沿海绕只能靠撞墙猜。
+        空列表 = 周围没有海（在内陆）或 mod 还没采到地形。
+        """
+        try:
+            return [int(a) for a in self.ground.get("sea") or []]
+        except (TypeError, ValueError):
+            return []
 
     # ---------- 时间 ----------
 
