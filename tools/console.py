@@ -1,0 +1,1111 @@
+"""AI 饥荒 · 悬浮操作台。
+
+形态取舍：
+- 用**普通窗口**而不是无边框 HUD：普通窗口才有任务栏图标和最小化，
+  切到别的程序时能收进任务栏，不会变成一块关不掉的浮层。
+- 置顶是可开关的：默认压在游戏上面，但挡视线时可以取消勾选。
+- 半透明只做一点点（0.95）。再低文字就开始糊，而这块面板的价值
+  全在"扫一眼就知道现在什么情况"。
+
+面板上放四样东西，从上到下按"看的时候眼睛会先落在哪"排：
+1. 现在的身体状态（饿不饿、有没有光）
+2. AI 此刻在做什么、嘴里在说什么
+3. 手动干预的按钮
+4. 滚动日志（含 AI 每一步的调用）
+
+用法:
+    pythonw tools/console.py      # 无控制台窗口，推荐
+    python  tools/console.py      # 带控制台，能看报错
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from pathlib import Path
+from tkinter import ttk
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "agent"))
+
+from bridge import FileBridge, GAME_MOD_DIR  # noqa: E402
+
+AGENT_LOG = ROOT / "logs" / "agent.log"
+CONFIG_PATH = ROOT / "config" / "llm.json"
+PLAY_CFG = ROOT / "config" / "play.json"
+
+# 面板是 pythonw 启动的（没有控制台）。从这里 spawn 任何命令行程序，
+# 系统都会给它新建一个控制台窗口——于是屏幕上每隔两秒黑框一闪。
+# 所有子进程调用都必须带这个标志。
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def pid_alive(pid: int) -> bool:
+    """进程还在不在。
+
+    用 OpenProcess 而不是 tasklist：后者每次要起一个 cmd 进程，
+    而面板每两秒就要判一次活——那正是"屏幕上疯狂弹 cmd 窗口"的来源。
+    这里纯 Win32 调用，不开进程、不闪窗、也快得多。
+    """
+    if pid <= 0:
+        return False
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    STILL_ACTIVE = 259
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return False
+    try:
+        code = ctypes.c_ulong()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+            return False
+        return code.value == STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
+
+# ---------------------------------------------------------------------------
+# 配色：深灰底 + 高对比文字，叠在游戏画面上不刺眼
+# ---------------------------------------------------------------------------
+BG = "#14181e"
+PANEL = "#1e242c"
+EDGE = "#2f3843"
+FG = "#e6edf5"
+DIM = "#8b96a5"
+ACCENT = "#58a6ff"
+OK = "#3fb950"
+WARN = "#d29922"
+DANGER = "#f85149"
+
+FONT = ("Microsoft YaHei UI", 9)
+FONT_SMALL = ("Microsoft YaHei UI", 8)
+FONT_BOLD = ("Microsoft YaHei UI", 9, "bold")
+FONT_BIG = ("Microsoft YaHei UI", 11, "bold")
+FONT_MONO = ("Consolas", 8)
+
+PHASE = {"day": "白天", "dusk": "黄昏", "night": "黑夜"}
+
+# kernel 的输出格式： 计划 gather(product=cutgrass target=4) —— 草 0 根
+PLAN_RE = re.compile(r"计划\s+(\w+)\((.*?)\)\s*(?:——\s*(.*))?$")
+SAY_RE = re.compile(r"「(.+?)」")
+ACK_RE = re.compile(r"->\s*(完成|未完成)：(.*)")
+
+
+class Console:
+    def __init__(self) -> None:
+        self.bridge = FileBridge(GAME_MOD_DIR)
+        self.last_ack_seq = 0
+        self.proc: subprocess.Popen | None = None
+        self.log_pos = 0
+        self.ai_state = ""
+        self.plan_key = ""
+        # 决策模式：drive = 状态驱动的效用制；llm = 模型选意图。热重启沿用同一个值。
+        self.agent_mode = "drive"
+        # 代码指纹：agent/*.py 一改就自动重启内核（不用我手动杀进程）
+        self._code_sig = ""
+        self._code_check_at = 0.0
+        self._code_changed_at = 0.0
+        self._mod_sig = ""
+        self.http_srv = None
+        # 用户按过停止没有。热更新不能把用户主动停掉的 AI 又拉起来。
+        self.ai_stopped = False
+        # 上一轮内核是否活着：用来发现"内核自己死了"并让游戏收手
+        self._was_alive = False
+        # watchdog：内核意外退出（崩溃/被外部杀掉）时自动重启的限流计数。
+        # 不设限流的话，代码一旦坏了会"崩→自动拉起→再崩"无限循环。
+        self._auto_restart_at = 0.0
+        self._auto_restart_count = 0
+        # 外部内核查询的缓存（tasklist 不便宜，refresh 0.7 秒一轮）
+        self._ext_check_at = 0.0
+        self._ext_alive = False
+        self._ext_pid: int | None = None
+
+        self.root = tk.Tk()
+        self.root.title("AI 饥荒操作台")
+        self.root.configure(bg=BG)
+        # 置顶 + 轻微透明。用普通窗口而不是 overrideredirect，
+        # 这样任务栏有图标、能最小化，切走时不会变成关不掉的浮层。
+        self.topmost = tk.BooleanVar(value=True)
+        self.root.attributes("-topmost", True)
+        self.root.attributes("-alpha", 0.95)
+        self.root.geometry(self._default_geometry())
+        self.root.minsize(340, 420)
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        self._build()
+        self.refresh_mode()
+        # HTTP 服务要在界面建好之后启动：它启动时会往日志控件里写一行，
+        # 而那个控件是 _build() 造出来的。顺序反了就是 pythonw 下静默退出。
+        self._start_http()
+        self.refresh()
+
+    # ---------------------------------------------------------------- 后台能力
+    def _start_http(self, port: int = 8765) -> None:
+        """把观测服务并进本进程。
+
+        原来 serve.py 是第三个进程，三个进程各起各的、各自被判活，
+        出问题要同时看三处日志。现在它只是本进程的一个守护线程：
+        面板活着，观测就在；面板关掉，端口也就释放了。
+        （内核仍然是子进程——那是刻意的隔离：它崩了不该把界面带走。）
+        """
+        try:
+            sys.path.insert(0, str(ROOT / "tools"))
+            import serve
+            from http.server import ThreadingHTTPServer
+            import threading
+
+            self.http_srv = ThreadingHTTPServer(("127.0.0.1", port), serve.Handler)
+            threading.Thread(target=self.http_srv.serve_forever, daemon=True).start()
+            self.log(f"观测服务已就绪：http://127.0.0.1:{port}/", "ok")
+        except OSError as e:
+            # 端口被占：多半是单独的 serve.py 还在跑，不致命
+            self.log(f"观测服务未启动（{e}），可能是 serve.py 已在运行", "err")
+        except Exception as e:  # noqa: BLE001
+            self.log(f"观测服务异常：{e}", "err")
+
+    def _watch_code(self) -> None:
+        """盯 agent/*.py 的修改时间，稳定后自动重启内核。
+
+        这就是"热更新"：改完代码不用手动杀进程、也不用喊用户点按钮。
+        为什么用"重启子进程"而不是 importlib.reload：
+        决策循环正跑在某个技能里，reload 会把模块级状态（Ctx、brain、缓存）
+        换成半新半旧的组合，难查。子进程重启是干净的，代价只有 1~2 秒。
+
+        两重保护，避免"改到一半就被热重启"炸内核：
+          1. 消抖：签名变化后要连续 3 秒不再变才重启，一连串编辑合并成一次；
+          2. 预检：重启前 ast.parse 全部 agent/*.py，有语法错就暂停并提示。
+        """
+        now = time.time()
+        if now - self._code_check_at < 2.0:
+            return
+        self._code_check_at = now
+
+        files = sorted((ROOT / "agent").glob("*.py"))
+        sig = "|".join(f"{f.name}:{int(f.stat().st_mtime)}" for f in files)
+        if self._code_sig and sig != self._code_sig:
+            self._code_changed_at = now
+        self._code_sig = sig
+
+        if self._code_changed_at and now - self._code_changed_at >= 3.0:
+            running = (self.proc is not None and self.proc.poll() is None) or \
+                      self._external_kernel() is not None
+            self.log("检测到决策代码变更", "info")
+            self._code_changed_at = 0.0  # 重置，避免每 2 秒重启一次
+            # 用户主动停掉的不能自动拉起——那等于「停止」按了没用。
+            if running and not self.ai_stopped and self._code_ok():
+                self._restart_kernel()
+
+        # mod 改了热不了：Lua 是游戏启动时加载的，只能提示
+        mod = ROOT / "probe" / "modmain.lua"
+        if mod.exists():
+            msig = str(int(mod.stat().st_mtime))
+            if self._mod_sig and msig != self._mod_sig:
+                self.log("mod 已更新 —— 需要重启游戏才会生效", "err")
+            self._mod_sig = msig
+
+    def _code_ok(self) -> bool:
+        """重启前预检：所有 agent/*.py 都要能解析，少一个坏的就暂停重启。"""
+        import ast
+        for f in sorted((ROOT / "agent").glob("*.py")):
+            try:
+                ast.parse(f.read_text(encoding="utf-8"))
+            except Exception as e:  # noqa: BLE001
+                self.log(f"热更新暂停：{f.name} 语法错误（{e}），修好后再重启", "err")
+                return False
+        return True
+
+    def _restart_kernel(self) -> None:
+        was = (self.proc is not None and self.proc.poll() is None)
+        if was:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=5)
+            except Exception:  # noqa: BLE001
+                try:
+                    self.proc.kill()
+                except Exception:  # noqa: BLE001
+                    pass
+        else:
+            ext = self._external_kernel()
+            if ext is not None:
+                subprocess.run(["taskkill", "/PID", str(ext), "/F"],
+                               capture_output=True, text=True,
+                               encoding="utf-8", errors="replace",
+                               creationflags=_NO_WINDOW)
+        self.proc = None
+        self.log_pos = 0
+        self._spawn_kernel()
+        if self.proc is not None:
+            self.log(f"内核已热重启（{self.agent_mode}，pid {self.proc.pid}）", "ok")
+
+    def _should_auto_restart(self) -> bool:
+        """内核意外退出时，要不要自动拉起。三道闸防误拉/防死循环：
+
+        1. 阵亡（退出码 2）不拉——游戏里人死了，拉起内核它也会立刻再退；
+        2. 代码坏了不拉——ast 预检不过，起来还会再崩；
+        3. 限流——60 秒内最多自动重启 3 次，超过就停下等人，避免崩溃死循环。
+        """
+        if self.proc is not None and self.proc.returncode == 2:
+            return False
+        if not self._code_ok():
+            self.log("内核退出且决策代码有语法错误，暂停自动重启", "err")
+            return False
+        now = time.time()
+        if now - self._auto_restart_at > 60.0:
+            self._auto_restart_at = now
+            self._auto_restart_count = 0
+        self._auto_restart_count += 1
+        if self._auto_restart_count > 3:
+            self.log("内核 60 秒内反复崩溃，已暂停自动重启，请检查代码", "err")
+            return False
+        return True
+
+    def _work_area(self) -> tuple[int, int, int, int]:
+        """主屏可用区域 (left, top, right, bottom)，已排除任务栏。
+
+        为什么不用 winfo_screenheight()：它把任务栏也算进屏幕高度，
+        窗口按它拉满，底下会有一条永远被任务栏盖住（日志最后几行看不到）。
+        SPI_GETWORKAREA 直接问系统"我能用多大"，这才是对的。
+        """
+        try:
+            import ctypes
+
+            class RECT(ctypes.Structure):
+                _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long),
+                            ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+            r = RECT()
+            ok = ctypes.windll.user32.SystemParametersInfoW(
+                0x0030, 0, ctypes.byref(r), 0)   # SPI_GETWORKAREA
+            if ok and r.right > r.left and r.bottom > r.top:
+                return int(r.left), int(r.top), int(r.right), int(r.bottom)
+        except Exception:  # noqa: BLE001  非 Windows / 权限异常时退回 Tk 的值
+            pass
+        return 0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+
+    def _default_geometry(self) -> str:
+        """默认停在主屏最右侧，上下拉满。
+
+        宽度保持窄条（游戏开最大化时只占右边一条），高度吃满可用区域——
+        日志区是唯一会伸展的控件，窗口一高，它就自己变高，不用另外配权重。
+        """
+        w = 372
+        left, top, right, bottom = self._work_area()
+        h = max(420, bottom - top)
+        x = max(left, right - w)      # 贴右边
+        return f"{w}x{h}+{x}+{top}"
+
+    # ------------------------------------------------------------------ 布局
+    def _build(self) -> None:
+        outer = tk.Frame(self.root, bg=BG)
+        outer.pack(fill="both", expand=True, padx=8, pady=8)
+
+        # ---------- 1. 身体状态 ----------
+        st = tk.Frame(outer, bg=PANEL, highlightbackground=EDGE, highlightthickness=1)
+        st.pack(fill="x")
+
+        head = tk.Frame(st, bg=PANEL)
+        head.pack(fill="x", padx=8, pady=(6, 0))
+        self.dot = tk.Label(head, text="●", fg=DANGER, bg=PANEL, font=FONT_SMALL)
+        self.dot.pack(side="left")
+        self.lbl_when = tk.Label(head, text="未连接", fg=FG, bg=PANEL, font=FONT_BIG)
+        self.lbl_when.pack(side="left", padx=(5, 0))
+        self.lbl_ai = tk.Label(head, text="AI 空闲", fg=WARN, bg=PANEL, font=FONT_SMALL)
+        self.lbl_ai.pack(side="right", padx=(0, 8))
+        tk.Button(head, text="设置", command=self.open_settings, fg=DIM, bg=PANEL,
+                  activebackground=EDGE, activeforeground=FG, bd=0,
+                  font=FONT_SMALL, cursor="hand2").pack(side="right", padx=(0, 6))
+
+        self.lbl_vitals = tk.Label(st, text="—", fg=FG, bg=PANEL,
+                                   font=FONT_MONO, anchor="w")
+        self.lbl_vitals.pack(fill="x", padx=8, pady=(2, 0))
+        self.lbl_where = tk.Label(st, text="—", fg=DIM, bg=PANEL,
+                                  font=FONT_MONO, anchor="w")
+        self.lbl_where.pack(fill="x", padx=8, pady=(0, 2))
+
+        # 模式必须常驻显示。之前把"规则模式（无密钥）"混在日志里，
+        # 结果看的人以为 AI 在决策，其实是 if 链在跑。
+        self.lbl_mode = tk.Label(st, text="检查配置…", fg=DIM, bg=PANEL,
+                                 font=FONT_SMALL, anchor="w")
+        self.lbl_mode.pack(fill="x", padx=8, pady=(0, 6))
+
+        # ---------- 2. AI 此刻 ----------
+        now = tk.Frame(outer, bg=PANEL, highlightbackground=EDGE, highlightthickness=1)
+        now.pack(fill="x", pady=(6, 0))
+        tk.Label(now, text="正在做", fg=DIM, bg=PANEL, font=FONT_SMALL,
+                 anchor="w").pack(fill="x", padx=8, pady=(5, 0))
+        self.lbl_plan = tk.Label(now, text="（等待 AI 启动）", fg=ACCENT, bg=PANEL,
+                                 font=FONT_BIG, anchor="w", justify="left",
+                                 wraplength=330)
+        self.lbl_plan.pack(fill="x", padx=8)
+        self.lbl_why = tk.Label(now, text="", fg=DIM, bg=PANEL, font=FONT_SMALL,
+                                anchor="w", justify="left", wraplength=330)
+        self.lbl_why.pack(fill="x", padx=8)
+        self.lbl_say = tk.Label(now, text="", fg=WARN, bg=PANEL, font=FONT,
+                                anchor="w", justify="left", wraplength=330)
+        self.lbl_say.pack(fill="x", padx=8, pady=(2, 6))
+
+        # ---------- 3. 托管开关 ----------
+        ctl = tk.Frame(outer, bg=BG)
+        ctl.pack(fill="x", pady=(6, 0))
+        self.btn_start = tk.Button(ctl, text="▶  开始 AI", command=self.start_agent,
+                                   fg="#0d1117", bg=OK, activebackground="#56d364",
+                                   bd=0, font=FONT_BOLD, cursor="hand2")
+        self.btn_start.pack(side="left", fill="x", expand=True, ipady=5)
+        self.btn_stop = tk.Button(ctl, text="■  停止", command=self.stop_agent,
+                                  fg="white", bg="#4a2020", activebackground=DANGER,
+                                  bd=0, font=FONT_BOLD, cursor="hand2")
+        self.btn_stop.pack(side="left", padx=(5, 0), ipady=5)
+
+        # ---- 启动游戏 ----
+        # 放在这里是因为它属于"把 AI 跑起来"这条流程的第一步：
+        # 开游戏 → 进世界 → 点开始 AI。崩过一次之后这条流程要能自己走完，
+        # 不用再切到 Steam 去点。
+        gamerow = tk.Frame(outer, bg=BG)
+        gamerow.pack(fill="x", pady=(4, 0))
+        self.btn_launch = tk.Button(gamerow, text="启动游戏", command=self.launch_game,
+                                    fg=FG, bg=PANEL, activebackground=EDGE,
+                                    activeforeground=FG, bd=0, font=FONT,
+                                    cursor="hand2")
+        self.btn_launch.pack(side="left", fill="x", expand=True, ipady=4)
+        tk.Button(gamerow, text="关闭游戏", command=self.close_game, fg=DIM, bg=PANEL,
+                  activebackground=EDGE, activeforeground=FG, bd=0, font=FONT_SMALL,
+                  cursor="hand2").pack(side="left", padx=(5, 0), ipady=4)
+        tk.Button(gamerow, text="重载采样", command=self.resample, fg=DIM, bg=PANEL,
+                  activebackground=EDGE, bd=0, font=FONT_SMALL,
+                  cursor="hand2").pack(side="left", padx=(5, 0), ipady=4)
+
+        # ---- 死后行为 ----
+        # 死亡后：勾上则 5 秒后先看角色有没有复活（复活石/肉块雕像），
+        # 复活了就接着这一世；没复活就自动开下一局——走游戏死亡屏「重试」
+        # 按钮同一条路（DeleteSlot 保留设置 + StartNextInstance 重新生成），
+        # 不是以前手写 StartSurvivalMode({}) 那个崩 worldgen 的老路。
+        deathrow = tk.Frame(outer, bg=BG)
+        deathrow.pack(fill="x", pady=(4, 0))
+        self.var_auto = tk.BooleanVar(value=bool(self.play_cfg().get("auto_reincarnate")))
+        tk.Checkbutton(
+            deathrow, text="死后 5 秒自动继续（复活则续命，否则开下一局）", variable=self.var_auto,
+            command=self.save_play_cfg, fg=FG, bg=BG, selectcolor=PANEL,
+            activebackground=BG, activeforeground=FG, bd=0,
+            font=FONT_SMALL, cursor="hand2", highlightthickness=0,
+        ).pack(side="left")
+
+        # ---------- 4. 手动动作 ----------
+        grid = tk.Frame(outer, bg=BG)
+        grid.pack(fill="x", pady=(6, 0))
+        acts = [
+            ("探索", lambda: self.send("explore", legs=3)),
+            ("草", lambda: self.send("gather", kind="cutgrass", radius=22)),
+            ("树枝", lambda: self.send("gather", kind="twigs", radius=22)),
+            ("砍树", lambda: self.send("chop", radius=18)),
+            ("捡东西", lambda: self.send("pickup", kind="any", radius=12)),
+            ("生火", lambda: self.send("craft", name="campfire")),
+            ("火把", lambda: self.send("craft", name="torch")),
+            ("吃", lambda: self.send("eat", kind="any")),
+            ("停下", lambda: self.send("stop")),
+        ]
+        for i, (text, fn) in enumerate(acts):
+            tk.Button(grid, text=text, command=fn, fg=FG, bg=PANEL,
+                      activebackground=EDGE, activeforeground=FG, bd=0,
+                      font=FONT, cursor="hand2").grid(
+                row=i // 3, column=i % 3, sticky="ew", padx=2, pady=2)
+        for c in range(3):
+            grid.columnconfigure(c, weight=1, uniform="btn")
+
+        # ---------- 5. 指令 ----------
+        row = tk.Frame(outer, bg=BG)
+        row.pack(fill="x", pady=(4, 0))
+        self.entry = tk.Entry(row, bg=PANEL, fg=FG, insertbackground=FG,
+                              relief="flat", font=FONT_MONO)
+        self.entry.pack(side="left", fill="x", expand=True, ipady=5)
+        self.entry.bind("<Return>", lambda _e: self.send_raw())
+        tk.Button(row, text="发送", command=self.send_raw, fg="#0d1117", bg=ACCENT,
+                  activebackground="#79b8ff", bd=0, font=FONT, padx=12,
+                  cursor="hand2").pack(side="left", padx=(5, 0))
+
+        # ---------- 6. 日志 ----------
+        bottom = tk.Frame(outer, bg=BG)
+        bottom.pack(fill="both", expand=True, pady=(6, 0))
+        head2 = tk.Frame(bottom, bg=BG)
+        head2.pack(fill="x")
+        tk.Label(head2, text="运行日志", fg=DIM, bg=BG, font=FONT_SMALL).pack(side="left")
+        tk.Checkbutton(head2, text="置顶", variable=self.topmost,
+                       command=self.toggle_topmost, fg=DIM, bg=BG,
+                       activebackground=BG, activeforeground=FG, selectcolor=PANEL,
+                       font=FONT_SMALL, bd=0,
+                       highlightthickness=0).pack(side="right")
+        tk.Button(head2, text="清空", command=self.clear_log, fg=DIM, bg=BG,
+                  activebackground=BG, activeforeground=FG, bd=0,
+                  font=FONT_SMALL, cursor="hand2").pack(side="right", padx=6)
+
+        wrap = tk.Frame(bottom, bg=PANEL)
+        wrap.pack(fill="both", expand=True)
+        self.text = tk.Text(wrap, bg=PANEL, fg=DIM, font=FONT_MONO, bd=0,
+                            wrap="word", state="disabled", height=8)
+        sb = ttk.Scrollbar(wrap, orient="vertical", command=self.text.yview)
+        self.text.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.text.pack(side="left", fill="both", expand=True)
+        self.text.tag_configure("ok", foreground=OK)
+        self.text.tag_configure("err", foreground=DANGER)
+        self.text.tag_configure("info", foreground=ACCENT)
+        self.text.tag_configure("say", foreground=WARN)
+
+    # ------------------------------------------------------------------ 行为
+    def toggle_topmost(self) -> None:
+        self.root.attributes("-topmost", bool(self.topmost.get()))
+
+    def log(self, msg: str, tag: str = "") -> None:
+        stamp = time.strftime("%H:%M:%S")
+        self.text.config(state="normal")
+        self.text.insert("end", f"{stamp} {msg}\n", tag)
+        if int(self.text.index("end-1c").split(".")[0]) > 400:
+            self.text.delete("1.0", "120.0")
+        self.text.see("end")
+        self.text.config(state="disabled")
+
+    def send(self, cmd: str, **fields) -> None:
+        try:
+            self.bridge.send(cmd, **fields)
+            args = " ".join(f"{k}={v}" for k, v in fields.items())
+            self.log(f"→ {cmd} {args}", "info")
+        except Exception as e:  # noqa: BLE001 - 面板不能因为一次发送失败就死
+            self.log(f"发送失败：{e}", "err")
+
+    def send_raw(self) -> None:
+        text = self.entry.get().strip()
+        if not text:
+            return
+        parts = text.split()
+        cmd, fields = parts[0], {}
+        for item in parts[1:]:
+            if "=" in item:
+                k, v = item.split("=", 1)
+                fields[k] = v
+        self.entry.delete(0, "end")
+        self.send(cmd, **fields)
+
+    def resample(self) -> None:
+        self.send("sample", v=0.5)
+
+    # ------------------------------------------------------------------ 模型
+    def _llm_status(self) -> tuple[str, str]:
+        """当前到底是谁在做决定。这一行比任何日志都重要。"""
+        try:
+            from llm import LLMClient
+
+            c = LLMClient.load()
+        except Exception as e:  # noqa: BLE001
+            return f"配置读取失败：{e}", DANGER
+
+        if c.provider == "local" and c.available:
+            return f"AI 模式 · 本地 {c.model}（{c.base_url}）", OK
+        if c.available:
+            return f"AI 模式 · {c.model}（密钥来自{c.key_source}）", OK
+        return "规则模式 · 未配置密钥，不会调用模型", WARN
+
+    def refresh_mode(self) -> None:
+        text, color = self._llm_status()
+        self.lbl_mode.config(text=text, fg=color)
+
+    def open_settings(self) -> None:
+        """模型设置弹窗。改完要重启 AI 才生效——内核是启动时读配置的。"""
+        cfg: dict = {}
+        try:
+            cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            pass
+
+        win = tk.Toplevel(self.root)
+        win.title("模型设置")
+        win.configure(bg=BG)
+        win.transient(self.root)
+        win.grab_set()
+
+        # ttk 的默认主题在深色背景下是白底黑字，很刺眼
+        style = ttk.Style(win)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure("TCombobox", fieldbackground=PANEL, background=PANEL,
+                        foreground=FG, arrowcolor=DIM)
+
+        body = tk.Frame(win, bg=BG)
+        body.pack(fill="both", expand=True, padx=14, pady=(12, 6))
+        body.columnconfigure(1, weight=1)
+
+        vars_: dict[str, tk.StringVar] = {}
+        rows = [
+            ("provider", "服务商"),
+            ("model", "模型"),
+            ("base_url", "接口地址"),
+            ("api_key", "API Key"),
+            ("timeout", "超时（秒）"),
+        ]
+        for i, (key, label) in enumerate(rows):
+            tk.Label(body, text=label, fg=DIM, bg=BG, font=FONT_SMALL,
+                     anchor="w").grid(row=i, column=0, sticky="w", pady=3)
+            var = tk.StringVar(value=str(cfg.get(key) or ""))
+            vars_[key] = var
+            if key == "provider":
+                w: tk.Widget = ttk.Combobox(body, textvariable=var, state="readonly",
+                                            values=["deepseek", "openai", "local"])
+            else:
+                w = tk.Entry(body, textvariable=var, bg=PANEL, fg=FG,
+                             insertbackground=FG, relief="flat", font=FONT_MONO,
+                             show="*" if key == "api_key" else "")
+            w.grid(row=i, column=1, sticky="ew", pady=3, padx=(8, 0), ipady=3)
+
+        # 切换服务商时带出默认值，省得用户去查 base_url
+        presets = {
+            "deepseek": ("https://api.deepseek.com", "deepseek-chat"),
+            "openai": ("https://api.openai.com/v1", "gpt-4o-mini"),
+            "local": ("http://127.0.0.1:11434/v1", "qwen2.5:14b"),
+        }
+
+        def on_provider(*_a) -> None:
+            p = vars_["provider"].get()
+            if p in presets:
+                vars_["base_url"].set(presets[p][0])
+                vars_["model"].set(presets[p][1])
+
+        vars_["provider"].trace_add("write", on_provider)
+
+        tip = tk.Label(body, text="密钥保存在 config/llm.json（仅本机），环境变量优先。",
+                       fg=DIM, bg=BG, font=FONT_SMALL, anchor="w", justify="left",
+                       wraplength=330)
+        tip.grid(row=len(rows), column=0, columnspan=2, sticky="w", pady=(8, 0))
+
+        status = tk.Label(win, text="", fg=DIM, bg=BG, font=FONT_SMALL,
+                          anchor="w", justify="left", wraplength=360)
+        status.pack(fill="x", padx=14)
+
+        def collect() -> dict:
+            out: dict = {}
+            for k, v in vars_.items():
+                val = v.get().strip()
+                if k == "timeout":
+                    try:
+                        val = int(float(val or 45))
+                    except ValueError:
+                        val = 45
+                out[k] = val
+            return out
+
+        def do_test() -> None:
+            status.config(text="正在连接…", fg=DIM)
+            win.update_idletasks()
+            payload = collect()
+
+            def work() -> None:
+                try:
+                    from llm import LLMClient
+
+                    # api_key_env 置空：测试时只用界面上填的那个，
+                    # 免得环境变量里的旧密钥把结果盖掉，测了个寂寞
+                    c = LLMClient({**payload, "api_key_env": "", "timeout": 20})
+                    if not c.available:
+                        raise RuntimeError("没有密钥（本地 provider 可忽略）")
+                    resp = c.chat([{"role": "user", "content": "回复一个字：好"}])
+                    txt = resp["choices"][0]["message"]["content"][:24]
+                    msg, color = f"连接成功：{txt}", OK
+                except Exception as e:  # noqa: BLE001
+                    msg, color = f"失败：{e}", DANGER
+                self.root.after(0, lambda: status.config(text=msg, fg=color))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def do_save() -> None:
+            cfg.update(collect())
+            try:
+                CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+                CONFIG_PATH.write_text(
+                    json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8"
+                )
+            except OSError as e:
+                status.config(text=f"保存失败：{e}", fg=DANGER)
+                return
+            self.refresh_mode()
+            self.log("设置已保存。重启 AI 才会生效（内核在启动时读配置）", "ok")
+            win.destroy()
+
+        btns = tk.Frame(win, bg=BG)
+        btns.pack(fill="x", padx=14, pady=(8, 12))
+        tk.Button(btns, text="测试连接", command=do_test, fg=FG, bg=PANEL,
+                  activebackground=EDGE, bd=0, font=FONT, padx=12,
+                  cursor="hand2").pack(side="left", ipady=4)
+        tk.Button(btns, text="保存", command=do_save, fg="#0d1117", bg=ACCENT,
+                  activebackground="#79b8ff", bd=0, font=FONT_BOLD, padx=18,
+                  cursor="hand2").pack(side="right", ipady=4)
+        tk.Button(btns, text="取消", command=win.destroy, fg=DIM, bg=BG,
+                  activebackground=BG, bd=0, font=FONT,
+                  cursor="hand2").pack(side="right", padx=8)
+
+        win.update_idletasks()
+        x = self.root.winfo_x() + (self.root.winfo_width() - win.winfo_width()) // 2
+        y = self.root.winfo_y() + 70
+        win.geometry(f"+{max(0, x)}+{max(0, y)}")
+
+    # ------------------------------------------------------------------ 游戏
+    def _game_running(self) -> bool:
+        """查进程而不是查窗口：窗口可能被最小化，进程才是真的。
+        用 bytes 比较，绕开 tasklist 的中文输出编码问题。"""
+        try:
+            out = subprocess.run(
+                ["tasklist", "/FI", "IMAGENAME eq dontstarve_steam.exe", "/NH"],
+                capture_output=True, timeout=6,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).stdout
+            return b"dontstarve" in out.lower()
+        except Exception:  # noqa: BLE001
+            return False
+
+    def launch_game(self) -> None:
+        if self._game_running():
+            self.log("游戏已经在跑了", "info")
+            return
+        try:
+            os.startfile("steam://rungameid/219740")  # noqa: S606 - 拉起 Steam 协议
+        except OSError as e:
+            self.log(f"启动失败：{e}", "err")
+            return
+        self.log("已请求 Steam 启动。通常 30~90 秒（Steam 要先查一次着色器清单）", "info")
+        self.log("等它进世界之后，再点「开始 AI」", "info")
+
+    def close_game(self) -> None:
+        """关掉游戏。就一件事，不做别的。"""
+        if not self._game_running():
+            self.log("游戏本来就没在跑", "info")
+            return
+        # 先停 AI：游戏进程没了它还发指令，会刷一屏"无回执"。
+        if (self.proc is not None and self.proc.poll() is None) or self._external_kernel():
+            self.stop_agent()
+        try:
+            subprocess.run(["taskkill", "/IM", "dontstarve_steam.exe", "/F"],
+                           capture_output=True, text=True, timeout=8,
+                           encoding="utf-8", errors="replace",
+                           creationflags=_NO_WINDOW)
+        except Exception as e:  # noqa: BLE001
+            self.log(f"关闭失败：{e}", "err")
+            return
+        self.log("已关闭游戏（存档由游戏自己保存）", "info")
+
+    def clear_log(self) -> None:
+        self.text.config(state="normal")
+        self.text.delete("1.0", "end")
+        self.text.config(state="disabled")
+
+    def on_close(self) -> None:
+        try:
+            if self.http_srv is not None:
+                self.http_srv.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+        """关面板就顺手停掉 AI。
+
+        反过来做（面板关了但 AI 还在后台跑）最容易出事故：
+        人以为停了，实际上角色还在自己走，而你没有任何观察窗口。
+        """
+        self.stop_agent()
+        self.root.destroy()
+
+    # ------------------------------------------------------------------ 托管
+    def _external_kernel(self) -> int | None:
+        """内核是不是已经被别人拉起来了（比如我从命令行直接启动）。
+
+        面板自己启动的进程有 self.proc 可查，但外部启动的没有。
+        没有这层判断，用户在面板再点一次「开始 AI」就会跑出第二个内核，
+        两个内核同时往 cmd.json 塞指令——看起来像抽搐，很难查。
+        """
+        path = ROOT / "logs" / "kernel.pid"
+        try:
+            pid = int(path.read_text(encoding="utf-8").strip())
+        except Exception:  # noqa: BLE001
+            return None
+        return pid if pid_alive(pid) else None
+
+    def start_agent(self) -> None:
+        self.ai_stopped = False
+        if self.proc is not None and self.proc.poll() is None:
+            self.log("AI 已经在跑了", "info")
+            return
+        ext = self._external_kernel()
+        if ext is not None:
+            self.log(f"AI 已在运行（内核 PID {ext}，由外部启动），不会重复启动", "info")
+            return
+
+        try:
+            st = self.bridge.read_state()
+        except Exception:  # noqa: BLE001
+            st = None
+        if not st:
+            self.log("还没读到游戏状态：先在游戏里进世界，确认 mod 已加载", "err")
+            return
+
+        # 启动前先说实话。没有密钥的时候它照样会动，但那是规则在动，
+        # 不是模型在动——不说清楚，看的人会以为在看 AI 决策。
+        try:
+            from llm import LLMClient
+
+            if not LLMClient.load().available:
+                self.log("注意：未配置密钥，这次是规则模式，不会调用模型。点「设置」可配置。", "err")
+        except Exception:  # noqa: BLE001
+            pass
+
+        AGENT_LOG.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            AGENT_LOG.write_text("", encoding="utf-8")
+        except OSError:
+            pass
+        self.log_pos = 0
+        self.lbl_plan.config(text="启动中…", fg=DIM)
+        self.lbl_why.config(text="")
+        self.lbl_say.config(text="")
+
+        self._spawn_kernel()
+        if self.proc is not None:
+            self.log(f"AI 已接管（pid {self.proc.pid}）", "ok")
+
+    def _spawn_kernel(self) -> None:
+        """拉起决策内核。启动、手动重启、代码热重启共用这一段。"""
+        try:
+            AGENT_LOG.parent.mkdir(parents=True, exist_ok=True)
+            out = open(AGENT_LOG, "a", encoding="utf-8")
+            # 双保险：kernel 自己会 reconfigure 成 UTF-8，这里再从环境变量
+            # 压一层。任何一个环节漏了，中文都会变成一屏问号。
+            env = dict(os.environ)
+            env["PYTHONIOENCODING"] = "utf-8"
+            env["PYTHONUTF8"] = "1"
+            self.proc = subprocess.Popen(
+                [sys.executable, str(ROOT / "agent" / "kernel.py"), "--agent", self.agent_mode],
+                cwd=str(ROOT),
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                env=env,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception as e:  # noqa: BLE001
+            self.log(f"启动失败：{e}", "err")
+
+    def stop_agent(self) -> None:
+        """停止 AI：先断决策源，再让游戏停手。
+
+        只杀进程是不够的。砍树连挥是 mod 侧自己排的（最多 30 斧），
+        走位是引擎已经接下的 WALKTO——内核死了这些还会跑十几秒，
+        看起来就是"按了停止，人物还在动"。
+        所以顺序必须是：先把决策源断干净，再发 stop 让游戏取消动作。
+        """
+        killed = self._kill_kernels()
+        # 让游戏自己停手：取消排队动作 + 停住走位 + 让连挥让位。
+        # 这一步和杀进程是两件事，少做一步就会"人在动"。
+        self.ai_stopped = True
+        self._was_alive = False
+        self.send("stop")
+
+        if killed:
+            self.log(f"AI 已停止（内核 {'/'.join(str(k) for k in killed)}）", "info")
+        else:
+            self.log("AI 本来就没在跑，已让游戏取消当前动作", "info")
+        self.lbl_plan.config(text="（已停止）", fg=DIM)
+        self.lbl_say.config(text="")
+        # 确认游戏真的停下来了，而不是只在面板上显示「已停止」
+        self.root.after(900, self._confirm_stop)
+
+    def _kill_kernels(self) -> list[int]:
+        """杀掉所有在跑的内核，返回被杀掉的 PID。
+
+        三条来源都要查：面板自己拉起的、kernel.pid 记的、logs/kernels/*.pid 登记的。
+        只查前两个的话，某个 pid 文件被覆盖或删除时就会漏——
+        漏一个的表现正是"停止按了没反应"，而且没有任何报错。
+        """
+        pids: list[int] = []
+        if self.proc is not None and self.proc.poll() is None:
+            pids.append(self.proc.pid)
+        ext = self._external_kernel()
+        if ext is not None:
+            pids.append(ext)
+
+        reg_dir = ROOT / "logs" / "kernels"
+        for f in reg_dir.glob("*.pid"):
+            try:
+                pid = int(f.read_text(encoding="utf-8").strip())
+            except Exception:  # noqa: BLE001
+                continue
+            if self._pid_alive(pid):
+                pids.append(pid)
+            else:
+                # 崩溃/强杀留下的残牌，顺手清掉，免得下次又白查一遍
+                try:
+                    f.unlink()
+                except Exception:  # noqa: BLE001
+                    pass
+
+        done: list[int] = []
+        for pid in sorted(set(pids)):
+            if pid == os.getpid():
+                continue
+            try:
+                subprocess.run(["taskkill", "/PID", str(pid), "/F"],
+                               capture_output=True, text=True, timeout=5,
+                               encoding="utf-8", errors="replace",
+                               creationflags=_NO_WINDOW)
+                done.append(pid)
+            except Exception:  # noqa: BLE001
+                pass
+            # taskkill /F 不会走内核的 finally，登记文件得这边清掉，
+            # 否则下次点停止还要先花一次 tasklist 去验尸
+            try:
+                (reg_dir / f"{pid}.pid").unlink()
+            except Exception:  # noqa: BLE001
+                pass
+        # 自己那个 Popen 对象要收尾，否则 poll() 仍报"在跑"
+        if self.proc is not None and self.proc.pid in done:
+            try:
+                self.proc.wait(timeout=2)
+            except Exception:  # noqa: BLE001
+                pass
+        self.proc = None
+        return done
+
+    def _pid_alive(self, pid: int) -> bool:
+        return pid_alive(pid)
+
+    def _confirm_stop(self) -> None:
+        """读回执确认游戏侧真的停了。"""
+        try:
+            ack = self.bridge.read_ack()
+        except Exception:  # noqa: BLE001
+            ack = None
+        if ack and "停" in str(ack[2]):
+            self.log(f"游戏已确认停下：{ack[2]}", "ok")
+        elif ack:
+            self.log(f"最近一条回执：{ack[2]}", "info")
+
+    # ---------------------------------------------------------------- 死后行为
+    def play_cfg(self) -> dict:
+        """玩法开关（死后是否自动重来）。
+
+        存文件而不是只放内存：内核是长跑子进程，它自己在死亡那一刻读这个文件。
+        面板只管写，内核只管读，两边不需要通信协议。
+        """
+        try:
+            return json.loads(PLAY_CFG.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return {}
+
+    def save_play_cfg(self) -> None:
+        cfg = self.play_cfg()
+        cfg["auto_reincarnate"] = bool(self.var_auto.get())
+        cfg.setdefault("delay_sec", 5)
+        try:
+            PLAY_CFG.parent.mkdir(parents=True, exist_ok=True)
+            PLAY_CFG.write_text(json.dumps(cfg, ensure_ascii=False, indent=2),
+                                encoding="utf-8")
+            state = "勾上：死后复活则续命，否则自动开下一局" if cfg["auto_reincarnate"] else "取消勾选：死后一律停下等你"
+            self.log(f"死后行为已更新 —— {state}", "info")
+        except Exception as e:  # noqa: BLE001
+            self.log(f"保存失败：{e}", "err")
+
+    def _tail_agent(self) -> None:
+        """增量读取 kernel 输出，并把"计划 / 理由 / 台词"提到面板上。"""
+        try:
+            if not AGENT_LOG.exists():
+                return
+            size = AGENT_LOG.stat().st_size
+            if size < self.log_pos:
+                self.log_pos = 0
+            if size <= self.log_pos:
+                return
+            with open(AGENT_LOG, "r", encoding="utf-8", errors="replace") as f:
+                f.seek(self.log_pos)
+                chunk = f.read(30000)
+                self.log_pos = f.tell()
+        except Exception:  # noqa: BLE001
+            return
+
+        for ln in chunk.splitlines():
+            line = ln.rstrip()
+            if not line.strip():
+                continue
+            self.log("  " + line.strip()[:120])
+
+            m = PLAN_RE.search(line)
+            if m:
+                skill, args, why = m.group(1), m.group(2), (m.group(3) or "")
+                key = f"{skill}({args})"
+                if key != self.plan_key:
+                    self.plan_key = key
+                    self.lbl_plan.config(text=f"{skill}({args})", fg=ACCENT)
+                self.lbl_why.config(text=why)
+                continue
+
+            s = SAY_RE.search(line)
+            if s:
+                self.lbl_say.config(text=f"「{s.group(1)}」")
+                continue
+
+            a = ACK_RE.search(line)
+            if a:
+                ok = a.group(1) == "完成"
+                self.lbl_why.config(
+                    text=f"{'✓' if ok else '✗'} {a.group(2)[:40]}",
+                    fg=DIM if ok else DANGER,
+                )
+
+    # ------------------------------------------------------------------ 刷新
+    def refresh(self) -> None:
+        try:
+            st = self.bridge.read_state()
+        except Exception:  # noqa: BLE001
+            st = None
+
+        if not st:
+            self.dot.config(fg=DANGER)
+            self.lbl_when.config(text="未连接", fg=DANGER)
+            self.lbl_vitals.config(text="等待游戏写入 state.json")
+            self.lbl_where.config(text="请先在游戏里进入世界")
+        else:
+            p = st.get("player") or {}
+            w = st.get("world") or {}
+            self.dot.config(fg=OK)
+
+            day = w.get("day")
+            ph = PHASE.get(str(w.get("phase")), str(w.get("phase")))
+            season = {"autumn": "秋", "winter": "冬", "spring": "春", "summer": "夏"}.get(
+                str(w.get("season")), "")
+            self.lbl_when.config(text=f"第 {day} 天 · {ph} {season}".strip(), fg=FG)
+
+            hp, hmax = p.get("health") or 0, p.get("health_max") or 1
+            hu, humax = p.get("hunger") or 0, p.get("hunger_max") or 1
+            sa, samax = p.get("sanity") or 0, p.get("sanity_max") or 1
+            self.lbl_vitals.config(
+                text=f"血 {hp:3.0f}/{hmax:.0f}   饿 {hu:3.0f}/{humax:.0f}   智 {sa:3.0f}/{samax:.0f}"
+            )
+
+            x, z = p.get("x") or 0, p.get("z") or 0
+            counts = p.get("counts") or {}
+            slots = len(p.get("inventory") or [])
+            parts = [f"({x:.0f}, {z:.0f})", f"包 {slots}/15"]
+            if p.get("equipped"):
+                fuel = p.get("hand_fuel")
+                tag = p["equipped"]
+                if fuel is not None:
+                    tag += f" {fuel:.0%}"
+                parts.append(f"手持 {tag}")
+            bag = " ".join(f"{k}×{v}" for k, v in list(counts.items())[:3])
+            if bag:
+                parts.append(bag)
+            self.lbl_where.config(text="   ".join(parts))
+
+        # 回执
+        try:
+            ack = self.bridge.read_ack()
+        except Exception:  # noqa: BLE001
+            ack = None
+        if ack and ack[0] > self.last_ack_seq:
+            seq, result, detail = ack
+            self.last_ack_seq = seq
+            self.log(f"{'✓' if result == 'ok' else '✗'} {detail}",
+                     "ok" if result == "ok" else "err")
+
+        # AI 状态
+        alive, kpid = self._kernel_alive()
+        if self._was_alive and not alive and not self.ai_stopped:
+            # 内核自己没了（崩了/被外部杀掉），但游戏侧可能还在执行它最后发的动作。
+            # 这种情况下用户看到的是"AI 明明停了，人物还在走"——顺手收掉。
+            self.send("stop")
+            # watchdog：意外退出（非阵亡、非代码坏、限流内）自动拉起。
+            if self._should_auto_restart():
+                self.log("内核意外退出，watchdog 自动重启", "warn")
+                self._restart_kernel()
+            else:
+                self.log("内核已退出，已让游戏取消当前动作", "info")
+        self._was_alive = alive
+
+        if alive:
+            text, color = f"AI 运行中 · {kpid}", OK
+        elif self.ai_stopped:
+            text, color = "AI 已停止", DIM
+        elif self.proc is not None and self.proc.returncode == 2:
+            # 内核用退出码 2 表示"人死了，我停下了"。这不是故障，
+            # 所以文案要说清楚下一步该做什么，而不是丢一个数字给用户。
+            text, color = "已阵亡 · 重开游戏进世界后点「开始 AI」", WARN
+        elif self.proc is not None:
+            text, color = f"AI 已退出 · {self.proc.returncode}", DIM
+        else:
+            text, color = "AI 空闲", WARN
+        if text != self.ai_state:
+            self.ai_state = text
+            self.lbl_ai.config(text=text, fg=color)
+
+        if alive:
+            self._tail_agent()
+        self._watch_code()
+
+        self.root.after(700, self.refresh)
+
+    def _kernel_alive(self) -> tuple[bool, int | None]:
+        """内核在不在跑，附带 PID。
+
+        面板自己拉起的看 self.proc；外部拉起的（我从命令行启动的那种）只能看 pid 文件。
+        外部查询要跑一次 tasklist，而 refresh 是 0.7 秒一轮，所以缓存 2 秒。
+        """
+        if self.proc is not None:
+            if self.proc.poll() is None:
+                return True, self.proc.pid
+            return False, None
+        now = time.time()
+        if now - self._ext_check_at < 2.0:
+            return self._ext_alive, self._ext_pid
+        self._ext_check_at = now
+        pid = self._external_kernel()
+        self._ext_alive, self._ext_pid = (pid is not None), pid
+        return self._ext_alive, self._ext_pid
+
+
+def _log_crash(exc, val, tb) -> None:
+    """Tkinter 回调里的异常在 pythonw 下会被静默吞掉，窗口直接消失。
+
+    没有这个钩子，下次崩了就只能猜。错误落到 logs/console_error.log。
+    """
+    import traceback
+
+    try:
+        path = ROOT / "logs" / "console_error.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(traceback.format_exception(exc, val, tb)), encoding="utf-8")
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _single_instance() -> bool:
+    """命名互斥体做单实例。
+
+    之前用"占一个本地端口"，问题是进程被强杀之后端口可能还占着一会儿，
+    新实例 bind 失败就静默退出——用户看到的是"双击没反应"，
+    这比多开一个窗口难查得多。互斥体随进程结束自动释放，没有这个尾巴。
+    """
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateMutexW(None, False, "Local\\AIPlayStarveConsole")
+        return kernel32.GetLastError() != 183  # ERROR_ALREADY_EXISTS
+    except Exception:  # noqa: BLE001 - 非 Windows 或 ctypes 不可用时不拦
+        return True
+
+
+if __name__ == "__main__":
+    if not _single_instance():
+        sys.exit(0)
+
+    app = Console()
+    app.root.report_callback_exception = _log_crash
+    app.root.mainloop()

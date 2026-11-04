@@ -1,0 +1,2915 @@
+{
+ "source": "C:\\Program Files (x86)\\Steam\\steamapps\\common\\dont_starve\\data\\scripts",
+ "tuning": {
+  "ABIGAIL_DAMAGE_PER_SECOND": 20.0,
+  "ABIGAIL_DMG_PERIOD": 1.5,
+  "ABIGAIL_DMG_PLAYER_PERCENT": 0.25,
+  "ABIGAIL_HEALTH": 600.0,
+  "ABIGAIL_SPEED": 5.0,
+  "ANCIENT": 0.0,
+  "ARMORGRASS": 225.0,
+  "ARMORGRASS_ABSORPTION": 0.6,
+  "ARMORMARBLE": 1050.0,
+  "ARMORMARBLE_ABSORPTION": 0.95,
+  "ARMORMARBLE_SLOW": 0.7,
+  "ARMORRUINS": 1800.0,
+  "ARMORRUINS_ABSORPTION": 0.9,
+  "ARMORSLURPER": 600.0,
+  "ARMORSLURPER_ABSORPTION": 0.6,
+  "ARMORSLURPER_SLOW_HUNGER": 0.6,
+  "ARMORSNURTLESHELL": 1050.0,
+  "ARMORSNURTLESHELL_ABSORPTION": 0.6,
+  "ARMORWOOD": 450.0,
+  "ARMORWOOD_ABSORPTION": 0.8,
+  "ARMOR_BEEHAT": 750.0,
+  "ARMOR_BEEHAT_ABSORPTION": 0.8,
+  "ARMOR_FOOTBALLHAT": 450.0,
+  "ARMOR_FOOTBALLHAT_ABSORPTION": 0.8,
+  "ARMOR_RUINSHAT": 1200.0,
+  "ARMOR_RUINSHAT_ABSORPTION": 0.9,
+  "ARMOR_RUINSHAT_COOLDOWN": 5.0,
+  "ARMOR_RUINSHAT_DMG_AS_SANITY": 0.05,
+  "ARMOR_RUINSHAT_DURATION": 4.0,
+  "ARMOR_RUINSHAT_PROC_CHANCE": 0.33,
+  "ARMOR_SANITY": 750.0,
+  "ARMOR_SANITY_ABSORPTION": 0.95,
+  "ARMOR_SANITY_DMG_AS_SANITY": 0.1,
+  "ARMOR_SLURTLEHAT": 750.0,
+  "ARMOR_SLURTLEHAT_ABSORPTION": 0.9,
+  "AUTOSAVE_INTERVAL": 480.0,
+  "AXE_DAMAGE": 27.2,
+  "AXE_USES": 100.0,
+  "BABYBEEFALO_HEALTH": 300.0,
+  "BASE_COOK_TIME": 19.998,
+  "BATBAT_DAMAGE": 42.5,
+  "BATBAT_DRAIN": 6.8,
+  "BATBAT_USES": 75.0,
+  "BAT_ATTACK_DIST": 1.5,
+  "BAT_ATTACK_PERIOD": 1.0,
+  "BAT_DAMAGE": 20.0,
+  "BAT_HEALTH": 50.0,
+  "BAT_TARGET_DIST": 12.0,
+  "BAT_WALK_SPEED": 8.0,
+  "BEARDLING_SANITY": 0.4,
+  "BEARDLORD_ATTACK_PERIOD": 1.0,
+  "BEARDLORD_DAMAGE": 60.0,
+  "BEARDLORD_PANIC_THRESH": 0.25,
+  "BEAVER_DAMAGE": 51.0,
+  "BEEBOX_BEES": 4.0,
+  "BEEBOX_HONEY_TIME": 300.0,
+  "BEEBOX_REGEN_TIME": 120.0,
+  "BEEBOX_RELEASE_TIME": 37.5,
+  "BEEFALOHAT_PERISHTIME": 4800.0,
+  "BEEFALOHERD_MAX_IN_RANGE": 16.0,
+  "BEEFALOHERD_RANGE": 40.0,
+  "BEEFALO_BEG_HUNGER_PERCENT": 0.45,
+  "BEEFALO_BUCK_TIME_MOOD_MULT": 0.2,
+  "BEEFALO_BUCK_TIME_NUDE_MULT": 0.2,
+  "BEEFALO_BUCK_TIME_UNDOMESTICATED_MULT": 0.3,
+  "BEEFALO_BUCK_TIME_VARIANCE": 3.0,
+  "BEEFALO_CHASE_DIST": 30.0,
+  "BEEFALO_DOMESTICATION_ATTACKED_BY_PLAYER_DOMESTICATION": -0.3,
+  "BEEFALO_DOMESTICATION_ATTACKED_BY_PLAYER_OBEDIENCE": -1.0,
+  "BEEFALO_DOMESTICATION_ATTACKED_DOMESTICATION": 0.0,
+  "BEEFALO_DOMESTICATION_ATTACKED_OBEDIENCE": -0.01,
+  "BEEFALO_DOMESTICATION_BRUSHED_OBEDIENCE": 0.4,
+  "BEEFALO_DOMESTICATION_FEED_OBEDIENCE": 0.1,
+  "BEEFALO_DOMESTICATION_GAIN_DOMESTICATION": 0.0001,
+  "BEEFALO_DOMESTICATION_LOSE_DOMESTICATION": -0.0005,
+  "BEEFALO_DOMESTICATION_OVERFEED_DOMESTICATION": -0.01,
+  "BEEFALO_DOMESTICATION_OVERFEED_OBEDIENCE": -0.3,
+  "BEEFALO_DOMESTICATION_SHAVED_OBEDIENCE": -1.0,
+  "BEEFALO_DOMESTICATION_STARVE_OBEDIENCE": -0.0021,
+  "BEEFALO_FOLLOW_TIME": 30.0,
+  "BEEFALO_HAIR_GROWTH_DAYS": 3.0,
+  "BEEFALO_HEALTH": 500.0,
+  "BEEFALO_HEALTH_REGEN": 6.9444,
+  "BEEFALO_HEALTH_REGEN_PERIOD": 10.0,
+  "BEEFALO_HUNGER_RATE": 0.625,
+  "BEEFALO_KEEP_SADDLE_OBEDIENCE": 0.4,
+  "BEEFALO_MATING_SEASON_BABYDELAY": 720.0,
+  "BEEFALO_MATING_SEASON_BABYDELAY_VARIANCE": 240.0,
+  "BEEFALO_MATING_SEASON_LENGTH": 3.0,
+  "BEEFALO_MATING_SEASON_WAIT": 12.0,
+  "BEEFALO_MAX_BUCK_TIME": 800.0,
+  "BEEFALO_MIN_BUCK_OBEDIENCE": 0.5,
+  "BEEFALO_MIN_BUCK_TIME": 50.0,
+  "BEEFALO_ORNERY_ATTACKED": 0.004,
+  "BEEFALO_ORNERY_DOATTACK": 0.004,
+  "BEEFALO_PUDGY_OVERFEED": 0.02,
+  "BEEFALO_PUDGY_WELLFED": 0.0004,
+  "BEEFALO_RIDER_RIDDEN": 0.0004,
+  "BEEFALO_SADDLEABLE_OBEDIENCE": 0.1,
+  "BEEFALO_TARGET_DIST": 5.0,
+  "BEEFALO_WALK_SPEED": 1.0,
+  "BEEHIVE_BEES": 6.0,
+  "BEEHIVE_REGEN_TIME": 30.0,
+  "BEEHIVE_RELEASE_TIME": 50.0,
+  "BEEMINE_BEES": 4.0,
+  "BEEMINE_RADIUS": 3.0,
+  "BEE_ATTACK_PERIOD": 2.0,
+  "BEE_DAMAGE": 10.0,
+  "BEE_HEALTH": 100.0,
+  "BEE_TARGET_DIST": 8.0,
+  "BERRYBUSH_CYCLES": 3.0,
+  "BERRY_REGROW_INCREASE": 240.0,
+  "BERRY_REGROW_TIME": 1440.0,
+  "BERRY_REGROW_VARIANCE": 960.0,
+  "BIG_TENTACLE_DAMAGE": 60.0,
+  "BIRD_HEALTH": 25.0,
+  "BIRD_RAIN_FACTOR": 0.25,
+  "BIRD_SPAWN_MAX": 4.0,
+  "BIRD_SPAWN_MAX_FEATHERHAT": 7.0,
+  "BIRD_TRAP_CHANCE": 0.025,
+  "BISHOP_ATTACK_DIST": 6.0,
+  "BISHOP_ATTACK_PERIOD": 4.0,
+  "BISHOP_DAMAGE": 40.0,
+  "BISHOP_HEALTH": 300.0,
+  "BISHOP_TARGET_DIST": 12.0,
+  "BISHOP_WALK_SPEED": 5.0,
+  "BLUEAMULET_FUEL": 360.0,
+  "BLUEGEM_COOLER": -20.0,
+  "BOOMERANG_DAMAGE": 27.2,
+  "BOOMERANG_DISTANCE": 12.0,
+  "BOOMERANG_USES": 10.0,
+  "BRUSH_DAMAGE": 27.2,
+  "BRUSH_USES": 75.0,
+  "BUGNET_DAMAGE": 4.25,
+  "BUGNET_USES": 10.0,
+  "BUNNYMAN_ATTACK_PERIOD": 2.0,
+  "BUNNYMAN_DAMAGE": 40.0,
+  "BUNNYMAN_HEALTH": 200.0,
+  "BUNNYMAN_HEALTH_REGEN_AMOUNT": 8.3333,
+  "BUNNYMAN_HEALTH_REGEN_PERIOD": 5.0,
+  "BUNNYMAN_PANIC_THRESH": 0.333,
+  "BUNNYMAN_RUN_SPEED": 6.0,
+  "BUNNYMAN_SEE_MEAT_DIST": 8.0,
+  "BUNNYMAN_WALK_SPEED": 3.0,
+  "CALM": 2.0,
+  "CALORIES_MEDSMALL": 18.75,
+  "CALORIES_PER_DAY": 75.0,
+  "CAMPFIRE_FUEL_MAX": 270.0,
+  "CAMPFIRE_FUEL_START": 135.0,
+  "CAMPFIRE_RAIN_RATE": 2.5,
+  "CANE_DAMAGE": 17.0,
+  "CANE_SPEED_MULT": 1.25,
+  "CAVE_BANANA_GROW_TIME": 1920.0,
+  "CHESTER_HEALTH": 450.0,
+  "CHESTER_HEALTH_REGEN_AMOUNT": 22.5,
+  "CHESTER_HEALTH_REGEN_PERIOD": 3.0,
+  "CHESTER_RESPAWN_TIME": 480.0,
+  "CRAWLINGHORROR_ATTACK_PERIOD": 2.5,
+  "CRAWLINGHORROR_DAMAGE": 20.0,
+  "CRAWLINGHORROR_HEALTH": 300.0,
+  "CRAWLINGHORROR_SPEED": 3.0,
+  "CRAZINESS_MED": -0.3333,
+  "CRAZINESS_SMALL": -0.1667,
+  "CROP_BONUS_TEMP": 28.0,
+  "CROP_HEAT_BONUS": 1.0,
+  "CROP_RAIN_BONUS": 3.0,
+  "CROW_LEAVINGS_CHANCE": 0.3333,
+  "DAPPERNESS_HUGE": 0.3333,
+  "DAPPERNESS_LARGE": 0.1111,
+  "DAPPERNESS_MED": 0.0556,
+  "DAPPERNESS_SMALL": 0.0333,
+  "DAPPERNESS_TINY": 0.0222,
+  "DARK_CUTOFF": 0.0,
+  "DARK_SPAWNCUTOFF": 0.1,
+  "DAWN": 2.0,
+  "DAY_SEGS_DEFAULT": 10.0,
+  "DAY_TIME": 300.0,
+  "DEERCLOPS_ATTACK_PERIOD": 3.0,
+  "DEERCLOPS_DAMAGE": 150.0,
+  "DEERCLOPS_HEALTH": 2000.0,
+  "DEFAULT": 34.0,
+  "DEMO_TIME": 1020.0,
+  "DESATURATION": 1.0,
+  "DIVINING_DEFAULTPING": 8.0,
+  "DIVINING_MAXDIST": 300.0,
+  "DRY_FAST": 480.0,
+  "DRY_MED": 960.0,
+  "DUSK_SEGS_DEFAULT": 4.0,
+  "DUSK_TIME": 120.0,
+  "EARMUFF_PERISHTIME": 2400.0,
+  "EFFIGY_HEALTH_PENALTY": 30.0,
+  "EVERGREEN_CHOPS_NORMAL": 10.0,
+  "EVERGREEN_CHOPS_SMALL": 5.0,
+  "EVERGREEN_CHOPS_TALL": 15.0,
+  "EYEPLANT_ATTACK_DIST": 2.5,
+  "EYEPLANT_ATTACK_PERIOD": 1.0,
+  "EYEPLANT_DAMAGE": 20.0,
+  "EYEPLANT_HEALTH": 30.0,
+  "EYEPLANT_STOPATTACK_DIST": 4.0,
+  "EYETURRET_ATTACK_PERIOD": 3.0,
+  "EYETURRET_DAMAGE": 65.0,
+  "EYETURRET_HEALTH": 1000.0,
+  "EYETURRET_RANGE": 15.0,
+  "EYETURRET_REGEN": 12.0,
+  "FARM1_GROW_BONUS": 1.0,
+  "FARM2_GROW_BONUS": 0.6667,
+  "FARM3_GROW_BONUS": 0.333,
+  "FEATHERHAT_PERISHTIME": 3840.0,
+  "FIREHOUND_ATTACK_PERIOD": 2.0,
+  "FIREHOUND_DAMAGE": 30.0,
+  "FIREHOUND_HEALTH": 100.0,
+  "FIREHOUND_SPEED": 10.0,
+  "FIREPIT_BONUS_MULT": 2.0,
+  "FIREPIT_FUEL_MAX": 360.0,
+  "FIREPIT_FUEL_START": 180.0,
+  "FIREPIT_RAIN_RATE": 2.0,
+  "FIRESTAFF_USES": 20.0,
+  "FISHINGROD_DAMAGE": 4.25,
+  "FISHINGROD_USES": 9.0,
+  "FISHING_CATCH_CHANCE": 0.4,
+  "FISHING_LOSEROD_CHANCE": 0.4,
+  "FISHING_MAXWAIT": 20.0,
+  "FISHING_MINWAIT": 2.0,
+  "FISH_RESPAWN_TIME": 100.0,
+  "FISSURE_CALMTIME_MAX": 1200.0,
+  "FISSURE_CALMTIME_MIN": 600.0,
+  "FISSURE_DAWNTIME_MAX": 45.0,
+  "FISSURE_DAWNTIME_MIN": 30.0,
+  "FISSURE_NIGHTMARETIME_MAX": 260.0,
+  "FISSURE_NIGHTMARETIME_MIN": 160.0,
+  "FISSURE_WARNTIME_MAX": 30.0,
+  "FISSURE_WARNTIME_MIN": 20.0,
+  "FLOTSAM_DECAY_TIME": 960.0,
+  "FLOTSAM_DRIFT_SPEED": 1.0,
+  "FLOTSAM_INDIVIDUAL_TIME": 96.0,
+  "FLOTSAM_REBATCH_TIME": 7200.0,
+  "FLOTSAM_SPAWN_RADIUS": 35.0,
+  "FLOWER_CAVE_REGROW_TIME": 1440.0,
+  "FREEZING_KILL_TIME": 120.0,
+  "FROG_ATTACK_PERIOD": 1.0,
+  "FROG_DAMAGE": 10.0,
+  "FROG_HEALTH": 100.0,
+  "FROG_RAIN_CHANCE": 0.16,
+  "FROG_RAIN_LOCAL_MAX": 25.0,
+  "FROG_RAIN_MAX": 300.0,
+  "FROG_RAIN_MAX_RADIUS": 50.0,
+  "FROG_RAIN_SPAWN_RADIUS": 60.0,
+  "FROG_TARGET_DIST": 4.0,
+  "FROSTY_BREATH": -5.0,
+  "FULL_ABSORPTION": 1.0,
+  "GHOST_DAMAGE": 15.0,
+  "GHOST_DMG_PERIOD": 1.2,
+  "GHOST_DMG_PLAYER_PERCENT": 1.0,
+  "GHOST_HEALTH": 200.0,
+  "GHOST_RADIUS": 1.5,
+  "GHOST_SPEED": 2.0,
+  "GOGGLES_ARMOR_ABSORPTION": 0.85,
+  "GOGGLES_ARMOR_ARMOR": 600.0,
+  "GOGGLES_HEAT_PERISHTIME": 960.0,
+  "GOGGLES_NORMAL_PERISHTIME": 4800.0,
+  "GOGGLES_SHOOT_USES": 10.0,
+  "GOLDENTOOLFACTOR": 4.0,
+  "GRASS_REGROW_TIME": 1440.0,
+  "GREENAMULET_INGREDIENTMOD": 0.5,
+  "GREENAMULET_USES": 5.0,
+  "GREENSTAFF_USES": 5.0,
+  "GRUEDAMAGE": 100.05,
+  "GUANO_FERTILIZE": 450.0,
+  "GUANO_SOILCYCLES": 12.0,
+  "GUANO_WITHEREDCYCLES": 1.0,
+  "GUNPOWDER_DAMAGE": 200.0,
+  "GUNPOWDER_RANGE": 3.0,
+  "HAMBAT_DAMAGE": 59.5,
+  "HAMBAT_USES": 100.0,
+  "HAMMER_DAMAGE": 17.0,
+  "HAMMER_LOOT_PERCENT": 0.5,
+  "HAMMER_USES": 75.0,
+  "HATCH_CAMPFIRE_RADIUS": 4.0,
+  "HATCH_UPDATE_PERIOD": 3.0,
+  "HAYWALL_HEALTH": 100.0,
+  "HEALING_HUGE": 60.0,
+  "HEALING_LARGE": 40.0,
+  "HEALING_MED": 20.0,
+  "HEALING_MEDLARGE": 30.0,
+  "HEALING_MEDSMALL": 8.0,
+  "HEALING_SMALL": 3.0,
+  "HEALING_SUPERHUGE": 100.0,
+  "HEALING_TINY": 1.0,
+  "HORN_EFFECTIVE_TIME": 20.0,
+  "HORN_MAX_FOLLOWERS": 5.0,
+  "HORN_RANGE": 25.0,
+  "HORN_USES": 10.0,
+  "HOUNDMOUND_HOUNDS": 3.0,
+  "HOUNDMOUND_REGEN_TIME": 30.0,
+  "HOUNDMOUND_RELEASE_TIME": 5.0,
+  "HOUND_ATTACK_PERIOD": 2.0,
+  "HOUND_DAMAGE": 20.0,
+  "HOUND_FOLLOWER_TARGET_DIST": 10.0,
+  "HOUND_FOLLOWER_TARGET_KEEP": 20.0,
+  "HOUND_HEALTH": 150.0,
+  "HOUND_SPEED": 10.0,
+  "HOUND_TARGET_DIST": 20.0,
+  "HUNGERBELT_PERISHTIME": 3840.0,
+  "HUNGRY_THRESH": 0.333,
+  "HUNT_COOLDOWN": 576.0,
+  "HUNT_COOLDOWNDEVIATION": 144.0,
+  "HUNT_RESET_TIME": 5.0,
+  "HUNT_SPAWN_DIST": 40.0,
+  "HUNT_SPRING_RESET_TIME": 1440.0,
+  "ICEHOUND_ATTACK_PERIOD": 2.0,
+  "ICEHOUND_DAMAGE": 30.0,
+  "ICEHOUND_HEALTH": 100.0,
+  "ICEHOUND_SPEED": 10.0,
+  "ICESTAFF_USES": 20.0,
+  "INSULATION_LARGE": 240.0,
+  "INSULATION_MED": 120.0,
+  "INSULATION_PER_BEARD_BIT": 15.0,
+  "INSULATION_SMALL": 60.0,
+  "INSULATION_TINY": 30.0,
+  "KNIGHT_ATTACK_PERIOD": 2.0,
+  "KNIGHT_DAMAGE": 40.0,
+  "KNIGHT_HEALTH": 300.0,
+  "KNIGHT_TARGET_DIST": 10.0,
+  "KNIGHT_WALK_SPEED": 5.0,
+  "KOALEFANT_CHASE_DIST": 30.0,
+  "KOALEFANT_DAMAGE": 50.0,
+  "KOALEFANT_FOLLOW_TIME": 30.0,
+  "KOALEFANT_HEALTH": 500.0,
+  "KOALEFANT_TARGET_DIST": 5.0,
+  "KRAMPUS_ATTACK_PERIOD": 1.2,
+  "KRAMPUS_DAMAGE": 50.0,
+  "KRAMPUS_HEALTH": 200.0,
+  "KRAMPUS_INCREASE_LVL1": 50.0,
+  "KRAMPUS_INCREASE_LVL2": 100.0,
+  "KRAMPUS_INCREASE_RAMP": 2.0,
+  "KRAMPUS_NAUGHTINESS_DECAY_PERIOD": 60.0,
+  "KRAMPUS_SPEED": 7.0,
+  "KRAMPUS_THRESHOLD": 30.0,
+  "KRAMPUS_THRESHOLD_VARIANCE": 20.0,
+  "LANTERN_LIGHTTIME": 468.0,
+  "LARGE_BURNTIME": 30.0,
+  "LARGE_FUEL": 180.0,
+  "LEIF_ATTACK_PERIOD": 3.0,
+  "LEIF_BURN_DAMAGE_PERCENT": 0.125,
+  "LEIF_BURN_TIME": 10.0,
+  "LEIF_DAMAGE": 150.0,
+  "LEIF_FLAMMABILITY": 0.333,
+  "LEIF_HEALTH": 2000.0,
+  "LEIF_MAXSPAWNDIST": 15.0,
+  "LEIF_MIN_DAY": 3.0,
+  "LEIF_PERCENT_CHANCE": 0.0133,
+  "LEIF_PINECONE_CHILL_CHANCE_CLOSE": 0.33,
+  "LEIF_PINECONE_CHILL_CHANCE_FAR": 0.15,
+  "LEIF_PINECONE_CHILL_CLOSE_RADIUS": 5.0,
+  "LEIF_PINECONE_CHILL_RADIUS": 16.0,
+  "LEIF_REAWAKEN_RADIUS": 20.0,
+  "LICHEN_REGROW_TIME": 2400.0,
+  "LIGHTER_ATTACK_IGNITE_PERCENT": 0.5,
+  "LIGHTER_DAMAGE": 17.0,
+  "LIGHTNING_DAMAGE": 20.0,
+  "LITTLE_WALRUS_ATTACK_DIST": 15.0,
+  "LITTLE_WALRUS_ATTACK_PERIOD": 5.1,
+  "LITTLE_WALRUS_DAMAGE": 22.0,
+  "LITTLE_WALRUS_HEALTH": 100.0,
+  "LIVINGTREE_CHANCE": 0.55,
+  "LOST": 0.0,
+  "LUREPLANT_GROWTHCHANCE": 0.02,
+  "LUREPLANT_HIBERNATE_TIME": 960.0,
+  "MAGIC": 1.0,
+  "MANDRAKE_SLEEP_RANGE": 15.0,
+  "MANDRAKE_SLEEP_RANGE_COOKED": 25.0,
+  "MANDRAKE_SLEEP_TIME": 10.0,
+  "MARBLEPILLAR_MINE": 10.0,
+  "MARBLETREE_MINE": 8.0,
+  "MARSHBUSH_DAMAGE": 3.0,
+  "MARSHBUSH_REGROW_TIME": 1920.0,
+  "MEAT": 1.0,
+  "MED_BURNTIME": 15.0,
+  "MED_FUEL": 45.0,
+  "MED_LARGE_FUEL": 90.0,
+  "MERM_ATTACK_PERIOD": 3.0,
+  "MERM_DAMAGE": 30.0,
+  "MERM_DEFEND_DIST": 30.0,
+  "MERM_HEALTH": 250.0,
+  "MERM_RUN_SPEED": 8.0,
+  "MERM_TARGET_DIST": 10.0,
+  "MERM_WALK_SPEED": 3.0,
+  "MINERHAT_LIGHTTIME": 468.0,
+  "MINOTAUR_ATTACK_PERIOD": 2.0,
+  "MINOTAUR_DAMAGE": 100.0,
+  "MINOTAUR_HEALTH": 2500.0,
+  "MINOTAUR_LEAP_CD": 10.0,
+  "MINOTAUR_RUN_SPEED": 17.0,
+  "MINOTAUR_TARGET_DIST": 25.0,
+  "MINOTAUR_WALK_SPEED": 5.0,
+  "MIN_CROP_GROW_TEMP": 5.0,
+  "MOISTURE_SANITY_PENALTY_MAX": 0.0222,
+  "MONKEY_ATTACK_PERIOD": 2.0,
+  "MONKEY_HEALTH": 125.0,
+  "MONKEY_MELEE_DAMAGE": 20.0,
+  "MONKEY_MELEE_RANGE": 3.0,
+  "MONKEY_MOVE_SPEED": 7.0,
+  "MONKEY_NIGHTMARE_CHASE_DIST": 40.0,
+  "MONKEY_RANGED_RANGE": 17.0,
+  "MOSQUITO_ATTACK_PERIOD": 7.0,
+  "MOSQUITO_BURST_DAMAGE": 34.0,
+  "MOSQUITO_BURST_RANGE": 4.0,
+  "MOSQUITO_DAMAGE": 3.0,
+  "MOSQUITO_HEALTH": 100.0,
+  "MOSQUITO_MAX_DRINKS": 4.0,
+  "MOSQUITO_RUNSPEED": 12.0,
+  "MOSQUITO_WALKSPEED": 8.0,
+  "MULTITOOL_AXE_PICKAXE_USES": 800.0,
+  "MULTITOOL_DAMAGE": 42.5,
+  "MUSHTREE_CHOPS_MEDIUM": 10.0,
+  "MUSHTREE_CHOPS_SMALL": 10.0,
+  "MUSHTREE_CHOPS_TALL": 15.0,
+  "NEARSIGHTED_ACTION_RANGE": 4.0,
+  "NEARSIGHTED_BLUR_START_RADIUS": 0.0,
+  "NEARSIGHTED_BLUR_STRENGTH": 3.0,
+  "NIGHTLIGHT_FUEL_MAX": 540.0,
+  "NIGHTLIGHT_FUEL_START": 180.0,
+  "NIGHTMARE": 2.0,
+  "NIGHTMAREFUEL_FINITEUSESREPAIRVALUE": 50.0,
+  "NIGHTSWORD_DAMAGE": 68.0,
+  "NIGHTSWORD_USES": 100.0,
+  "NIGHT_SEGS_DEFAULT": 2.0,
+  "NIGHT_TIME": 60.0,
+  "ONEMANBAND_PERISHTIME": 180.0,
+  "ONEMANBAND_RANGE": 12.0,
+  "ORANGEAMULET_ICD": 0.33,
+  "ORANGEAMULET_RANGE": 4.0,
+  "ORANGEAMULET_USES": 225.0,
+  "ORANGESTAFF_USES": 20.0,
+  "ORNERY": 50.0,
+  "PANFLUTE_SLEEPRANGE": 15.0,
+  "PANFLUTE_SLEEPTIME": 20.0,
+  "PANFLUTE_USES": 10.0,
+  "PENGUIN_ATTACK_DIST": 2.5,
+  "PENGUIN_ATTACK_PERIOD": 3.0,
+  "PENGUIN_CHASE_DIST": 30.0,
+  "PENGUIN_DAMAGE": 33.0,
+  "PENGUIN_FOLLOW_TIME": 10.0,
+  "PENGUIN_HEALTH": 150.0,
+  "PENGUIN_MATING_SEASON_BABYDELAY": 720.0,
+  "PENGUIN_MATING_SEASON_BABYDELAY_VARIANCE": 240.0,
+  "PENGUIN_MATING_SEASON_LENGTH": 6.0,
+  "PENGUIN_MATING_SEASON_WAIT": 1.0,
+  "PENGUIN_STARVE_KILL_TIME": 20.0,
+  "PENGUIN_STARVE_TIME": 5760.0,
+  "PENGUIN_TARGET_DIST": 15.0,
+  "PERD_ATTACK_PERIOD": 3.0,
+  "PERD_DAMAGE": 20.0,
+  "PERD_HEALTH": 50.0,
+  "PERD_RUN_SPEED": 8.0,
+  "PERD_SPAWNCHANCE": 0.1,
+  "PERD_WALK_SPEED": 3.0,
+  "PERISH_FRIDGE_MULT": 0.5,
+  "PERISH_GLOBAL_MULT": 1.0,
+  "PERISH_GROUND_MULT": 1.5,
+  "PERISH_SUMMER_MULT": 1.25,
+  "PERISH_WINTER_MULT": 0.75,
+  "PICKAXE_USES": 33.0,
+  "PICK_DAMAGE": 27.2,
+  "PIGGYBACK_SPEED_MULT": 0.8,
+  "PIGTORCH_FUEL_MAX": 60.0,
+  "PIGTORCH_RAIN_RATE": 2.0,
+  "PIG_ATTACK_PERIOD": 3.0,
+  "PIG_DAMAGE": 33.0,
+  "PIG_GUARD_ATTACK_PERIOD": 1.5,
+  "PIG_GUARD_DAMAGE": 33.0,
+  "PIG_GUARD_DEFEND_DIST": 20.0,
+  "PIG_GUARD_HEALTH": 300.0,
+  "PIG_GUARD_TARGET_DIST": 8.0,
+  "PIG_HEALTH": 250.0,
+  "PIG_LOYALTY_MAXTIME": 1200.0,
+  "PIG_LOYALTY_PER_HUNGER": 19.2,
+  "PIG_MIN_POOP_PERIOD": 15.0,
+  "PIG_RUN_SPEED": 5.0,
+  "PIG_TARGET_DIST": 16.0,
+  "PIG_WALK_SPEED": 3.0,
+  "PINNABLE_ATTACK_WEAR_OFF": 2.0,
+  "PINNABLE_RECOVERY_LEEWAY": 1.5,
+  "PINNABLE_WEAR_OFF_TIME": 10.0,
+  "PIPE_DART_DAMAGE": 100.0,
+  "PITCHFORK_DAMAGE": 17.0,
+  "PITCHFORK_USES": 25.0,
+  "POND_FROGS": 4.0,
+  "POND_REGEN_TIME": 150.0,
+  "POND_RETURN_TIME": 225.0,
+  "POND_SPAWN_TIME": 75.0,
+  "POOP_FERTILIZE": 300.0,
+  "POOP_SOILCYCLES": 10.0,
+  "POOP_WITHEREDCYCLES": 1.0,
+  "PUDGY": 20.0,
+  "PURPLEAMULET_FUEL": 192.0,
+  "RABBIT_CARROT_LOYALTY": 240.0,
+  "RABBIT_HEALTH": 25.0,
+  "RABBIT_RESPAWN_TIME": 1200.0,
+  "RABBIT_RUN_SPEED": 5.0,
+  "RAREMEAT": 5.0,
+  "REDAMULET_CONVERSION": 5.0,
+  "REDAMULET_USES": 20.0,
+  "REEDS_REGROW_TIME": 1440.0,
+  "REPAIR_BOARDS_HEALTH": 25.0,
+  "REPAIR_CUTGRASS_HEALTH": 13.0,
+  "REPAIR_CUTSTONE_HEALTH": 50.0,
+  "REPAIR_GEARS_WORK": 1.0,
+  "REPAIR_GEMS_WORK": 1.0,
+  "REPAIR_LOGS_HEALTH": 6.25,
+  "REPAIR_ROCKS_HEALTH": 16.6667,
+  "REPAIR_STICK_HEALTH": 13.0,
+  "REPAIR_THULECITE_HEALTH": 100.0,
+  "REPAIR_THULECITE_PIECES_HEALTH": 16.6667,
+  "REPAIR_THULECITE_PIECES_WORK": 0.25,
+  "REPAIR_THULECITE_WORK": 1.5,
+  "RESEARCH_COST_CHEAP": 30.0,
+  "RESEARCH_COST_EXPENSIVE": 200.0,
+  "RESEARCH_COST_MEDIUM": 100.0,
+  "RESEARCH_MACHINE_DIST": 4.0,
+  "RESURRECT_HEALTH": 50.0,
+  "RIDER": 25.0,
+  "ROCKLIGHT_FUEL_MAX": 270.0,
+  "ROCKS_MINE": 6.0,
+  "ROCKS_MINE_LOW": 2.0,
+  "ROCKS_MINE_MED": 4.0,
+  "ROCKYHERD_MAX_IN_RANGE": 12.0,
+  "ROCKYHERD_RANGE": 40.0,
+  "ROCKY_ABSORB": 0.95,
+  "ROCKY_DAMAGE": 75.0,
+  "ROCKY_GROW_RATE": 0.0,
+  "ROCKY_HEALTH": 1500.0,
+  "ROCKY_LOYALTY": 180.0,
+  "ROCKY_MAX_SCALE": 1.2,
+  "ROCKY_MIN_SCALE": 0.75,
+  "ROCKY_REGEN_AMOUNT": 10.0,
+  "ROCKY_REGEN_PERIOD": 1.0,
+  "ROCKY_SPAWN_DELAY": 1920.0,
+  "ROCKY_SPAWN_VAR": 0.0,
+  "ROCKY_WALK_SPEED": 2.0,
+  "ROOK_ATTACK_PERIOD": 2.0,
+  "ROOK_DAMAGE": 45.0,
+  "ROOK_HEALTH": 300.0,
+  "ROOK_RUN_SPEED": 16.0,
+  "ROOK_TARGET_DIST": 12.0,
+  "ROOK_WALK_SPEED": 5.0,
+  "RUINSWALL_HEALTH": 800.0,
+  "RUINS_BAT_DAMAGE": 59.5,
+  "RUINS_BAT_SPEED_MULT": 1.1,
+  "RUINS_BAT_USES": 200.0,
+  "SADDLEHORN_DAMAGE": 17.0,
+  "SADDLEHORN_USES": 10.0,
+  "SADDLE_BASIC_BONUS_DAMAGE": 0.0,
+  "SADDLE_BASIC_SPEEDMULT": 1.4,
+  "SADDLE_BASIC_USES": 5.0,
+  "SADDLE_RACE_BONUS_DAMAGE": 0.0,
+  "SADDLE_RACE_SPEEDMULT": 1.55,
+  "SADDLE_RACE_USES": 8.0,
+  "SADDLE_WAR_BONUS_DAMAGE": 16.0,
+  "SADDLE_WAR_SPEEDMULT": 1.25,
+  "SADDLE_WAR_USES": 8.0,
+  "SALTLICK_BEEFALO_USES": 2.0,
+  "SALTLICK_CHECK_DIST": 20.0,
+  "SALTLICK_DEER_USES": 1.0,
+  "SALTLICK_DURATION": 60.0,
+  "SALTLICK_KOALEFANT_USES": 4.0,
+  "SALTLICK_LIGHTNINGGOAT_USES": 1.0,
+  "SALTLICK_USE_DIST": 4.0,
+  "SANITYAURA_HUGE": 6.6667,
+  "SANITYAURA_LARGE": 1.6667,
+  "SANITYAURA_MED": 0.6667,
+  "SANITYAURA_SMALL": 0.4167,
+  "SANITYAURA_TINY": 0.1042,
+  "SANITY_BECOME_INSANE_THRESH": 0.15,
+  "SANITY_BECOME_SANE_THRESH": 0.175,
+  "SANITY_DAPPERNESS": 1.0,
+  "SANITY_EFFECT_RANGE": 10.0,
+  "SANITY_HIGH_LIGHT": 0.6,
+  "SANITY_HUGE": 50.0,
+  "SANITY_LARGE": 33.0,
+  "SANITY_LOW_LIGHT": 0.1,
+  "SANITY_MED": 15.0,
+  "SANITY_MEDLARGE": 20.0,
+  "SANITY_NIGHT_DARK": -0.8333,
+  "SANITY_NIGHT_LIGHT": -0.0833,
+  "SANITY_NIGHT_MID": -0.0833,
+  "SANITY_SMALL": 10.0,
+  "SANITY_SUPERTINY": 1.0,
+  "SANITY_TINY": 5.0,
+  "SAPLING_REGROW_TIME": 1920.0,
+  "SCIENCE": 1.0,
+  "SEEDS_GROW_TIME": 1800.0,
+  "SEG_TIME": 30.0,
+  "SEWINGKIT_REPAIR_VALUE": 2400.0,
+  "SEWINGKIT_USES": 5.0,
+  "SHADOWCREATURE_TARGET_DIST": 20.0,
+  "SHADOWWAXWELL_ATTACK_PERIOD": 2.0,
+  "SHADOWWAXWELL_DAMAGE": 40.0,
+  "SHADOWWAXWELL_FUEL_COST": 2.0,
+  "SHADOWWAXWELL_HEALTH_COST": 15.0,
+  "SHADOWWAXWELL_LIFE": 75.0,
+  "SHADOWWAXWELL_LIFETIME": 1200.0,
+  "SHADOWWAXWELL_SANITY_PENALTY": 55.0,
+  "SHADOWWAXWELL_SPEED": 6.0,
+  "SHOVEL_DAMAGE": 17.0,
+  "SHOVEL_USES": 25.0,
+  "SLURTLESLIME_EXPLODE_DAMAGE": 50.0,
+  "SLURTLE_ATTACK_DIST": 2.5,
+  "SLURTLE_ATTACK_PERIOD": 4.0,
+  "SLURTLE_DAMAGE": 25.0,
+  "SLURTLE_DAMAGE_UNTIL_SHIELD": 150.0,
+  "SLURTLE_EXPLODE_DAMAGE": 300.0,
+  "SLURTLE_HEALTH": 600.0,
+  "SLURTLE_SHELL_ABSORB": 0.95,
+  "SLURTLE_TARGET_DIST": 10.0,
+  "SLURTLE_WALK_SPEED": 3.0,
+  "SMALLBIRD_ATTACK_PERIOD": 1.0,
+  "SMALLBIRD_ATTACK_RANGE": 3.0,
+  "SMALLBIRD_DAMAGE": 10.0,
+  "SMALLBIRD_GROW_TIME": 4800.0,
+  "SMALLBIRD_HEALTH": 50.0,
+  "SMALLBIRD_HUNGER": 20.0,
+  "SMALLBIRD_STARVE_KILL_TIME": 120.0,
+  "SMALLBIRD_STARVE_TIME": 480.0,
+  "SMALL_BURNTIME": 7.5,
+  "SMALL_FUEL": 15.0,
+  "SNURTLE_DAMAGE": 5.0,
+  "SNURTLE_DAMAGE_UNTIL_SHIELD": 10.0,
+  "SNURTLE_EXPLODE_DAMAGE": 300.0,
+  "SNURTLE_HEALTH": 200.0,
+  "SNURTLE_SHELL_ABSORB": 0.8,
+  "SNURTLE_WALK_SPEED": 4.0,
+  "SPAT_CHASE_DIST": 30.0,
+  "SPAT_FOLLOW_TIME": 30.0,
+  "SPAT_MELEE_ATTACKRANGE": 0.5,
+  "SPAT_PHLEGM_ATTACKRANGE": 12.0,
+  "SPAT_PHLEGM_DAMAGE": 5.0,
+  "SPAT_PHLEGM_RADIUS": 4.0,
+  "SPAT_TARGET_DIST": 10.0,
+  "SPEAR_DAMAGE": 34.0,
+  "SPEAR_USES": 150.0,
+  "SPIDERDEN_REGEN_TIME": 90.0,
+  "SPIDERDEN_RELEASE_TIME": 5.0,
+  "SPIDERHAT_PERISHTIME": 120.0,
+  "SPIDERHAT_RANGE": 12.0,
+  "SPIDERQUEEN_ATTACKPERIOD": 3.0,
+  "SPIDERQUEEN_ATTACKRANGE": 5.0,
+  "SPIDERQUEEN_DAMAGE": 80.0,
+  "SPIDERQUEEN_FOLLOWERS": 16.0,
+  "SPIDERQUEEN_GIVEBIRTHPERIOD": 20.0,
+  "SPIDERQUEEN_HEALTH": 1250.0,
+  "SPIDERQUEEN_MINDENSPACING": 20.0,
+  "SPIDERQUEEN_MINWANDERTIME": 720.0,
+  "SPIDERQUEEN_WALKSPEED": 1.75,
+  "SPIDER_APE_CHASE_DIST": 30.0,
+  "SPIDER_APE_DAMAGE": 34.0,
+  "SPIDER_APE_FOLLOW_TIME": 30.0,
+  "SPIDER_APE_HEALTH": 500.0,
+  "SPIDER_APE_HERD_MAX_IN_RANGE": 16.0,
+  "SPIDER_APE_HERD_RANGE": 40.0,
+  "SPIDER_APE_MATING_SEASON_BABYDELAY": 720.0,
+  "SPIDER_APE_MATING_SEASON_BABYDELAY_VARIANCE": 240.0,
+  "SPIDER_APE_MATING_SEASON_LENGTH": 3.0,
+  "SPIDER_APE_MATING_SEASON_WAIT": 12.0,
+  "SPIDER_APE_TARGET_DIST": 5.0,
+  "SPIDER_ATTACK_PERIOD": 3.0,
+  "SPIDER_DAMAGE": 20.0,
+  "SPIDER_FLAMMABILITY": 0.33,
+  "SPIDER_HEALTH": 100.0,
+  "SPIDER_HIDER_ATTACK_PERIOD": 3.0,
+  "SPIDER_HIDER_DAMAGE": 20.0,
+  "SPIDER_HIDER_HEALTH": 150.0,
+  "SPIDER_HIDER_RUN_SPEED": 5.0,
+  "SPIDER_HIDER_SHELL_ABSORB": 0.75,
+  "SPIDER_HIDER_WALK_SPEED": 3.0,
+  "SPIDER_INVESTIGATETARGET_DIST": 6.0,
+  "SPIDER_RUN_SPEED": 5.0,
+  "SPIDER_SPITTER_ATTACK_PERIOD": 5.0,
+  "SPIDER_SPITTER_ATTACK_RANGE": 5.0,
+  "SPIDER_SPITTER_DAMAGE_MELEE": 20.0,
+  "SPIDER_SPITTER_DAMAGE_RANGED": 20.0,
+  "SPIDER_SPITTER_HEALTH": 175.0,
+  "SPIDER_SPITTER_HIT_RANGE": 3.0,
+  "SPIDER_SPITTER_MELEE_RANGE": 2.0,
+  "SPIDER_SPITTER_RUN_SPEED": 5.0,
+  "SPIDER_SPITTER_WALK_SPEED": 4.0,
+  "SPIDER_SUMMON_WARRIORS_RADIUS": 12.0,
+  "SPIDER_TARGET_DIST": 4.0,
+  "SPIDER_WAKE_RADIUS": 4.0,
+  "SPIDER_WALK_SPEED": 3.0,
+  "SPIDER_WARRIOR_ATTACK_PERIOD": 4.0,
+  "SPIDER_WARRIOR_ATTACK_RANGE": 6.0,
+  "SPIDER_WARRIOR_DAMAGE": 20.0,
+  "SPIDER_WARRIOR_HEALTH": 200.0,
+  "SPIDER_WARRIOR_HIT_RANGE": 3.0,
+  "SPIDER_WARRIOR_MELEE_RANGE": 3.0,
+  "SPIDER_WARRIOR_RUN_SPEED": 5.0,
+  "SPIDER_WARRIOR_TARGET_DIST": 10.0,
+  "SPIDER_WARRIOR_WAKE_RADIUS": 6.0,
+  "SPIDER_WARRIOR_WALK_SPEED": 4.0,
+  "SPIKE_DAMAGE": 51.0,
+  "SPIKE_USES": 100.0,
+  "SPILAGMITE_ROCK": 4.0,
+  "SPILAGMITE_SPAWNER": 2.0,
+  "SPOILEDFOOD_FERTILIZE": 75.0,
+  "SPOILEDFOOD_SOILCYCLES": 2.0,
+  "SPOILEDFOOD_WITHEREDCYCLES": 0.5,
+  "SPOILED_FOOD_HEALTH": 0.0,
+  "SPOILED_FOOD_HUNGER": 0.5,
+  "SPOILED_HEALTH": -1.0,
+  "SPOILED_HUNGER": -10.0,
+  "STACK_SIZE_LARGEITEM": 10.0,
+  "STACK_SIZE_MEDITEM": 20.0,
+  "STACK_SIZE_SMALLITEM": 40.0,
+  "STALE_FOOD_HEALTH": 0.333,
+  "STALE_FOOD_HUNGER": 0.667,
+  "START_RADIUS": -5.0,
+  "STARVE_KILL_TIME": 120.0,
+  "STONEWALL_HEALTH": 400.0,
+  "STRENGTH": 0.12,
+  "SUMMER_LENGTH": 20.0,
+  "SURVIVAL_FROG_RAIN_PRECIPITATION": 0.67,
+  "SWEATERVEST_PERISHTIME": 4800.0,
+  "TALLBIRDEGG_COOKED_HEALTH": 25.0,
+  "TALLBIRDEGG_COOKED_HUNGER": 30.0,
+  "TALLBIRDEGG_HEALTH": 15.0,
+  "TALLBIRDEGG_HUNGER": 15.0,
+  "TALLBIRD_ATTACK_PERIOD": 2.0,
+  "TALLBIRD_ATTACK_RANGE": 3.0,
+  "TALLBIRD_DAMAGE": 50.0,
+  "TALLBIRD_DEFEND_DIST": 12.0,
+  "TALLBIRD_HATEPIGS_DIST": 16.0,
+  "TALLBIRD_HEALTH": 400.0,
+  "TALLBIRD_LAY_EGG_TIME_MIN": 1440.0,
+  "TALLBIRD_LAY_EGG_TIME_VAR": 960.0,
+  "TALLBIRD_MAKE_NEST_RADIUS": 2.0,
+  "TALLBIRD_TARGET_DIST": 8.0,
+  "TEENBIRD_ATTACK_PERIOD": 2.0,
+  "TEENBIRD_ATTACK_RANGE": 3.0,
+  "TEENBIRD_DAMAGE": 37.5,
+  "TEENBIRD_DAMAGE_PECK": 2.0,
+  "TEENBIRD_GROW_TIME": 8640.0,
+  "TEENBIRD_HEALTH": 300.0,
+  "TEENBIRD_HUNGER": 60.0,
+  "TEENBIRD_PECK_PERIOD": 4.0,
+  "TEENBIRD_STARVE_KILL_TIME": 240.0,
+  "TEENBIRD_STARVE_TIME": 480.0,
+  "TEENBIRD_TARGET_DIST": 8.0,
+  "TELEBRELLA_USES": 10.0,
+  "TELESTAFF_USES": 5.0,
+  "TENTACLE_ATTACK_DIST": 4.0,
+  "TENTACLE_ATTACK_PERIOD": 2.0,
+  "TENTACLE_DAMAGE": 34.0,
+  "TENTACLE_HEALTH": 500.0,
+  "TENTACLE_PILLAR_ARM_ATTACK_DIST": 3.0,
+  "TENTACLE_PILLAR_ARM_ATTACK_PERIOD": 3.0,
+  "TENTACLE_PILLAR_ARM_DAMAGE": 5.0,
+  "TENTACLE_PILLAR_ARM_EMERGE_TIME": 200.0,
+  "TENTACLE_PILLAR_ARM_HEALTH": 20.0,
+  "TENTACLE_PILLAR_ARM_STOPATTACK_DIST": 5.0,
+  "TENTACLE_PILLAR_HEALTH": 500.0,
+  "TENTACLE_STOPATTACK_DIST": 6.0,
+  "TENT_USES": 10.0,
+  "TERRORBEAK_ATTACK_PERIOD": 1.5,
+  "TERRORBEAK_DAMAGE": 50.0,
+  "TERRORBEAK_HEALTH": 400.0,
+  "TERRORBEAK_SPEED": 7.0,
+  "THAW_DEGREES_PER_SEC": 5.0,
+  "TINY_BURNTIME": 3.0,
+  "TINY_FUEL": 7.5,
+  "TOPHAT_PERISHTIME": 3840.0,
+  "TORCH_ATTACK_IGNITE_PERCENT": 1.0,
+  "TORCH_DAMAGE": 17.0,
+  "TORCH_FUEL": 75.0,
+  "TORCH_RAIN_RATE": 1.5,
+  "TOTAL_DAY_TIME": 480.0,
+  "TRACK_ANGLE_DEVIATION": 30.0,
+  "TRAP_TEETH_DAMAGE": 60.0,
+  "TRAP_TEETH_RADIUS": 1.5,
+  "TRAP_TEETH_USES": 10.0,
+  "TRAP_USES": 8.0,
+  "TRUNKVEST_PERISHTIME": 7200.0,
+  "UMBRELLA_DAMAGE": 17.0,
+  "UMBRELLA_PERISHTIME": 2880.0,
+  "UMBRELLA_USES": 20.0,
+  "UNARMED_DAMAGE": 10.0,
+  "WALRUSHAT_PERISHTIME": 12000.0,
+  "WALRUS_ATTACK_DIST": 15.0,
+  "WALRUS_ATTACK_PERIOD": 3.0,
+  "WALRUS_DAMAGE": 33.0,
+  "WALRUS_DART_RANGE": 25.0,
+  "WALRUS_HEALTH": 150.0,
+  "WALRUS_LOSETARGET_DIST": 30.0,
+  "WALRUS_MELEE_RANGE": 5.0,
+  "WALRUS_REGEN_PERIOD": 1200.0,
+  "WALRUS_TARGET_DIST": 10.0,
+  "WARM_DEGREES_PER_SEC": 1.0,
+  "WARN": 2.0,
+  "WASPHIVE_WASPS": 6.0,
+  "WENDY_DAMAGE_MULT": 0.75,
+  "WENDY_SANITY_MULT": 0.75,
+  "WEREPIG_ATTACK_PERIOD": 2.0,
+  "WEREPIG_DAMAGE": 40.0,
+  "WEREPIG_HEALTH": 350.0,
+  "WEREPIG_RUN_SPEED": 7.0,
+  "WEREPIG_WALK_SPEED": 3.0,
+  "WICKERBOTTOM_SANITY": 250.0,
+  "WICKERBOTTOM_SPOILED_FOOD_HEALTH": 0.0,
+  "WICKERBOTTOM_SPOILED_FOOD_HUNGER": 0.167,
+  "WICKERBOTTOM_STALE_FOOD_HEALTH": 0.25,
+  "WICKERBOTTOM_STALE_FOOD_HUNGER": 0.333,
+  "WILLOW_LIGHTFIRE_SANITY_THRESH": 0.5,
+  "WILLOW_SANITY": 120.0,
+  "WILSON_ATTACK": 34.0,
+  "WILSON_ATTACK_PERIOD": 0.5,
+  "WILSON_HEALTH": 150.0,
+  "WILSON_RUN_SPEED": 6.0,
+  "WILSON_SANITY": 200.0,
+  "WILSON_WALK_SPEED": 4.0,
+  "WINTERHAT_PERISHTIME": 4800.0,
+  "WINTER_LENGTH": 15.0,
+  "WOLFGANG_ATTACKMULT_MIGHTY_MAX": 2.0,
+  "WOLFGANG_ATTACKMULT_MIGHTY_MIN": 1.25,
+  "WOLFGANG_ATTACKMULT_NORMAL": 1.0,
+  "WOLFGANG_ATTACKMULT_WIMPY_MAX": 0.75,
+  "WOLFGANG_ATTACKMULT_WIMPY_MIN": 0.5,
+  "WOLFGANG_END_MIGHTY_THRESH": 220.0,
+  "WOLFGANG_END_WIMPY_THRESH": 105.0,
+  "WOLFGANG_HEALTH_MIGHTY": 300.0,
+  "WOLFGANG_HEALTH_NORMAL": 200.0,
+  "WOLFGANG_HEALTH_WIMPY": 150.0,
+  "WOLFGANG_HUNGER": 300.0,
+  "WOLFGANG_HUNGER_RATE_MULT_MIGHTY": 3.0,
+  "WOLFGANG_HUNGER_RATE_MULT_NORMAL": 1.5,
+  "WOLFGANG_HUNGER_RATE_MULT_WIMPY": 1.0,
+  "WOLFGANG_START_HUNGER": 200.0,
+  "WOLFGANG_START_MIGHTY_THRESH": 225.0,
+  "WOLFGANG_START_WIMPY_THRESH": 100.0,
+  "WOODWALL_HEALTH": 200.0,
+  "WORMLIGHT_DURATION": 90.0,
+  "WORMLIGHT_RADIUS": 3.0,
+  "WORM_ATTACK_DIST": 3.0,
+  "WORM_ATTACK_PERIOD": 4.0,
+  "WORM_CHASE_DIST": 50.0,
+  "WORM_CHASE_TIME": 20.0,
+  "WORM_DAMAGE": 75.0,
+  "WORM_EATING_COOLDOWN": 30.0,
+  "WORM_FOOD_DIST": 15.0,
+  "WORM_HEALTH": 900.0,
+  "WORM_LURE_COOLDOWN": 30.0,
+  "WORM_LURE_TIME": 20.0,
+  "WORM_LURE_VARIANCE": 10.0,
+  "WORM_TARGET_DIST": 20.0,
+  "WORM_WANDER_DIST": 30.0,
+  "WX78_MAX_HEALTH": 400.0,
+  "WX78_MAX_HUNGER": 200.0,
+  "WX78_MAX_SANITY": 300.0,
+  "WX78_MIN_HEALTH": 100.0,
+  "WX78_MIN_HUNGER": 100.0,
+  "WX78_MIN_SANITY": 100.0,
+  "WX78_RAIN_HURT_RATE": 1.0,
+  "YELLOWAMULET_FUEL": 480.0,
+  "YELLOWSTAFF_STAR_DURATION": 1680.0,
+  "YELLOWSTAFF_USES": 20.0,
+  "calories_per_day": 75.0,
+  "day_segs": 10.0,
+  "day_time": 300.0,
+  "dusk_segs": 4.0,
+  "dusk_time": 120.0,
+  "night_segs": 2.0,
+  "night_time": 60.0,
+  "seg_time": 30.0,
+  "total_day_time": 480.0,
+  "wilson_attack": 34.0,
+  "wilson_attack_period": 0.5,
+  "wilson_health": 150.0
+ },
+ "day_cycle": {
+  "DAY_TIME": 300.0,
+  "DUSK_TIME": 120.0,
+  "NIGHT_TIME": 60.0,
+  "TOTAL_DAY_TIME": 480.0,
+  "CALORIES_PER_DAY": 75.0,
+  "WILSON_HEALTH": 150.0,
+  "STACK_SIZE_SMALLITEM": 40.0
+ },
+ "recipes": [
+  {
+   "name": "campfire",
+   "ingredients": {
+    "cutgrass": 3,
+    "log": 2
+   },
+   "tab": "LIGHT",
+   "tech": "NONE"
+  },
+  {
+   "name": "firepit",
+   "ingredients": {
+    "log": 2,
+    "rocks": 12
+   },
+   "tab": "LIGHT",
+   "tech": "NONE"
+  },
+  {
+   "name": "torch",
+   "ingredients": {
+    "cutgrass": 2,
+    "twigs": 2
+   },
+   "tab": "LIGHT",
+   "tech": "NONE"
+  },
+  {
+   "name": "minerhat",
+   "ingredients": {
+    "strawhat": 1,
+    "goldnugget": 1,
+    "fireflies": 1
+   },
+   "tab": "LIGHT",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "pumpkin_lantern",
+   "ingredients": {
+    "pumpkin": 1,
+    "fireflies": 1
+   },
+   "tab": "LIGHT",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "lantern",
+   "ingredients": {
+    "twigs": 3,
+    "rope": 2,
+    "lightbulb": 2
+   },
+   "tab": "LIGHT",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "treasurechest",
+   "ingredients": {
+    "boards": 3
+   },
+   "tab": "TOWN",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "homesign",
+   "ingredients": {
+    "boards": 1
+   },
+   "tab": "TOWN",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "minisign_item",
+   "ingredients": {
+    "boards": 1
+   },
+   "tab": "TOWN",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "fence_gate_item",
+   "ingredients": {
+    "boards": 2,
+    "rope": 1
+   },
+   "tab": "TOWN",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "fence_item",
+   "ingredients": {
+    "twigs": 3,
+    "rope": 1
+   },
+   "tab": "TOWN",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "wall_hay_item",
+   "ingredients": {
+    "cutgrass": 4,
+    "twigs": 2
+   },
+   "tab": "TOWN",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "wall_wood_item",
+   "ingredients": {
+    "boards": 2,
+    "rope": 1
+   },
+   "tab": "TOWN",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "wall_stone_item",
+   "ingredients": {
+    "cutstone": 2
+   },
+   "tab": "TOWN",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "pighouse",
+   "ingredients": {
+    "boards": 4,
+    "cutstone": 3,
+    "pigskin": 4
+   },
+   "tab": "TOWN",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "rabbithouse",
+   "ingredients": {
+    "boards": 4,
+    "carrot": 10,
+    "manrabbit_tail": 4
+   },
+   "tab": "TOWN",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "birdcage",
+   "ingredients": {
+    "papyrus": 2,
+    "goldnugget": 6,
+    "seeds": 2
+   },
+   "tab": "TOWN",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "turf_road",
+   "ingredients": {
+    "turf_rocky": 1,
+    "boards": 1
+   },
+   "tab": "TOWN",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "turf_woodfloor",
+   "ingredients": {
+    "boards": 1
+   },
+   "tab": "TOWN",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "turf_checkerfloor",
+   "ingredients": {
+    "marble": 1
+   },
+   "tab": "TOWN",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "turf_carpetfloor",
+   "ingredients": {
+    "boards": 1,
+    "beefalowool": 1
+   },
+   "tab": "TOWN",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "pottedfern",
+   "ingredients": {
+    "foliage": 2,
+    "slurtle_shellpieces": 1
+   },
+   "tab": "TOWN",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "slow_farmplot",
+   "ingredients": {
+    "cutgrass": 8,
+    "poop": 4,
+    "log": 4
+   },
+   "tab": "FARM",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "fast_farmplot",
+   "ingredients": {
+    "cutgrass": 10,
+    "poop": 6,
+    "rocks": 4
+   },
+   "tab": "FARM",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "beebox",
+   "ingredients": {
+    "boards": 2,
+    "honeycomb": 1,
+    "bee": 4
+   },
+   "tab": "FARM",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "meatrack",
+   "ingredients": {
+    "twigs": 3,
+    "charcoal": 2,
+    "rope": 3
+   },
+   "tab": "FARM",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "cookpot",
+   "ingredients": {
+    "cutstone": 3,
+    "charcoal": 6,
+    "twigs": 6
+   },
+   "tab": "FARM",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "icebox",
+   "ingredients": {
+    "goldnugget": 2,
+    "gears": 1,
+    "boards": 1
+   },
+   "tab": "FARM",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "trap",
+   "ingredients": {
+    "twigs": 2,
+    "cutgrass": 6
+   },
+   "tab": "SURVIVAL",
+   "tech": "NONE"
+  },
+  {
+   "name": "birdtrap",
+   "ingredients": {
+    "twigs": 3,
+    "silk": 4
+   },
+   "tab": "SURVIVAL",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "bugnet",
+   "ingredients": {
+    "twigs": 4,
+    "silk": 2,
+    "rope": 1
+   },
+   "tab": "SURVIVAL",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "bundlewrap",
+   "ingredients": {
+    "waxpaper": 1,
+    "rope": 1
+   },
+   "tab": "SURVIVAL",
+   "tech": "LOST"
+  },
+  {
+   "name": "fishingrod",
+   "ingredients": {
+    "twigs": 2,
+    "silk": 2
+   },
+   "tab": "SURVIVAL",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "grass_umbrella",
+   "ingredients": {
+    "twigs": 4,
+    "cutgrass": 3,
+    "petals": 6
+   },
+   "tab": "SURVIVAL",
+   "tech": "NONE"
+  },
+  {
+   "name": "umbrella",
+   "ingredients": {
+    "twigs": 6,
+    "pigskin": 1,
+    "silk": 2
+   },
+   "tab": "SURVIVAL",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "bandage",
+   "ingredients": {
+    "papyrus": 1,
+    "honey": 2
+   },
+   "tab": "SURVIVAL",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "healingsalve",
+   "ingredients": {
+    "ash": 2,
+    "rocks": 1,
+    "spidergland": 1
+   },
+   "tab": "SURVIVAL",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "compass",
+   "ingredients": {
+    "goldnugget": 1,
+    "papyrus": 1
+   },
+   "tab": "SURVIVAL",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "heatrock",
+   "ingredients": {
+    "rocks": 10,
+    "pickaxe": 1,
+    "flint": 3
+   },
+   "tab": "SURVIVAL",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "backpack",
+   "ingredients": {
+    "cutgrass": 4,
+    "twigs": 4
+   },
+   "tab": "SURVIVAL",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "piggyback",
+   "ingredients": {
+    "pigskin": 4,
+    "silk": 6,
+    "rope": 2
+   },
+   "tab": "SURVIVAL",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "bedroll_straw",
+   "ingredients": {
+    "cutgrass": 6,
+    "rope": 1
+   },
+   "tab": "SURVIVAL",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "bedroll_furry",
+   "ingredients": {
+    "bedroll_straw": 1,
+    "manrabbit_tail": 2
+   },
+   "tab": "SURVIVAL",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "tent",
+   "ingredients": {
+    "silk": 6,
+    "twigs": 4,
+    "rope": 3
+   },
+   "tab": "SURVIVAL",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "axe",
+   "ingredients": {
+    "twigs": 1,
+    "flint": 1
+   },
+   "tab": "TOOLS",
+   "tech": "NONE"
+  },
+  {
+   "name": "goldenaxe",
+   "ingredients": {
+    "twigs": 4,
+    "goldnugget": 2
+   },
+   "tab": "TOOLS",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "pickaxe",
+   "ingredients": {
+    "twigs": 2,
+    "flint": 2
+   },
+   "tab": "TOOLS",
+   "tech": "NONE"
+  },
+  {
+   "name": "goldenpickaxe",
+   "ingredients": {
+    "twigs": 4,
+    "goldnugget": 2
+   },
+   "tab": "TOOLS",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "shovel",
+   "ingredients": {
+    "twigs": 2,
+    "flint": 2
+   },
+   "tab": "TOOLS",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "goldenshovel",
+   "ingredients": {
+    "twigs": 4,
+    "goldnugget": 2
+   },
+   "tab": "TOOLS",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "hammer",
+   "ingredients": {
+    "twigs": 3,
+    "rocks": 3,
+    "rope": 2
+   },
+   "tab": "TOOLS",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "pitchfork",
+   "ingredients": {
+    "twigs": 2,
+    "flint": 2
+   },
+   "tab": "TOOLS",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "razor",
+   "ingredients": {
+    "twigs": 2,
+    "flint": 2
+   },
+   "tab": "TOOLS",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "featherpencil",
+   "ingredients": {
+    "twigs": 1,
+    "charcoal": 1,
+    "feather_crow": 1
+   },
+   "tab": "TOOLS",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "saddlehorn",
+   "ingredients": {
+    "twigs": 2,
+    "boneshard": 2,
+    "feather_crow": 1
+   },
+   "tab": "TOOLS",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "saddle_basic",
+   "ingredients": {
+    "beefalowool": 4,
+    "pigskin": 4,
+    "goldnugget": 4
+   },
+   "tab": "TOOLS",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "saddle_war",
+   "ingredients": {
+    "rabbit": 4,
+    "steelwool": 4,
+    "log": 10
+   },
+   "tab": "TOOLS",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "saddle_race",
+   "ingredients": {
+    "livinglog": 2,
+    "silk": 4,
+    "butterflywings": 68
+   },
+   "tab": "TOOLS",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "brush",
+   "ingredients": {
+    "walrus_tusk": 1,
+    "steelwool": 1,
+    "goldnugget": 2
+   },
+   "tab": "TOOLS",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "saltlick",
+   "ingredients": {
+    "boards": 2,
+    "nitre": 4
+   },
+   "tab": "TOOLS",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "researchlab",
+   "ingredients": {
+    "goldnugget": 1,
+    "log": 4,
+    "rocks": 4
+   },
+   "tab": "SCIENCE",
+   "tech": "NONE"
+  },
+  {
+   "name": "researchlab2",
+   "ingredients": {
+    "boards": 4,
+    "cutstone": 2,
+    "goldnugget": 6
+   },
+   "tab": "SCIENCE",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "diviningrod",
+   "ingredients": {
+    "twigs": 1,
+    "nightmarefuel": 4,
+    "gears": 1
+   },
+   "tab": "SCIENCE",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "winterometer",
+   "ingredients": {
+    "boards": 2,
+    "goldnugget": 2
+   },
+   "tab": "SCIENCE",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "rainometer",
+   "ingredients": {
+    "boards": 2,
+    "goldnugget": 2,
+    "rope": 2
+   },
+   "tab": "SCIENCE",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "gunpowder",
+   "ingredients": {
+    "rottenegg": 1,
+    "charcoal": 1,
+    "nitre": 1
+   },
+   "tab": "SCIENCE",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "lightning_rod",
+   "ingredients": {
+    "goldnugget": 3,
+    "cutstone": 1
+   },
+   "tab": "SCIENCE",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "researchlab4",
+   "ingredients": {
+    "rabbit": 4,
+    "boards": 4,
+    "tophat": 1
+   },
+   "tab": "MAGIC",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "researchlab3",
+   "ingredients": {
+    "livinglog": 3,
+    "purplegem": 1,
+    "nightmarefuel": 7
+   },
+   "tab": "MAGIC",
+   "tech": "MAGIC_TWO"
+  },
+  {
+   "name": "resurrectionstatue",
+   "ingredients": {
+    "boards": 4,
+    "cookedmeat": 4,
+    "beardhair": 4
+   },
+   "tab": "MAGIC",
+   "tech": "MAGIC_TWO"
+  },
+  {
+   "name": "panflute",
+   "ingredients": {
+    "cutreeds": 5,
+    "mandrake": 1,
+    "rope": 1
+   },
+   "tab": "MAGIC",
+   "tech": "MAGIC_TWO"
+  },
+  {
+   "name": "onemanband",
+   "ingredients": {
+    "goldnugget": 2,
+    "nightmarefuel": 4,
+    "pigskin": 2
+   },
+   "tab": "MAGIC",
+   "tech": "MAGIC_TWO"
+  },
+  {
+   "name": "nightlight",
+   "ingredients": {
+    "goldnugget": 8,
+    "nightmarefuel": 2,
+    "redgem": 1
+   },
+   "tab": "MAGIC",
+   "tech": "MAGIC_TWO"
+  },
+  {
+   "name": "armor_sanity",
+   "ingredients": {
+    "nightmarefuel": 5,
+    "papyrus": 3
+   },
+   "tab": "MAGIC",
+   "tech": "MAGIC_THREE"
+  },
+  {
+   "name": "nightsword",
+   "ingredients": {
+    "nightmarefuel": 5,
+    "livinglog": 1
+   },
+   "tab": "MAGIC",
+   "tech": "MAGIC_THREE"
+  },
+  {
+   "name": "batbat",
+   "ingredients": {
+    "batwing": 3,
+    "livinglog": 2,
+    "purplegem": 1
+   },
+   "tab": "MAGIC",
+   "tech": "MAGIC_THREE"
+  },
+  {
+   "name": "armorslurper",
+   "ingredients": {
+    "slurper_pelt": 6,
+    "rope": 2,
+    "nightmarefuel": 2
+   },
+   "tab": "MAGIC",
+   "tech": "MAGIC_THREE"
+  },
+  {
+   "name": "amulet",
+   "ingredients": {
+    "goldnugget": 3,
+    "nightmarefuel": 2,
+    "redgem": 1
+   },
+   "tab": "MAGIC",
+   "tech": "MAGIC_TWO"
+  },
+  {
+   "name": "blueamulet",
+   "ingredients": {
+    "goldnugget": 3,
+    "bluegem": 1
+   },
+   "tab": "MAGIC",
+   "tech": "MAGIC_TWO"
+  },
+  {
+   "name": "purpleamulet",
+   "ingredients": {
+    "goldnugget": 6,
+    "nightmarefuel": 4,
+    "purplegem": 2
+   },
+   "tab": "MAGIC",
+   "tech": "MAGIC_THREE"
+  },
+  {
+   "name": "firestaff",
+   "ingredients": {
+    "nightmarefuel": 2,
+    "spear": 1,
+    "redgem": 1
+   },
+   "tab": "MAGIC",
+   "tech": "MAGIC_THREE"
+  },
+  {
+   "name": "icestaff",
+   "ingredients": {
+    "spear": 1,
+    "bluegem": 1
+   },
+   "tab": "MAGIC",
+   "tech": "MAGIC_TWO"
+  },
+  {
+   "name": "telestaff",
+   "ingredients": {
+    "nightmarefuel": 4,
+    "livinglog": 2,
+    "purplegem": 2
+   },
+   "tab": "MAGIC",
+   "tech": "MAGIC_THREE"
+  },
+  {
+   "name": "telebase",
+   "ingredients": {
+    "nightmarefuel": 4,
+    "livinglog": 4,
+    "goldnugget": 8
+   },
+   "tab": "MAGIC",
+   "tech": "MAGIC_THREE"
+  },
+  {
+   "name": "rope",
+   "ingredients": {
+    "cutgrass": 3
+   },
+   "tab": "REFINE",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "boards",
+   "ingredients": {
+    "log": 4
+   },
+   "tab": "REFINE",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "cutstone",
+   "ingredients": {
+    "rocks": 3
+   },
+   "tab": "REFINE",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "papyrus",
+   "ingredients": {
+    "cutreeds": 4
+   },
+   "tab": "REFINE",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "nightmarefuel",
+   "ingredients": {
+    "petals_evil": 4
+   },
+   "tab": "REFINE",
+   "tech": "MAGIC_TWO"
+  },
+  {
+   "name": "purplegem",
+   "ingredients": {
+    "redgem": 1,
+    "bluegem": 1
+   },
+   "tab": "REFINE",
+   "tech": "MAGIC_TWO"
+  },
+  {
+   "name": "beeswax",
+   "ingredients": {
+    "honeycomb": 1
+   },
+   "tab": "REFINE",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "waxpaper",
+   "ingredients": {
+    "beeswax": 1,
+    "papyrus": 1
+   },
+   "tab": "REFINE",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "spear",
+   "ingredients": {
+    "twigs": 2,
+    "rope": 1,
+    "flint": 1
+   },
+   "tab": "WAR",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "hambat",
+   "ingredients": {
+    "pigskin": 1,
+    "twigs": 2,
+    "meat": 2
+   },
+   "tab": "WAR",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "armorgrass",
+   "ingredients": {
+    "cutgrass": 10,
+    "twigs": 2
+   },
+   "tab": "WAR",
+   "tech": "NONE"
+  },
+  {
+   "name": "armorwood",
+   "ingredients": {
+    "log": 8,
+    "rope": 2
+   },
+   "tab": "WAR",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "armormarble",
+   "ingredients": {
+    "marble": 6,
+    "rope": 2
+   },
+   "tab": "WAR",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "footballhat",
+   "ingredients": {
+    "pigskin": 1,
+    "rope": 1
+   },
+   "tab": "WAR",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "blowdart_sleep",
+   "ingredients": {
+    "cutreeds": 2,
+    "stinger": 1,
+    "feather_crow": 1
+   },
+   "tab": "WAR",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "blowdart_fire",
+   "ingredients": {
+    "cutreeds": 2,
+    "charcoal": 1,
+    "feather_robin": 1
+   },
+   "tab": "WAR",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "blowdart_pipe",
+   "ingredients": {
+    "cutreeds": 2,
+    "houndstooth": 1,
+    "feather_robin_winter": 1
+   },
+   "tab": "WAR",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "boomerang",
+   "ingredients": {
+    "boards": 1,
+    "silk": 1,
+    "charcoal": 1
+   },
+   "tab": "WAR",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "beemine",
+   "ingredients": {
+    "boards": 1,
+    "bee": 4,
+    "flint": 1
+   },
+   "tab": "WAR",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "trap_teeth",
+   "ingredients": {
+    "log": 1,
+    "rope": 1,
+    "houndstooth": 1
+   },
+   "tab": "WAR",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "sewing_kit",
+   "ingredients": {
+    "log": 1,
+    "silk": 8,
+    "houndstooth": 2
+   },
+   "tab": "DRESS",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "flowerhat",
+   "ingredients": {
+    "petals": 12
+   },
+   "tab": "DRESS",
+   "tech": "NONE"
+  },
+  {
+   "name": "earmuffshat",
+   "ingredients": {
+    "rabbit": 2,
+    "twigs": 1
+   },
+   "tab": "DRESS",
+   "tech": "NONE"
+  },
+  {
+   "name": "strawhat",
+   "ingredients": {
+    "cutgrass": 12
+   },
+   "tab": "DRESS",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "beefalohat",
+   "ingredients": {
+    "beefalowool": 8,
+    "horn": 1
+   },
+   "tab": "DRESS",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "beehat",
+   "ingredients": {
+    "silk": 8,
+    "rope": 1
+   },
+   "tab": "DRESS",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "featherhat",
+   "ingredients": {
+    "feather_crow": 3,
+    "feather_robin": 2,
+    "tentaclespots": 2
+   },
+   "tab": "DRESS",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "bushhat",
+   "ingredients": {
+    "strawhat": 1,
+    "rope": 1,
+    "dug_berrybush": 1
+   },
+   "tab": "DRESS",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "winterhat",
+   "ingredients": {
+    "beefalowool": 4,
+    "silk": 4
+   },
+   "tab": "DRESS",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "tophat",
+   "ingredients": {
+    "silk": 6
+   },
+   "tab": "DRESS",
+   "tech": "SCIENCE_ONE"
+  },
+  {
+   "name": "cane",
+   "ingredients": {
+    "goldnugget": 2,
+    "walrus_tusk": 1,
+    "twigs": 4
+   },
+   "tab": "DRESS",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "sweatervest",
+   "ingredients": {
+    "houndstooth": 8,
+    "silk": 6
+   },
+   "tab": "DRESS",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "trunkvest_summer",
+   "ingredients": {
+    "trunk_summer": 1,
+    "silk": 8
+   },
+   "tab": "DRESS",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "trunkvest_winter",
+   "ingredients": {
+    "trunk_winter": 1,
+    "silk": 8,
+    "beefalowool": 2
+   },
+   "tab": "DRESS",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "thulecite",
+   "ingredients": {
+    "thulecite_pieces": 6
+   },
+   "tab": "ANCIENT",
+   "tech": "ANCIENT_TWO"
+  },
+  {
+   "name": "wall_ruins_item",
+   "ingredients": {
+    "thulecite": 1
+   },
+   "tab": "ANCIENT",
+   "tech": "ANCIENT_TWO"
+  },
+  {
+   "name": "nightmare_timepiece",
+   "ingredients": {
+    "thulecite": 2,
+    "nightmarefuel": 2
+   },
+   "tab": "ANCIENT",
+   "tech": "ANCIENT_TWO"
+  },
+  {
+   "name": "orangeamulet",
+   "ingredients": {
+    "thulecite": 2,
+    "nightmarefuel": 3,
+    "orangegem": 1
+   },
+   "tab": "ANCIENT",
+   "tech": "ANCIENT_FOUR"
+  },
+  {
+   "name": "yellowamulet",
+   "ingredients": {
+    "thulecite": 2,
+    "nightmarefuel": 3,
+    "yellowgem": 1
+   },
+   "tab": "ANCIENT",
+   "tech": "ANCIENT_TWO"
+  },
+  {
+   "name": "greenamulet",
+   "ingredients": {
+    "thulecite": 2,
+    "nightmarefuel": 3,
+    "greengem": 1
+   },
+   "tab": "ANCIENT",
+   "tech": "ANCIENT_TWO"
+  },
+  {
+   "name": "orangestaff",
+   "ingredients": {
+    "nightmarefuel": 2,
+    "cane": 1,
+    "orangegem": 2
+   },
+   "tab": "ANCIENT",
+   "tech": "ANCIENT_FOUR"
+  },
+  {
+   "name": "yellowstaff",
+   "ingredients": {
+    "nightmarefuel": 4,
+    "livinglog": 2,
+    "yellowgem": 2
+   },
+   "tab": "ANCIENT",
+   "tech": "ANCIENT_TWO"
+  },
+  {
+   "name": "greenstaff",
+   "ingredients": {
+    "nightmarefuel": 4,
+    "livinglog": 2,
+    "greengem": 2
+   },
+   "tab": "ANCIENT",
+   "tech": "ANCIENT_TWO"
+  },
+  {
+   "name": "multitool_axe_pickaxe",
+   "ingredients": {
+    "goldenaxe": 1,
+    "goldenpickaxe": 1,
+    "thulecite": 2
+   },
+   "tab": "ANCIENT",
+   "tech": "ANCIENT_FOUR"
+  },
+  {
+   "name": "ruinshat",
+   "ingredients": {
+    "thulecite": 4,
+    "nightmarefuel": 4
+   },
+   "tab": "ANCIENT",
+   "tech": "ANCIENT_FOUR"
+  },
+  {
+   "name": "armorruins",
+   "ingredients": {
+    "thulecite": 6,
+    "nightmarefuel": 4
+   },
+   "tab": "ANCIENT",
+   "tech": "ANCIENT_FOUR"
+  },
+  {
+   "name": "ruins_bat",
+   "ingredients": {
+    "livinglog": 3,
+    "thulecite": 4,
+    "nightmarefuel": 4
+   },
+   "tab": "ANCIENT",
+   "tech": "ANCIENT_FOUR"
+  },
+  {
+   "name": "eyeturret_item",
+   "ingredients": {
+    "deerclops_eyeball": 1,
+    "minotaurhorn": 1,
+    "thulecite": 5
+   },
+   "tab": "ANCIENT",
+   "tech": "ANCIENT_FOUR"
+  },
+  {
+   "name": "accomplishment_shrine",
+   "ingredients": {
+    "goldnugget": 10,
+    "cutstone": 1,
+    "gears": 6
+   },
+   "tab": "SCIENCE",
+   "tech": "SCIENCE_TWO"
+  },
+  {
+   "name": "telipad",
+   "ingredients": {
+    "gears": 1,
+    "transistor": 1,
+    "cutstone": 2
+   },
+   "tab": null,
+   "tech": null
+  },
+  {
+   "name": "thumper",
+   "ingredients": {
+    "gears": 1,
+    "flint": 6,
+    "hammer": 2
+   },
+   "tab": null,
+   "tech": null
+  },
+  {
+   "name": "minisign",
+   "ingredients": {
+    "boards": 1
+   },
+   "tab": null,
+   "tech": null
+  },
+  {
+   "name": "spiderhat",
+   "ingredients": {
+    "silk": 4,
+    "spidergland": 2,
+    "monstermeat": 1
+   },
+   "tab": null,
+   "tech": null
+  }
+ ],
+ "foods": [
+  {
+   "prefab": "boards",
+   "foodtype": "WOOD",
+   "hunger": null,
+   "health": null,
+   "sanity": null
+  },
+  {
+   "prefab": "butterflywings",
+   "foodtype": "VEGGIE",
+   "hunger": null,
+   "health": 8.0,
+   "sanity": null
+  },
+  {
+   "prefab": "cutgrass",
+   "foodtype": "ROUGHAGE",
+   "hunger": null,
+   "health": null,
+   "sanity": null
+  },
+  {
+   "prefab": "cutlichen",
+   "foodtype": "VEGGIE",
+   "hunger": null,
+   "health": 3.0,
+   "sanity": -5.0
+  },
+  {
+   "prefab": "deadlyfeast",
+   "foodtype": "MEAT",
+   "hunger": null,
+   "health": null,
+   "sanity": null
+  },
+  {
+   "prefab": "deerclops_eyeball",
+   "foodtype": "MEAT",
+   "hunger": null,
+   "health": 60.0,
+   "sanity": -15.0
+  },
+  {
+   "prefab": "eel",
+   "foodtype": "MEAT",
+   "hunger": null,
+   "health": 3.0,
+   "sanity": null
+  },
+  {
+   "prefab": "egg",
+   "foodtype": "MEAT",
+   "hunger": null,
+   "health": 0.0,
+   "sanity": 0.0
+  },
+  {
+   "prefab": "fish",
+   "foodtype": "MEAT",
+   "hunger": null,
+   "health": 1.0,
+   "sanity": null
+  },
+  {
+   "prefab": "flint",
+   "foodtype": "ELEMENTAL",
+   "hunger": 1.0,
+   "health": null,
+   "sanity": null
+  },
+  {
+   "prefab": "foliage",
+   "foodtype": "VEGGIE",
+   "hunger": 0.0,
+   "health": 1.0,
+   "sanity": null
+  },
+  {
+   "prefab": "froglegs",
+   "foodtype": "MEAT",
+   "hunger": null,
+   "health": 0.0,
+   "sanity": -10.0
+  },
+  {
+   "prefab": "gears",
+   "foodtype": "GEARS",
+   "hunger": null,
+   "health": 60.0,
+   "sanity": 50.0
+  },
+  {
+   "prefab": "gem",
+   "foodtype": "ELEMENTAL",
+   "hunger": 5.0,
+   "health": null,
+   "sanity": null
+  },
+  {
+   "prefab": "goldnugget",
+   "foodtype": "ELEMENTAL",
+   "hunger": 2.0,
+   "health": null,
+   "sanity": null
+  },
+  {
+   "prefab": "hambat",
+   "foodtype": "MEAT",
+   "hunger": null,
+   "health": -8.0,
+   "sanity": -15.0
+  },
+  {
+   "prefab": "hats",
+   "foodtype": "VEGGIE",
+   "hunger": 0.0,
+   "health": 3.0,
+   "sanity": 10.0
+  },
+  {
+   "prefab": "inv_rocks",
+   "foodtype": "ELEMENTAL",
+   "hunger": 1.0,
+   "health": null,
+   "sanity": null
+  },
+  {
+   "prefab": "lightbulb",
+   "foodtype": "VEGGIE",
+   "hunger": 0.0,
+   "health": 1.0,
+   "sanity": null
+  },
+  {
+   "prefab": "livinglog",
+   "foodtype": "WOOD",
+   "hunger": null,
+   "health": null,
+   "sanity": null
+  },
+  {
+   "prefab": "log",
+   "foodtype": "WOOD",
+   "hunger": null,
+   "health": null,
+   "sanity": null
+  },
+  {
+   "prefab": "mandrake",
+   "foodtype": "VEGGIE",
+   "hunger": null,
+   "health": 60.0,
+   "sanity": null
+  },
+  {
+   "prefab": "manrabbit_tail",
+   "foodtype": "HORRIBLE",
+   "hunger": null,
+   "health": null,
+   "sanity": null
+  },
+  {
+   "prefab": "meats",
+   "foodtype": "MEAT",
+   "hunger": 18.75,
+   "health": -20.0,
+   "sanity": -15.0
+  },
+  {
+   "prefab": "minotaurhorn",
+   "foodtype": "MEAT",
+   "hunger": null,
+   "health": 60.0,
+   "sanity": -15.0
+  },
+  {
+   "prefab": "mushrooms",
+   "foodtype": "VEGGIE",
+   "hunger": null,
+   "health": null,
+   "sanity": null
+  },
+  {
+   "prefab": "nitre",
+   "foodtype": "ELEMENTAL",
+   "hunger": 2.0,
+   "health": null,
+   "sanity": null
+  },
+  {
+   "prefab": "petals",
+   "foodtype": "VEGGIE",
+   "hunger": 0.0,
+   "health": 1.0,
+   "sanity": null
+  },
+  {
+   "prefab": "petals_evil",
+   "foodtype": "VEGGIE",
+   "hunger": 0.0,
+   "health": 0.0,
+   "sanity": null
+  },
+  {
+   "prefab": "phlegm",
+   "foodtype": "GENERIC",
+   "hunger": null,
+   "health": 0.0,
+   "sanity": -15.0
+  },
+  {
+   "prefab": "pigskin",
+   "foodtype": "HORRIBLE",
+   "hunger": null,
+   "health": null,
+   "sanity": null
+  },
+  {
+   "prefab": "pinecone",
+   "foodtype": "WOOD",
+   "hunger": null,
+   "health": null,
+   "sanity": null
+  },
+  {
+   "prefab": "plantables",
+   "foodtype": "WOOD",
+   "hunger": null,
+   "health": null,
+   "sanity": null
+  },
+  {
+   "prefab": "seeds",
+   "foodtype": "SEEDS",
+   "hunger": null,
+   "health": 0.0,
+   "sanity": null
+  },
+  {
+   "prefab": "slurperpelt",
+   "foodtype": "HORRIBLE",
+   "hunger": null,
+   "health": null,
+   "sanity": null
+  },
+  {
+   "prefab": "spoiledfood",
+   "foodtype": null,
+   "hunger": -10.0,
+   "health": -1.0,
+   "sanity": null
+  },
+  {
+   "prefab": "thulecite",
+   "foodtype": "ELEMENTAL",
+   "hunger": 3.0,
+   "health": null,
+   "sanity": null
+  },
+  {
+   "prefab": "thulecite_pieces",
+   "foodtype": "ELEMENTAL",
+   "hunger": 1.0,
+   "health": null,
+   "sanity": null
+  },
+  {
+   "prefab": "trunk",
+   "foodtype": "MEAT",
+   "hunger": null,
+   "health": 30.0,
+   "sanity": null
+  },
+  {
+   "prefab": "twigs",
+   "foodtype": "ROUGHAGE",
+   "hunger": null,
+   "health": null,
+   "sanity": null
+  },
+  {
+   "prefab": "veggies",
+   "foodtype": "SEEDS",
+   "hunger": null,
+   "health": 0.5,
+   "sanity": null
+  },
+  {
+   "prefab": "wormlight",
+   "foodtype": "VEGGIE",
+   "hunger": null,
+   "health": 11.0,
+   "sanity": -10.0
+  }
+ ],
+ "creatures": [
+  {
+   "prefab": "abigail",
+   "health": 600.0,
+   "damage": null,
+   "attack_period": null,
+   "hostile": false
+  },
+  {
+   "prefab": "babybeefalo",
+   "health": 300.0,
+   "damage": null,
+   "attack_period": null,
+   "hostile": false
+  },
+  {
+   "prefab": "balloon",
+   "health": 1.0,
+   "damage": 5.0,
+   "attack_period": null,
+   "hostile": false
+  },
+  {
+   "prefab": "bat",
+   "health": 50.0,
+   "damage": 20.0,
+   "attack_period": 1.0,
+   "hostile": true
+  },
+  {
+   "prefab": "bee",
+   "health": 100.0,
+   "damage": 10.0,
+   "attack_period": 2.0,
+   "hostile": false
+  },
+  {
+   "prefab": "beefalo",
+   "health": 500.0,
+   "damage": null,
+   "attack_period": null,
+   "hostile": false
+  },
+  {
+   "prefab": "beehive",
+   "health": 200.0,
+   "damage": null,
+   "attack_period": null,
+   "hostile": false
+  },
+  {
+   "prefab": "bigshadowtentacle",
+   "health": null,
+   "damage": 60.0,
+   "attack_period": 2.0,
+   "hostile": false
+  },
+  {
+   "prefab": "birds",
+   "health": 25.0,
+   "damage": null,
+   "attack_period": null,
+   "hostile": false
+  },
+  {
+   "prefab": "bishop",
+   "health": 300.0,
+   "damage": 40.0,
+   "attack_period": 4.0,
+   "hostile": true
+  },
+  {
+   "prefab": "bunnyman",
+   "health": 200.0,
+   "damage": 60.0,
+   "attack_period": 1.0,
+   "hostile": false
+  },
+  {
+   "prefab": "butterfly",
+   "health": 1.0,
+   "damage": null,
+   "attack_period": null,
+   "hostile": false
+  },
+  {
+   "prefab": "cavespiders",
+   "health": 150.0,
+   "damage": 20.0,
+   "attack_period": 3.0,
+   "hostile": true
+  },
+  {
+   "prefab": "chester",
+   "health": 450.0,
+   "damage": null,
+   "attack_period": null,
+   "hostile": false
+  },
+  {
+   "prefab": "deerclops",
+   "health": 2000.0,
+   "damage": 150.0,
+   "attack_period": 3.0,
+   "hostile": true
+  },
+  {
+   "prefab": "eyeplant",
+   "health": 30.0,
+   "damage": 20.0,
+   "attack_period": 1.0,
+   "hostile": true
+  },
+  {
+   "prefab": "eyeturret",
+   "health": 1000.0,
+   "damage": 65.0,
+   "attack_period": 3.0,
+   "hostile": false
+  },
+  {
+   "prefab": "fence",
+   "health": 1.0,
+   "damage": null,
+   "attack_period": null,
+   "hostile": false
+  },
+  {
+   "prefab": "frog",
+   "health": 100.0,
+   "damage": 10.0,
+   "attack_period": 1.0,
+   "hostile": false
+  },
+  {
+   "prefab": "ghost",
+   "health": 200.0,
+   "damage": null,
+   "attack_period": null,
+   "hostile": false
+  },
+  {
+   "prefab": "hound",
+   "health": 150.0,
+   "damage": 20.0,
+   "attack_period": 2.0,
+   "hostile": true
+  },
+  {
+   "prefab": "houndmound",
+   "health": 300.0,
+   "damage": null,
+   "attack_period": null,
+   "hostile": false
+  },
+  {
+   "prefab": "knight",
+   "health": 300.0,
+   "damage": 40.0,
+   "attack_period": 2.0,
+   "hostile": true
+  },
+  {
+   "prefab": "koalefant",
+   "health": 500.0,
+   "damage": 50.0,
+   "attack_period": null,
+   "hostile": false
+  },
+  {
+   "prefab": "krampus",
+   "health": 200.0,
+   "damage": 50.0,
+   "attack_period": 1.2,
+   "hostile": true
+  },
+  {
+   "prefab": "leif",
+   "health": 2000.0,
+   "damage": 150.0,
+   "attack_period": 3.0,
+   "hostile": true
+  },
+  {
+   "prefab": "lureplant",
+   "health": 300.0,
+   "damage": null,
+   "attack_period": null,
+   "hostile": false
+  },
+  {
+   "prefab": "mandrake",
+   "health": 20.0,
+   "damage": null,
+   "attack_period": null,
+   "hostile": false
+  },
+  {
+   "prefab": "maxwellendgame",
+   "health": 10000000.0,
+   "damage": null,
+   "attack_period": null,
+   "hostile": false
+  },
+  {
+   "prefab": "merm",
+   "health": 250.0,
+   "damage": 30.0,
+   "attack_period": 3.0,
+   "hostile": false
+  },
+  {
+   "prefab": "minotaur",
+   "health": 2500.0,
+   "damage": 100.0,
+   "attack_period": 2.0,
+   "hostile": true
+  },
+  {
+   "prefab": "monkey",
+   "health": 125.0,
+   "damage": 0.0,
+   "attack_period": 2.0,
+   "hostile": false
+  },
+  {
+   "prefab": "mosquito",
+   "health": 100.0,
+   "damage": 3.0,
+   "attack_period": 7.0,
+   "hostile": false
+  },
+  {
+   "prefab": "nightmarecreature",
+   "health": null,
+   "damage": null,
+   "attack_period": null,
+   "hostile": true
+  },
+  {
+   "prefab": "penguin",
+   "health": 150.0,
+   "damage": 33.0,
+   "attack_period": 3.0,
+   "hostile": false
+  },
+  {
+   "prefab": "perd",
+   "health": 50.0,
+   "damage": 20.0,
+   "attack_period": 3.0,
+   "hostile": false
+  },
+  {
+   "prefab": "pigman",
+   "health": 250.0,
+   "damage": 33.0,
+   "attack_period": 3.0,
+   "hostile": false
+  },
+  {
+   "prefab": "player_common",
+   "health": 150.0,
+   "damage": 10.0,
+   "attack_period": 0.5,
+   "hostile": false
+  },
+  {
+   "prefab": "pumpkin_lantern",
+   "health": 1.0,
+   "damage": null,
+   "attack_period": null,
+   "hostile": false
+  },
+  {
+   "prefab": "rabbit",
+   "health": 25.0,
+   "damage": null,
+   "attack_period": null,
+   "hostile": false
+  },
+  {
+   "prefab": "rocky",
+   "health": null,
+   "damage": null,
+   "attack_period": 3.0,
+   "hostile": false
+  },
+  {
+   "prefab": "rook",
+   "health": 300.0,
+   "damage": 45.0,
+   "attack_period": 2.0,
+   "hostile": true
+  },
+  {
+   "prefab": "shadowcreature",
+   "health": null,
+   "damage": null,
+   "attack_period": null,
+   "hostile": true
+  },
+  {
+   "prefab": "shadowtentacle",
+   "health": 500.0,
+   "damage": 34.0,
+   "attack_period": 2.0,
+   "hostile": false
+  },
+  {
+   "prefab": "shadowwaxwell",
+   "health": 75.0,
+   "damage": 40.0,
+   "attack_period": 2.0,
+   "hostile": false
+  },
+  {
+   "prefab": "slurper",
+   "health": 200.0,
+   "damage": 30.0,
+   "attack_period": 5.0,
+   "hostile": false
+  },
+  {
+   "prefab": "slurtle",
+   "health": 600.0,
+   "damage": 25.0,
+   "attack_period": 4.0,
+   "hostile": false
+  },
+  {
+   "prefab": "slurtlehole",
+   "health": 350.0,
+   "damage": null,
+   "attack_period": null,
+   "hostile": false
+  },
+  {
+   "prefab": "smallbird",
+   "health": 50.0,
+   "damage": 37.5,
+   "attack_period": 2.0,
+   "hostile": false
+  },
+  {
+   "prefab": "smashables",
+   "health": null,
+   "damage": null,
+   "attack_period": null,
+   "hostile": false
+  },
+  {
+   "prefab": "spat",
+   "health": null,
+   "damage": null,
+   "attack_period": 3.0,
+   "hostile": false
+  },
+  {
+   "prefab": "spider",
+   "health": 100.0,
+   "damage": 20.0,
+   "attack_period": 3.0,
+   "hostile": true
+  },
+  {
+   "prefab": "spiderden",
+   "health": null,
+   "damage": null,
+   "attack_period": null,
+   "hostile": false
+  },
+  {
+   "prefab": "spiderqueen",
+   "health": 1250.0,
+   "damage": 80.0,
+   "attack_period": 3.0,
+   "hostile": true
+  },
+  {
+   "prefab": "tallbird",
+   "health": 400.0,
+   "damage": 50.0,
+   "attack_period": 2.0,
+   "hostile": false
+  },
+  {
+   "prefab": "tentacle",
+   "health": 500.0,
+   "damage": 34.0,
+   "attack_period": 2.0,
+   "hostile": true
+  },
+  {
+   "prefab": "tentacle_arm",
+   "health": 20.0,
+   "damage": 5.0,
+   "attack_period": 3.0,
+   "hostile": true
+  },
+  {
+   "prefab": "tentacle_pillar",
+   "health": 500.0,
+   "damage": 5.0,
+   "attack_period": null,
+   "hostile": false
+  },
+  {
+   "prefab": "walls",
+   "health": null,
+   "damage": null,
+   "attack_period": null,
+   "hostile": false
+  },
+  {
+   "prefab": "walrus",
+   "health": 150.0,
+   "damage": 33.0,
+   "attack_period": 3.0,
+   "hostile": false
+  },
+  {
+   "prefab": "wasphive",
+   "health": 250.0,
+   "damage": null,
+   "attack_period": null,
+   "hostile": false
+  },
+  {
+   "prefab": "woodie",
+   "health": null,
+   "damage": 10.0,
+   "attack_period": null,
+   "hostile": false
+  },
+  {
+   "prefab": "worm",
+   "health": 900.0,
+   "damage": 75.0,
+   "attack_period": 4.0,
+   "hostile": true
+  }
+ ]
+}

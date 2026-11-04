@@ -1,0 +1,1348 @@
+"""技能层：把「意图」翻译成动作序列。
+
+为什么不让 LLM 直接输出坐标：
+    模型会在关键时刻编一个走不到的点，或者把 gcd 算错。让它输出
+    「采 6 根草」这种意图，由这里负责找目标、绕路、卡住重试，
+    模型的错误就只影响"想做什么"，不影响"能不能做到"。
+
+每个技能都是普通函数，内部用 ctx.act 下发指令。技能运行期间会不断
+调用 ctx.reflex() 让位给反射层——反射层一旦接管就抛 Interrupted，
+整条序列作废，由上层重新规划。这是"活着"比"完成任务"优先级更高的实现方式。
+"""
+
+from __future__ import annotations
+
+import math
+import random
+import time
+
+import knowledge
+import recipes
+from world import World, dist
+from worldmap import WorldMap
+
+SKILLS: dict[str, object] = {}
+
+
+def skill(fn):
+    SKILLS[fn.__name__] = fn
+    return fn
+
+
+class Interrupted(Exception):
+    """反射层接管，当前计划作废。"""
+
+
+class Ctx:
+    """技能执行上下文：读世界、下指令、说话、让位。"""
+
+    def __init__(self, bridge, persona, memory) -> None:
+        self.b = bridge
+        self.persona = persona
+        self.memory = memory
+        self.world: World | None = None
+        self.trail: list[tuple[float, float]] = []
+        self.home: tuple[float, float] | None = None
+        # 最近去过的目标点。没有这个，探图会在两个点之间来回横跳：
+        # 打分只惩罚"离走过的路远"，不区分"刚从那回来"。
+        self.recent_targets: list[tuple[float, float]] = []
+        # 走不通的方向（弧度）。海边、密林边缘都会让 goto 失败，
+        # 记下来下次打分时避开，AI 就会自己沿着障碍的切线绕——
+        # 这就是"沿着海岸线把图探完"的实现方式，不需要真懂地形。
+        self.blocked: list[float] = []
+        # 连续撞墙次数。困在海岸凹角/半岛尖时，四面八方都是海，光靠
+        # 打分避让走不出来——达到阈值就强制回撤内陆（朝 home），
+        # 而不是继续往边角里钻。"看不到边角"的根子就是缺这一手。
+        self.stuck_streak = 0
+        # 刚逃离的危险方位。逃开不等于安全：探索挑方向时如果又朝那边走，
+        # 就是"跑一段、被追上、再跑一段"——血就是这么一格一格磨掉的。
+        # 用"还剩几段路"计数而不是时间戳，离线模拟里时钟不走。
+        self.danger: tuple[float, float] | None = None
+        self.danger_legs = 0
+        # 上一段走的朝向。挑方向时给它加权，让连续几段大致同向，
+        # 而不是每四秒重摇一次、走出锯齿线在原地打转。
+        self.last_heading: float | None = None
+        # 世界地图记忆：哪片区域有什么资源、哪些采空了。这是
+        # "缺石头去矿区、缺树枝去树林"的基础——没有它，AI 只会走到哪采到哪。
+        self.map = WorldMap()
+        self.utterances: list[str] = []
+        self.stats = {"acts": 0, "ok": 0, "fail": 0}
+        self._last_flee = 0.0
+        self._last_eat = 0.0
+        # 可注入的休眠。真机是 time.sleep，离线模拟时换成空函数，
+        # 否则跑一天游戏要等一天真实时间。
+        self._sleep = time.sleep
+
+    # ---------- 世界 ----------
+
+    def refresh(self, force: bool = False) -> World | None:
+        w = World(self.b.read_state(force=force))
+        self.world = w if w else None
+        if w:
+            # 顺手把视野里的资源记进地图。每次采样都记，set 去重，
+            # 探过的区域越多，地图越全，缺料时导航越准。
+            self.map.observe(w)
+        return self.world
+
+    # ---------- 表达 ----------
+
+    def say(self, text: str) -> None:
+        if not text:
+            return
+        self.utterances.append(text)
+        print(f"  「{text}」", flush=True)
+        w = self.world
+        if w:
+            self.memory.event("say", text, w.day)
+
+    # ---------- 指令 ----------
+
+    def act(self, cmd: str, wait: float = 1.5, **fields) -> tuple[bool, str]:
+        c = self.b.send(cmd, **fields)
+        t0 = time.monotonic()
+        self.stats["acts"] += 1
+        while True:
+            if time.monotonic() - t0 > wait:
+                return False, "无回执（游戏可能卡住或已暂停）"
+            ack = self.b.read_ack()
+            if ack and ack[0] == c.seq:
+                ok = ack[1] == "ok"
+                self.stats["ok" if ok else "fail"] += 1
+                return ok, ack[2]
+            self._sleep(0.04)
+
+    def wait(self, secs: float, check: bool = True) -> None:
+        """可中断等待。按固定步数走，不依赖墙上时钟——
+        否则休眠被换掉之后（离线模拟）会变成空转死循环。"""
+        for _ in range(max(1, int(secs / 0.25))):
+            self._sleep(0.25)
+            if check:
+                w = self.refresh()
+                if w:
+                    self.reflex(w)
+
+    # ---------- 反射层 ----------
+
+    def reflex(self, w: World) -> bool:
+        """危险动作插队。返回 True 表示做过干预。
+
+        只有两条规则，因为这两条不需要思考：
+          1. 血少 + 身边有敌人 → 转身跑（不是"规划逃跑"，是立刻跑）
+          2. 饿到灾难线 + 背包有吃的 → 立刻吃
+        天黑没光不在这里处理：造火需要材料，属于需要规划的事，交给 brain。
+        """
+        now = time.monotonic()
+
+        # 半径 18 与 arbiter.THREAT_RADIUS 同源。快 10 格/秒的东西在
+        # 0.4s 采样滞后里能闭 4 格，9 格的圈看见它时它已经到脸上了。
+        t = w.nearest_threat(18.0)
+        if t is not None:
+            spd = w.hostile_speed(t)
+            fast = spd is None or spd > knowledge.player_speed()
+            # 快速威胁：无视血量门和墙钟冷却。血量门 0.55 对 hound 是
+            # 死人门槛——它每 2 秒咬 20，第一口之后你还有 0.87，等门开
+            # 已经被咬到 0.4。冷却用墙钟在模拟器里（sleep 被替换）也永远
+            # 不生效，等于没有。跑不过的东西在场，逃就是唯一正确动作。
+            slow_ok = (w.hp < self.persona.get("flee_hp", 0.5)
+                       and now - self._last_flee > 7.0)
+            # 再入保护：flee 内部的 goto 会回调 reflex，不挡住就是
+            # reflex→flee→goto→reflex→flee……一次逃跑递归上千层，
+            # 每层还各发一条指令。已经在逃就让 flee 自己跑完。
+            if (fast or slow_ok) and not getattr(self, "_fleeing", False):
+                self._last_flee = now
+                self.memory.event("flee", f"被 {t.get('prefab')} 威胁，血量 {w.hp:.0%}", w.day)
+                # 直接交给 flee 技能做“多段变向拉开”，而不是单段直线。
+                # 旧版这里只反向走 18 格——rook 16 格/秒，两秒不到就追平，
+                # 然后反射层交还控制权继续采草。日志里那局就是 40%→10%→0%。
+                flee(self)
+                raise Interrupted(f"被 {t.get('prefab')} 威胁")
+
+        if w.hunger < self.persona.get("panic_hunger", 0.28) and w.bag_food():
+            if now - self._last_eat > 5.0:
+                self._last_eat = now
+                self.say(self.persona.line("hungry"))
+                self.act("eat", kind="any", wait=2.5)
+                return True
+
+        return False
+
+    # ---------- 移动 ----------
+
+    def goto(self, x: float, z: float, timeout: float = 10.0,
+             arrive: float = 2.0) -> tuple[bool, str]:
+        target = (float(x), float(z))
+        self.recent_targets.append(target)
+        if len(self.recent_targets) > 4:
+            self.recent_targets.pop(0)
+        ok, detail = self.act("goto", x=round(target[0], 1), z=round(target[1], 1))
+        if not ok:
+            return False, detail
+
+        t0 = time.monotonic()
+        # hist 只收"新快照"：(state_ts, x, z)
+        hist: list[tuple[float, float, float]] = []
+        last_ts = None
+        fresh_at = time.monotonic()
+        for _ in range(int(timeout / 0.3) + 2):
+            if time.monotonic() - t0 > timeout:
+                return False, "走不到（超时）"
+            self._sleep(0.3)
+            w = self.refresh()
+            if not w:
+                continue
+            if dist(w.pos, target) <= arrive:
+                self.trail.append(w.pos)
+                return True, f"抵达({target[0]:.0f},{target[1]:.0f})"
+
+            self.reflex(w)
+
+            # 卡住判定必须按"状态快照"数，不能按采样次数数。
+            # 旧版 0.3 秒轮询一次，而 state.json 每 0.4 秒才写一次：
+            # 同一份快照被数了三四遍，1.2 秒就凑满"2.4 秒没动"，
+            # 真机上就是走两步自己停下、嘴上说"我的腿在动，人没动"。
+            # 现在只有 ts 变了才算一份新样本。
+            if w.ts == last_ts:
+                if time.monotonic() - fresh_at > 4.0:
+                    return False, "状态不更新（游戏可能暂停或卡死）"
+                continue
+            last_ts = w.ts
+            fresh_at = time.monotonic()
+            hist.append((float(w.ts), *w.pos))
+            hist = [h for h in hist if w.ts - h[0] <= 3.0]
+            if len(hist) >= 3 and (hist[-1][0] - hist[0][0]) >= 2.0:
+                if dist((hist[0][1], hist[0][2]), w.pos) < 1.0:
+                    self.act("stop", wait=0.5)
+                    self.say(self.persona.line("stuck"))
+                    return False, "卡住"
+        return False, "走不到（步数用尽）"
+
+
+# ---------------------------------------------------------------- 技能
+
+@skill
+def gather(ctx: Ctx, product: str = "cutgrass", target: int = 6,
+           radius: float = 16.0) -> tuple[bool, str]:
+    """采到 target 个为止。
+
+    找不到时的顺序很关键：**先放大搜索半径，最后才是走一段**。
+    真机上走一段要十几秒（goto 超时 9 秒 + 沿途捡东西），
+    二十四次循环就能把一个决策卡五分钟——表现出来就是"AI 站着不动"。
+    而扩大半径只是让游戏多查几个实体，几十毫秒就有结果。
+    """
+    w = ctx.refresh()
+    if w and w.count(product) >= target:
+        return True, f"{product} 已够（{w.count(product)}）"
+
+    # 最多 4 轮。找不到时不再"原地放大半径"（那是旧毛病：半径 61 内没有
+    # 可采集的 berries 刷屏，人一步不动），而是先查地图——知道更远的地方有，
+    # 就导航过去；地图里也没有（没见过 / 都采空了），才探索新区域。
+    for i in range(4):
+        w = ctx.refresh()
+        if not w:
+            return False, "读不到状态"
+        if w.count(product) >= target:
+            return True, f"{product} 已够（{w.count(product)}）"
+        if w.is_full:
+            ctx.say(ctx.persona.line("bag_full"))
+            return False, "背包满"
+
+        # 附近没有可采的（ready=true 的都秃了）→ 把这片标记耗尽，
+        # 再决定下一步去哪。资源不是无限的，采完就该换地方。
+        if not w.pickables(product):
+            for e in w.entities:
+                if e.get("product") == product:
+                    ctx.map.mark_depleted(float(e.get("x") or 0), float(e.get("z") or 0))
+            dest = ctx.map.find(product, w.pos, max_dist=200.0)
+            if dest is not None and dist(dest, w.pos) > 6:
+                # 地图里记得更远的地方有 → 直接走过去采，不再原地放大半径
+                ok2, _ = ctx.goto(dest[0], dest[1], timeout=14.0, arrive=5.0)
+                if not ok2:
+                    ctx.map.mark_depleted(dest[0], dest[1])
+                continue
+            # 地图里没有（没见过，或见过的都采空了）→ 探索新区域，边走边记
+            explore(ctx, legs=1)
+            continue
+
+        r = min(40.0, radius + 9 * i)   # 14 → 23 → 32 → 40（封顶）
+        before = w.count(product)
+        ok, detail = ctx.act("gather", kind=product, radius=r, wait=2.0)
+        if not ok:
+            # 竞态：刚才 pickables 非空，但发指令时被采秃/够不着。
+            # 走地图导航兜底；地图也没有才在第 4 轮换地方。
+            dest = ctx.map.find(product, w.pos, max_dist=200.0)
+            if dest is not None and dist(dest, w.pos) > 6:
+                ok2, _ = ctx.goto(dest[0], dest[1], timeout=14.0, arrive=5.0)
+                if not ok2:
+                    ctx.map.mark_depleted(dest[0], dest[1])
+                continue
+            if i >= 3:
+                explore(ctx, legs=1)
+            continue
+        # 指令"已受理"不等于东西到手：目标可能在四十格开外，要先走过去再采。
+        # 之前固定等 3 秒就重发下一条，人到不了、数量不涨、六轮全空转，
+        # 最后报"超时"——真机上表现为"一直在采，背包不增加"。
+        # 现在按"数量有没有涨"来等。
+        got = False
+        for _ in range(22):          # 最多约 13 秒，够走到 60 格外再采一次
+            ctx._sleep(0.6)
+            w2 = ctx.refresh(force=True)
+            if w2 and w2.count(product) > before:
+                got = True
+                break
+        # 顺手捡地上的东西。采浆果的路上有燧石就该弯腰——斧头就等着这颗燧石。
+        # 但只捡**掉落的**，不去采植物：采植物会另起一条 gather 指令，
+        # 把外面这个循环的目标挤掉。
+        _pickup_nearby(ctx, limit=1, food=False)
+        if not got:
+            ctx.wait(0.4)
+            continue
+    return False, f"采 {product} 超时"
+
+
+def _torch_conflict(w: World) -> str | None:
+    """举着火把且非白天时，手上没有工具位，返回冲突原因；否则 None。
+
+    火把占了手（equipped 槽）。这时候换斧头/镐子/锤子/武器，等于把光扔了——
+    夜里直接送死。真人绝不会这么做：天黑前要么先找好安全点，要么宁可
+    不干这趟活。所有需要"手持工具"的技能（chop/mine/hammer/fight）开工前
+    都要过这一道闸。
+    """
+    if w is not None and w.equipped == "torch" and not w.is_day:
+        return "夜里举着火把，换工具会丢光"
+    return None
+
+
+@skill
+def chop(ctx: Ctx, target: int = 4, radius: float = 16.0) -> tuple[bool, str]:
+    """砍到 target 个木头。没有斧头就先造。
+
+    一条 chop 指令 = mod 侧连挥整棵树（每 0.55s 一斧）。
+    之前是一条指令一斧、Python 等 1.7s 再发下一条，15 斧的树要 30 秒；
+    现在等树倒就行，15 斧约 9 秒。等待时长按树的剩余工作量估算，
+    砍倒后地上的原木要捡——树倒掉落的是地面物品，不会自己进背包。
+    """
+    fails = 0
+    for _ in range(32):
+        w = ctx.refresh()
+        if not w:
+            return False, "读不到状态"
+        if _torch_conflict(w):
+            return False, f"{_torch_conflict(w)}，先不砍树"
+        if w.count("log") >= target:
+            _pickup_nearby(ctx)
+            if w.count("log") >= target:
+                return True, f"木头 {w.count('log')}"
+        if not w.trees():
+            explore(ctx, legs=1)
+            continue
+
+        if w.count("axe") == 0 and w.equipped != "axe":
+            if w.count("twigs") < 1 or w.count("flint") < 1:
+                return False, "缺少做斧头的材料（树枝/燧石）"
+            ok, _ = ctx.act("craft", name="axe")
+            if ok:
+                ctx.act("equip", name="axe")
+                ctx.say(ctx.persona.line("craft"))
+
+        work = int(w.trees()[0].get("work") or 5)
+        ok, detail = ctx.act("chop", radius=radius)
+        if not ok:
+            # "半径内没有可砍的树"不是失败，是"看得见但够不着"——
+            # 之前把它当失败累计，三次就放弃，于是木头永远凑不齐，
+            # 整条科技链（4 木 + 12 木）从第一步就断掉。
+            # 正确反应是走过去，而不是把这次当成"砍不动"。
+            if "没有可砍" in str(detail) or "没有树" in str(detail):
+                trees = w.trees()
+                if trees:
+                    t = trees[0]
+                    ctx.goto(float(t.get("x") or 0), float(t.get("z") or 0),
+                             timeout=12.0, arrive=3.0)
+                    continue
+            # 单次失败很常见：树在晃、走位被打断、斧头刚好挥空。
+            fails += 1
+            if fails >= 3:
+                return False, detail
+            ctx.wait(1.2)
+            continue
+        fails = 0
+        # 连挥 = mod 侧任务链（每 0.55s 一斧）。轮询等待，树一倒就走，
+        # 不盲等也不一刀一问。判定"倒没倒"看原地还有没有带工作量的树。
+        tree = w.trees()[0]
+        tx, tz = float(tree.get("x") or 0), float(tree.get("z") or 0)
+        deadline = min(24.0, 2.0 + 0.65 * work)
+        waited = 0.0
+        while waited < deadline:
+            ctx._sleep(0.6)
+            waited += 0.6
+            w2 = ctx.refresh(force=True)
+            if w2 is None:
+                break
+            still_there = any(
+                (e.get("work") or 0) > 0
+                and abs(float(e.get("x") or 0) - tx) < 1.5
+                and abs(float(e.get("z") or 0) - tz) < 1.5
+                for e in w2.entities)
+            if not still_there:
+                break
+        # 树倒后原木掉在地上，不会自己进背包——必须弯腰捡。
+        # food=False：这时候要的是木头，不是绕路去摘浆果。
+        _pickup_nearby(ctx, limit=4, food=False)
+    return False, "砍树超时"
+
+
+def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
+    """挑方向：既要有新鲜度，也要有东西可捡。
+
+    两条经验都是用血换的：
+      1. 只看"没去过"会让它一路走进空地，越走越荒。所以把视野内的实体密度算进去。
+      2. 十二向打分很容易平手（周围什么都没有时，每个方向都一样新），
+         平手时如果按索引取第一个，它就永远朝正东走成一条直线——
+         模拟里它就这样一路走到坐标 (504,-98) 然后饿死。
+         所以平手要随机，而且离出发点太远必须往回走。
+    """
+    px, pz = w.pos
+    if ctx.home is None:
+        ctx.home = (px, pz)
+
+    hx, hz = ctx.home
+    away = math.hypot(px - hx, pz - hz)
+
+    # 连续撞墙太多次 = 困在海岸边角/死角，四面八方都是海。别再按 novelty
+    # 打分往边角里钻，直接朝 home（内陆）回撤，走出去再重新探。
+    if ctx.stuck_streak >= 3:
+        ang = math.atan2(hz - pz, hx - px)
+        return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
+
+    if away > 90:
+        ang = math.atan2(hz - pz, hx - px)
+        return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
+
+    angles = [i * math.pi / 6 for i in range(12)]
+    random.shuffle(angles)
+
+    best, best_score = (px, pz), -1e9
+    for ang in angles:
+        tx, tz = px + math.cos(ang) * leg, pz + math.sin(ang) * leg
+        novelty = min((dist((tx, tz), t) for t in ctx.trail), default=leg)
+        # 全局覆盖："这个方向前方探过没"。没探过的区块越多越值得去——这是
+        # "把全图扫开"的根。之前只有 novelty（离最近走过的点远），没有全局
+        # 覆盖概念，所以角色只躲开刚走的路、却不去找空白区，看起来就是瞎走。
+        freshness = ctx.map.freshness(px, pz, ang, leg)
+
+        density = 0
+        for e in w.entities:
+            ex, ez = float(e.get("x") or 0), float(e.get("z") or 0)
+            if math.hypot(ex - px, ez - pz) > 26:
+                continue
+            ea = math.atan2(ez - pz, ex - px)
+            if abs((ea - ang + math.pi) % (2 * math.pi) - math.pi) < 0.45:
+                density += 1
+
+        # 离家越远越不划算，给一个很轻的回头倾向
+        home_pull = -away / 200.0
+        back_track = sum(1 for lt in ctx.recent_targets if dist((tx, tz), lt) < 7)
+        # 撞过墙的方向扣大分。扣的是"方向相近"而不是"那个点"——
+        # 海岸线是一整条，撞一次说明整个朝向都进不去。
+        blocked = sum(1 for ba in ctx.blocked
+                      if abs((ang - ba + math.pi) % (2 * math.pi) - math.pi) < 0.6)
+        # 海岸记忆必须用持久地图（ctx.map.coast），不能只用 ctx.blocked——
+        # blocked 在"走通一段"后就被 clear 了，等于撞完海转头就忘，下一轮
+        # novelty 又把人拉回海边。"看不到边角"就是它反复钻海的根子。
+        # coast_avoid：朝海的方向（撞墙方向 ±52°）扣分；coast_parallel：
+        # 与海岸垂直的切线方向加分，贴着海岸线绕图。
+        coast_avoid = ctx.map.coast_avoid(ang)
+        coast_parallel = ctx.map.coast_parallel(ang)
+        score = (novelty + freshness * 10.0 + density * 2.5 + home_pull - back_track * 30
+                 - blocked * 8 - coast_avoid * 12.0 + coast_parallel * 6.0)
+        # 刚逃开的方向别再回去。扣分而不是禁止：被逼到死角时仍可走，
+        # 但只要有别的选择就选别的。
+        if ctx.danger is not None and ctx.danger_legs > 0:
+            da = math.atan2(ctx.danger[1] - pz, ctx.danger[0] - px)
+            if abs((da - ang + math.pi) % (2 * math.pi) - math.pi) < 1.0:
+                score -= 25
+        # 动量：顺着上一段的方向走。十二向每段重摇一次的话，相邻两段
+        # 能差 180°，走出来的是一条来回摆的锯齿线——五分钟后人还在出生点
+        # 附近（日志里坐标 (11,-211)→(36,-179)→(28,-169) 就是这么绕的）。
+        if ctx.last_heading is not None:
+            diff = abs((ang - ctx.last_heading + math.pi) % (2 * math.pi) - math.pi)
+            if diff < 0.9:
+                score += 3.0
+        if score > best_score:
+            best, best_score = (tx, tz), score
+    ctx.last_heading = math.atan2(best[1] - pz, best[0] - px)
+    # 每挑一次方向算走过一段，危险记忆自然衰减
+    if ctx.danger_legs > 0:
+        ctx.danger_legs -= 1
+        if ctx.danger_legs == 0:
+            ctx.danger = None
+    return best
+
+
+@skill
+def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]:
+    """朝一个方向连续推进，而不是每四秒重摇一次方向。
+
+    旧版有两处让"探图"退化成原地打转：
+      1. 每一段都从当前点重新挑方向——十二向随机打分，相邻两段能差 180°；
+      2. goto 失败也算"探索完一段"并返回成功——上层以为图推开了，
+         于是无限重复"探索"，实际人一直在一小圈里来回。
+    现在只有真正走通的段才计数，一段都没走通就如实报失败，让上层换目标。
+    """
+    done = 0
+    reason = ""
+    for _ in range(legs):
+        w = ctx.refresh()
+        if not w:
+            return False, "读不到状态"
+        if w.is_night and not w.fire() and w.equipped != "torch":
+            return False, "天黑了，不能继续乱走"
+        tx, tz = _heading(ctx, w, leg_dist)
+        ok, detail = ctx.goto(tx, tz, timeout=12.0)
+        if ok:
+            done += 1
+            # 走通了就清掉"即时"障碍记忆（blocked）。海岸方向已经由
+            # ctx.map.coast 持久记着（带 90 秒时效），不会因为这里 clear
+            # 而忘掉——这是和旧版的本质区别：旧版撞完海转头就忘。
+            ctx.blocked.clear()
+            ctx.stuck_streak = 0
+        else:
+            reason = detail
+            px, pz = w.pos
+            ctx.trail.append(w.pos)
+            ang = math.atan2(tz - pz, tx - px)
+            ctx.blocked.append(ang)
+            ctx.blocked = ctx.blocked[-6:]
+            # 撞墙 ≈ 海。记进持久地图，_heading 会据此：朝海方向扣分、
+            # 沿海切线方向加分。连续撞墙（stuck_streak）达到阈值就回撤内陆，
+            # 不继续往海岸凹角里钻。
+            ctx.map.record_coast(ang)
+            ctx.stuck_streak += 1
+            # 不 break：撞墙后下一段会自动选"沿海切线"方向绕过去，而不是
+            # 撞一下就放弃探索。真卡死在死角时，stuck_streak 会触发回撤。
+        # 路过就伸手。不采的话，走一小时背包还是 0/15——
+        # 旧版这里只捡"地上的和能吃的"，三棵 sapling 就在 5 格外也不碰。
+        # 饿的时候（饱食 <50%）更要积极：采食物植物 + 多捡掉落物——
+        # seeds 是救命粮，饿了还只捡一件杂料，就是活活饿死在食物旁边。
+        hungry = w.hunger < 0.5
+        _harvest_passing(ctx, limit=2 if hungry else 1)
+        _pickup_nearby(ctx, limit=3 if hungry else 2, food=hungry)
+    w = ctx.refresh()
+    if done == 0:
+        return False, f"一段也没走通（{reason or '未知'}）"
+    return True, f"走了 {done}/{legs} 段，现在 {w.brief() if w else '?'}"
+
+
+def _harvest_passing(ctx: Ctx, limit: int = 1, within: float = 7.0) -> int:
+    """走路顺手采。真人不会空手走过一棵树枝苗。
+
+    只采一两种、限次数：N 段路不该变成一场采集作业，但一路什么都
+    不碰就完全学不到东西——没树枝没草，火把和营火永远凑不齐。
+    """
+    w = ctx.refresh()
+    if not w or w.is_full:
+        return 0
+    got = 0
+    seen: set[str] = set()
+    for e in w.pickables():
+        if got >= limit:
+            break
+        if float(e.get("dist") or 99) > within:
+            continue
+        product = e.get("product")
+        prefab = e.get("prefab")
+        if not product:
+            # 无 product 但可 pick 的（如 tumbleweed 风滚草）：采了掉随机物品
+            # （草/枝/燧石/食物/宝石），用 prefab 名去 gather，采完顺手捡掉出来的。
+            # 之前 `if not product` 直接跳过它们——沙漠生态里风滚草是主要资源来源，
+            # 忽略等于放弃整片沙漠，也是"持续饥饿找不到食物"的一部分原因。
+            if prefab and prefab not in seen:
+                seen.add(prefab)
+                if ctx.act("gather", kind=prefab, radius=int(within) + 2, wait=1.5)[0]:
+                    got += 1
+                    _pickup_nearby(ctx, limit=2, food=False)
+            continue
+        if product in seen:
+            continue
+        seen.add(product)
+        before = w.count(product)
+        if not ctx.act("gather", kind=product, radius=int(within) + 2, wait=1.5)[0]:
+            continue
+        # 采完立刻走开等于白采：PICK 有动画，物品要一两秒才进包。
+        # 按"数量有没有涨"等，而不是固定睡一觉。
+        for _ in range(6):
+            ctx._sleep(0.5)
+            w2 = ctx.refresh(force=True)
+            if w2 and w2.count(product) > before:
+                got += 1
+                break
+    return got
+
+
+def _pickup_nearby(ctx: Ctx, limit: int = 3, food: bool = True) -> None:
+    """路过顺手采/捡。真人不会空手走过一丛浆果。
+
+    这是"活下去"的关键补充：如果只在饿的时候才找吃的，等饿到 60%
+    再出发，往往已经来不及走到食物边上。
+
+    food=False 时只捡地上的掉落物，不再去采吃的——采东西的技能里
+    必须这么调：否则"顺手采浆果"会把指令流和计时全抢走，
+    外面的目标一个也完不成（真机上表现为"采 cutgrass 超时"，
+    而 mod 日志里草一颗颗都在进包）。
+    """
+    w = ctx.refresh()
+    if not w or w.is_full:
+        return
+
+    # 先薅能吃的。注意不能先取最近 N 个再筛食物——浆果往往排在草和树枝后面，
+    # 先截断就永远轮不到它。
+    if food:
+        for e in w.pickables():
+            if not e.get("food"):
+                continue
+            if float(e.get("dist") or 99) > 9:
+                continue
+            if ctx.act("gather", kind=e.get("product") or e["prefab"],
+                       radius=10, wait=1.2)[0]:
+                return
+
+    # 背包紧了就不再捡杂料，把格子留给食物。
+    # 阈值原来是 8，实测太保守：9 格时就把掉在地上的原木全放过了，
+    # 而原木是硬通货（营火、工具）。15 格里留 3 格余量就够周转。
+    if len(w.inventory) > 12:
+        return
+
+    # 掉落物：距离阈值放宽到 22（seeds 常在 15~20 格外，14 格会漏掉救命粮——
+    # 真机饿到 26% 时 seeds 就在 15.68 格，差 1.68 格没捡）。
+    # 排序：食物掉落物 > 工具原料（燧石/石头/金块/原木）> 其他杂料，距离次之。
+    # 燧石是斧头/镐子的原料、石头是火坑的原料，缺了科技和建家链就断，
+    # 不能排在杂料后面。
+    dropped = w.dropped()
+    _important = {"flint", "rocks", "goldnugget", "nitre", "log", "charcoal"}
+    dropped.sort(key=lambda e: (
+        0 if e.get("food") else (1 if e.get("prefab") in _important else 2),
+        float(e.get("dist") or 99),
+    ))
+    picked = 0
+    for e in dropped:
+        if picked >= limit:
+            break
+        if float(e.get("dist") or 99) > 22:
+            continue
+        name = str(e.get("prefab"))
+        if name in ("poop", "guano", "rot", "spoiled_food", "ash"):
+            continue
+        if w.count(name) >= 20:   # 那一堆已经满了，捡不进来
+            continue
+        if ctx.act("pickup", kind=name, radius=8, wait=1.2)[0]:
+            picked += 1
+
+
+# ---------------------------------------------------------------- 从零到有
+# 这一组解决的是"目标离手边很远"的问题：想背背包，得先有科技机器；
+# 想有科技机器，得先有 4 块石头；想有石头，得先有镐子。
+# 四层依赖，用 if 写不完，所以交给配方图（recipes.py）算，这里只负责执行。
+
+
+def _near_prefab(w: World, names: set[str], within: float = 9.0) -> dict | None:
+    for e in w.entities:
+        if e.get("prefab") in names and float(e.get("dist") or 99) <= within:
+            return e
+    return None
+
+
+@skill
+def mine(ctx: Ctx, kind: str = "rocks", target: int = 4,
+         radius: float = 18.0) -> tuple[bool, str]:
+    """挖到 target 个 kind（rocks / goldnugget）为止。
+
+    三件必须按顺序做的事，少一步都白挖：
+      1. 先有镐子——没有就现造。镐子只要枝和燧石，不构成循环依赖。
+      2. 把镐子装上——引擎在执行 MINE 时才校验工具，提前装省一次空挥。
+      3. 石头碎成一地要弯腰捡——掉落物不会自己进包。
+    """
+    w = ctx.refresh()
+    if w and w.count(kind) >= target:
+        return True, f"{kind} 已够（{w.count(kind)}）"
+    if _torch_conflict(w):
+        return False, f"{_torch_conflict(w)}，先不挖矿"
+
+    ok, detail = ensure(ctx, "pickaxe")
+    if not ok:
+        return False, f"没有镐子：{detail}"
+    ctx.act("equip", name="pickaxe", wait=1.2)
+
+    for _ in range(8):
+        w = ctx.refresh()
+        if w and w.count(kind) >= target:
+            return True, f"挖到 {kind}×{w.count(kind)}"
+        ok, detail = ctx.act("mine", radius=radius, wait=3.0)
+        if not ok:
+            # 附近没有可挖的石头：这不是"卡住"，是这一带本来就空。
+            # 走一段再找，比把半径放大到 40 反复失败有用。
+            explore(ctx, legs=1)
+            continue
+        before = w.count(kind) if w else 0
+        for _ in range(18):
+            ctx._sleep(0.6)
+            w2 = ctx.refresh(force=True)
+            if w2 and w2.count(kind) > before:
+                break
+        _pickup_nearby(ctx, limit=4, food=False)
+    w = ctx.refresh()
+    return False, f"没挖够 {kind}（{w.count(kind) if w else 0}/{target}）"
+
+
+def _acquire(ctx: Ctx, raw: str, need: int) -> tuple[bool, str]:
+    """再弄 need 个 raw（need 是"还差多少"，不是"总共要多少"）。
+
+    这个区分踩过一次：need=2 而包里已经有 2 根木头时，直接把 2 当目标传下去，
+    chop 一看"已经 2 根了"就立刻返回成功，一块木头都没砍，
+    上层拿着"料齐"去 craft，被引擎一句"缺 log"打回来，来回十几次。
+    所以目标一律换算成绝对值：现有 + 还差。
+    """
+    src = recipes.source_of(raw)
+    if src is None:
+        return False, f"不知道怎么弄 {raw}"
+    how, arg = src
+
+    w = ctx.refresh()
+    have = w.count(raw) if w else 0
+    want = have + max(1, need)
+
+    if how == "chop":
+        # 半径给大一点：树往往在 16~22 格外，肉眼可见但不在砍的范围里。
+        return chop(ctx, target=want, radius=22.0)
+    if how == "mine":
+        return mine(ctx, kind=arg or raw, target=want)
+    if how == "gather":
+        return gather(ctx, product=arg or raw, target=want, radius=20.0)
+    if how == "pickup":
+        # 地上零散的东西（燧石、种子）：捡不到就挪一段再捡，
+        # 而不是"这一格没有"就认定"弄不到"。
+        for _ in range(3):
+            ctx.act("pickup", kind=arg or raw, radius=25)
+            w = ctx.refresh()
+            if w and w.count(raw) >= want:
+                return True, f"{raw} {w.count(raw)}"
+            if w and w.count(raw) > have:
+                have = w.count(raw)
+                if have >= want:
+                    return True, f"{raw} {have}"
+            explore(ctx, legs=1)
+        w = ctx.refresh()
+        return False, f"只捡到 {raw} {w.count(raw) if w else 0}/{want}"
+    return False, f"{raw} 没有获取手段"
+
+
+def _stock(ctx: Ctx, name: str) -> tuple[bool, str]:
+    """保证造 name 的**原料**到位。中间产物不在这里管——它们由 craft 步骤造。"""
+    for _ in range(3):
+        w = ctx.refresh()
+        if w is None:
+            return False, "读不到状态"
+        needs = recipes.leaf_needs(name, w.counts)
+        missing = {k: v - w.count(k) for k, v in needs.items() if w.count(k) < v}
+        if not missing:
+            return True, "料齐"
+        # 先补缺得最多的那种，一次跑一趟把大头解决掉
+        item, shortage = max(missing.items(), key=lambda kv: kv[1])
+        ok, detail = _acquire(ctx, item, shortage)
+        if not ok:
+            return False, f"{item} 差 {shortage}：{detail}"
+    return True, "料齐"
+
+
+def _ensure_tech(ctx: Ctx, rank: int) -> tuple[bool, str]:
+    """要让 rank 级配方可造：附近得有一台对应机器，没有就现造一台。"""
+    w = ctx.refresh()
+    if w is None:
+        return False, "读不到状态"
+
+    prefabs: set[str] = set()
+    for r in range(1, rank + 1):
+        prefabs |= recipes.tech_prefabs(r)
+    # 三级判定，缺一级就补一级：
+    #   9 格内 → 直接用；40 格内 → 走回去（机器不会跑，走一趟比再造一台便宜）；
+    #   40 格内都没有 → 这一带真没有，现造一台。
+    # 之前只有第一档和第三档：人一走开就当机器不存在，一局里造了三四台
+    # researchlab，每台都吃 1 金 4 木 4 石——第二台开始全是白扔。
+    near = _near_prefab(w, prefabs, 9.0)
+    if near is not None:
+        return True, "机器就在旁边"
+    near = _near_prefab(w, prefabs, 40.0)
+    if near is not None:
+        ctx.goto(float(near.get("x") or 0), float(near.get("z") or 0),
+                 timeout=12.0, arrive=4.0)
+        w = ctx.refresh()
+        if w is not None and _near_prefab(w, prefabs, 9.0) is not None:
+            return True, "走回机器旁"
+        return False, "机器走不过去"
+
+    machine = recipes.tech_machine_for(rank)
+    if machine is None:
+        return False, f"{rank} 级科技没有对应机器"
+    ok, detail = ensure(ctx, machine, 1)
+    if not ok:
+        return False, f"{machine}：{detail}"
+
+    w = ctx.refresh()
+    near = _near_prefab(w, prefabs, 40.0) if w else None
+    if near is not None:
+        # 造完得站过去：合成动作要在机器范围内才算数
+        ctx.goto(float(near.get("x") or 0), float(near.get("z") or 0),
+                 timeout=10.0, arrive=3.0)
+    return True, f"已造 {machine}"
+
+
+@skill
+def ensure(ctx: Ctx, name: str, count: int = 1) -> tuple[bool, str]:
+    """把 name 弄到手：已有就算过，能造就按依赖序造，缺料就去弄。
+
+    为什么做成通用函数而不是三个技能：科技、建家、背包缺的是**同一种能力**，
+    即"把目标拆成依赖并按序执行"。分开写会得到三份差不多的递归，
+    改一处漏两处——这项目已经在 walk_to 上付过一次这种学费。
+    """
+    depth = getattr(ctx, "_ensure_depth", 0)
+    if depth > 4:
+        return False, "依赖太深，放弃"
+
+    w = ctx.refresh()
+    if w is None:
+        return False, "读不到状态"
+    if w.count(name) >= count:
+        return True, f"已有 {name}×{w.count(name)}"
+
+    rec = recipes.get(name)
+    if rec is None:
+        return False, f"知识库里没有 {name} 的配方"
+
+    ctx._ensure_depth = depth + 1
+    try:
+        if rec.rank >= 1:
+            ok, detail = _ensure_tech(ctx, rec.rank)
+            if not ok:
+                return False, f"科技不够（{detail}）"
+
+        steps = recipes.plan(name, ctx.refresh().counts)
+        if not steps:
+            steps = [name]
+        for step in steps:
+            ok, detail = _stock(ctx, step)
+            if not ok:
+                return False, f"{step} 缺料（{detail}）"
+            w1 = ctx.refresh()
+            if step != name and w1 is not None and w1.count(step) > 0:
+                continue      # 前置步骤顺带造出来了，别造重
+            ok, detail = ctx.act("craft", name=step, wait=2.5)
+            if not ok:
+                return False, f"造 {step} 失败（{detail}）"
+            ctx._sleep(0.5)
+    finally:
+        ctx._ensure_depth = depth
+
+    w2 = ctx.refresh()
+    if w2 is not None and w2.count(name) >= count:
+        return True, f"{name} 到手（{w2.count(name)}）"
+    # 结构类造完是"放在地上"的，本来就不进背包
+    if name in ("researchlab", "researchlab2", "firepit", "treasurechest", "cookpot"):
+        return True, f"{name} 已放置"
+    return False, f"{name} 造了但没进包"
+
+
+@skill
+def tech_up(ctx: Ctx, rank: int = 1) -> tuple[bool, str]:
+    """把科技推到 rank 级。1 级 = sciencemachine，2 级 = alchemymachine。"""
+    ok, detail = _ensure_tech(ctx, rank)
+    if not ok:
+        return False, detail
+    return True, f"科技到 {rank} 级（{detail}）"
+
+
+@skill
+def make_backpack(ctx: Ctx) -> tuple[bool, str]:
+    """背包：15 格 → 20 格。所有"多带一点"的地基。"""
+    w = ctx.refresh()
+    if w and w.equipped == "backpack":
+        return True, "已经背着背包"
+    if w and w.count("backpack") > 0:
+        ctx.act("equip", name="backpack", wait=1.2)
+        return True, "背上背包"
+    ok, detail = ensure(ctx, "backpack")
+    if not ok:
+        return False, detail
+    ctx.act("equip", name="backpack", wait=1.2)
+    return True, "造好并背上背包"
+
+
+@skill
+def build_base(ctx: Ctx) -> tuple[bool, str]:
+    """建家：先火坑（永久光源），再箱子（存料）。
+
+    顺序有讲究：火把要一直烧，火坑只烧一次。夜里能省下的草，
+    等于白天少跑几趟——这是"建家"真正的收益，不是好看。
+    """
+    w = ctx.refresh()
+    if w is None:
+        return False, "读不到状态"
+
+    built: list[str] = []
+    if _near_prefab(w, {"firepit"}, 60.0) is None:
+        ok, detail = ensure(ctx, "firepit")
+        if not ok:
+            return False, f"火坑：{detail}"
+        built.append("火坑")
+    ok, detail = ensure(ctx, "treasurechest")
+    if ok:
+        built.append("箱子")
+    if not built:
+        return True, "家已经在（火坑、箱子都有）"
+    return True, "建好：" + "、".join(built)
+
+
+@skill
+def craft(ctx: Ctx, name: str = "axe", count: int = 1) -> tuple[bool, str]:
+    """造一件东西，并且确认它真的进了背包。
+
+    这个技能之前根本不存在，而 arbiter 会往它这里派单——
+    结果就是"造斧头"这个目标被选中几百次，一次也没执行过。
+    所以这里最关键的是**回执不等于成功**：mod 说"指令已受理"，
+    只代表动作排进了队列，材料够不够、背包满没满都还没验证。
+    必须回读背包，看见东西才算造出来。
+    """
+    w = ctx.refresh()
+    if not w:
+        return False, "读不到状态"
+    if w.count(name) > 0:
+        return True, f"已经有 {name}"
+
+    ok, detail = ctx.act("craft", name=name, count=count)
+    if not ok:
+        return False, detail
+
+    # 建筑不进背包：营火/火坑是"放在地上"的，count() 永远读不到。
+    # 判定要换成"火点着了没"，否则每次生火都被判成失败，然后再来一次。
+    building = name in ("campfire", "firepit")
+    for _ in range(8):
+        ctx._sleep(0.3)
+        w2 = ctx.refresh(force=True)
+        if not w2:
+            continue
+        # 造出来有两条去向：
+        #   1. 进背包 → count(name) > 0
+        #   2. 可装备物品（torch/axe/pickaxe）被引擎**自动装备到手上**
+        #      （builder 造完的默认行为）→ count=0 但 equipped == name。
+        # 只认 count 会把第 2 种判成"没造出来"，于是 torch 造一把、判失败、
+        # 再造一把——黄昏疯狂刷火把就是这个 bug。
+        made = (building and w2.fire()) or (w2.count(name) > 0 or w2.equipped == name)
+        if made:
+            # 工具造出来就立刻拿手上：不装备的话，下一步"砍树"前置条件
+            # 还是不满足，会再绕一圈回来。
+            # 火把例外：白天举着就是干烧 75 秒耐久，等天黑再举。
+            want_equip = name in ("axe", "pickaxe") or (
+                name == "torch" and (w2.is_dusk or w2.is_night))
+            # 已经自动装备了就不用再 equip（再 equip 会在背包里找不到，白报错）。
+            if want_equip and w2.equipped != name:
+                ctx.act("equip", name=name)
+            ctx.say(ctx.persona.line("craft", f"{name}。好了。"))
+            ctx.memory.event("craft", f"造了 {name}", w2.day)
+            return True, f"造了 {name}"
+    return False, f"造 {name} 没进背包（{detail}）"
+
+
+@skill
+def ensure_light(ctx: Ctx) -> tuple[bool, str]:
+    """保证有光。优先火把（能带走），其次营火（能过夜）。"""
+    w = ctx.refresh()
+    if not w:
+        return False, "读不到状态"
+    if w.fire():
+        return True, "已有火"
+
+    # 火把是消耗品，烧完不报警。手里这根剩不到四分之一时就要换，
+    # 等它灭了再动手，中间那几个动作就是纯黑的。
+    low = w.hand_fuel is not None and w.hand_fuel < 0.25
+
+    # 白天有太阳，举着火把纯属浪费：耐久一直在掉，而你根本用不到光。
+    # 所以白天只备不举——造出来的放包里，等天黑再换上手。
+    daytime = w.phase == "day"
+    if daytime and w.equipped == "torch" and not low:
+        return True, "白天有太阳，火把先留着"
+
+    if w.equipped == "torch" and not low:
+        return True, "手持火把"
+
+    # 夜里优先生营火，而不是造火把。火把只烧 75 秒，一个夜晚要连造 6~7 把
+    # 才是"一直刷火把"的观感；营火烧 270 秒、还能取暖烤食物，一堆火顶三四把。
+    # 没木头（log）才退而求其次举火把。之前顺序是反的：先造火把后生营火，
+    # 结果夜里没木头也只会不停搓火把。
+    if not daytime and w.count("log") >= 2 and w.count("cutgrass") >= 3:
+        ok, detail = ctx.act("craft", name="campfire")
+        if ok:
+            ctx.say(ctx.persona.line("fire_ok"))
+            ctx.memory.event("light", "生了营火", w.day)
+            return True, "营火已生"
+
+    # 背包里有备用的就先换上：换只需要一个动作，重造要好几个。
+    # 但同样只在需要光的时候换——白天备着就行。
+    spare = w.count("torch") - (1 if w.equipped == "torch" else 0)
+    if spare > 0 and not daytime:
+        ok, _ = ctx.act("equip", name="torch")
+        if ok:
+            return True, "换上备用火把"
+
+    if w.count("cutgrass") >= 2 and w.count("twigs") >= 2:
+        ok, _ = ctx.act("craft", name="torch")
+        if ok:
+            ctx.memory.event("light", "造了火把", w.day)
+            if daytime:
+                return True, "造了火把（放包里，天黑再举）"
+            # 造出来可能被引擎自动装备到手上（builder 默认行为）。已经举着
+            # 就别再 equip——否则 do_equip 在背包里找不到，白报一个失败，
+            # 日志里"craft torch 成功 + equip 失败"成对出现就是这么来的。
+            w2 = ctx.refresh(force=True) or w
+            if w2.equipped != "torch":
+                ctx.act("equip", name="torch")
+            ctx.say("火把。光。安全感。")
+            return True, "火把已点"
+
+    if w.count("cutgrass") >= 3 and w.count("log") >= 2:
+        ok, detail = ctx.act("craft", name="campfire")
+        if ok:
+            ctx.say(ctx.persona.line("fire_ok"))
+            ctx.memory.event("light", "生了营火", w.day)
+            return True, "营火已生"
+        return False, detail
+
+    # ---- 黑暗里的最后一条路：摸黑捡材料 ----
+    # 到这一步说明手里没火把、也没材料，天已经黑了。站着必死，而
+    # pickup 不需要光、制作是瞬时的：地上只要有草和树枝，就还能点起来。
+    # 真机上这一步常常真能救命——白天采的草掉在地上没捡，天黑正好用上。
+    got = 0
+    for kind, want in (("cutgrass", 2), ("twigs", 2)):
+        while w.count(kind) < want:
+            ok, _ = ctx.act("pickup", kind=kind, radius=14.0, wait=1.2)
+            if not ok:
+                break
+            got += 1
+            w = ctx.refresh(force=True) or w
+    if got and w.count("cutgrass") >= 2 and w.count("twigs") >= 2:
+        ok, _ = ctx.act("craft", name="torch")
+        if ok:
+            ctx.act("equip", name="torch")
+            ctx.say("摸黑翻了点材料出来。")
+            ctx.memory.event("light", "摸黑做了火把", w.day)
+            return True, "摸黑捡到材料，火把点上了"
+
+    if got:
+        return False, f"摸黑捡了 {got} 样材料，但还是凑不出火把"
+    return False, "材料不够生火（需草×2+枝×2 或 草×3+木×2），地上也没得捡"
+
+
+@skill
+def cook(ctx: Ctx) -> tuple[bool, str]:
+    """把背包里的生食烤熟。不负责吃——吃由 cook_and_eat 在饿的时候做。
+
+    为什么单独一条：生火和吃之间还有"烤"这一步。以前烤食绑在 cook_and_eat 里、
+    只在饿的时候触发，于是夜里生了一堆火、手里有生食，却站在旁边不烤——
+    等饿了才想起来，火早灭了。烤食是纯赚（饱食+33%、回理智），火已经烧着，
+    不烤就是浪费。
+    """
+    w = ctx.refresh()
+    if not w:
+        return False, "读不到状态"
+    raw = [x for x in w.bag_food() if "cooked" not in x]
+    if not raw:
+        return False, "没有生食可烤"
+
+    fire = w.fire()
+    if not fire and w.count("log") >= 2 and w.count("cutgrass") >= 3:
+        ok, _ = ctx.act("craft", name="campfire", wait=2.0)
+        if ok:
+            ctx.wait(1.2)
+            w = ctx.refresh(force=True) or w
+            fire = w.fire()
+    if not fire:
+        return False, "没有火（也没有木/草生火）"
+
+    cooked = 0
+    for name in raw[:4]:
+        for _ in range(4):
+            w2 = ctx.refresh(force=True)
+            if not w2 or w2.count(name) == 0:
+                break
+            ok, _ = ctx.act("cook", kind=name, wait=3.0)
+            if not ok:
+                break
+            cooked += 1
+            ctx.wait(0.6)
+    ctx.wait(0.5)
+    return cooked > 0, (f"烤了 {cooked} 份" if cooked else "没烤成")
+
+
+@skill
+def cook_and_eat(ctx: Ctx, until: float = 0.9, keep: int = 1) -> tuple[bool, str]:
+    """吃到饱为止，不是吃一口就停。
+
+    早期版本只吃一次，饱食从 75% 回到 83% 就以为完事，然后继续干活，
+    半小时后又饿。真人会把肚子填满，然后再出门。
+    """
+    w = ctx.refresh()
+    if not w:
+        return False, "读不到状态"
+    if not w.bag_food():
+        return False, "背包里没有吃的"
+
+    fire = w.fire()
+    raw = [x for x in w.bag_food() if "cooked" not in x]
+    # 有生食却没有火：先自己生一个。真机里烤过的浆果饱食 +33% 还回理智，
+    # 生吃等于把到手的资源折价。
+    if not fire and raw and w.count("log") >= 2 and w.count("cutgrass") >= 3:
+        ok, _ = ctx.act("craft", name="campfire", wait=2.0)
+        if ok:
+            ctx.wait(1.2)
+            w = ctx.refresh(force=True) or w
+            fire = w.fire()
+    if fire and raw:
+        # 把生的都烤了，不只烤一个。烤过的食物饱食 +33%、还回理智，
+        # 只烤一个等于把剩下的生吃，等于白生这堆火。
+        for name in raw[:4]:
+            for _ in range(4):
+                w2 = ctx.refresh(force=True)
+                if not w2 or w2.count(name) == 0:
+                    break
+                ok, _ = ctx.act("cook", kind=name, wait=3.0)
+                if not ok:
+                    break
+                ctx.wait(0.6)
+        ctx.wait(0.8)
+
+    eaten = 0
+    last = ""
+    for _ in range(5):
+        w = ctx.refresh()
+        if not w or w.hunger >= until:
+            break
+        # 留一份不吃，免得下次饿的时候刚好断粮。但快饿死的时候这条规矩作废——
+        # 留着最后一口不吃然后饿死，是模拟里真实发生过的死法。
+        k = 0 if w.hunger < 0.2 else keep
+        if w.food_total <= k:
+            break
+        before = w.hunger
+        hp_before = w.hp
+        # 快饿死时才允许吃"掉血的东西"（红蘑菇、怪物肉）——
+        # 引擎让吃，但玩家的常识是"宁可饿一点也别把血吃没"。
+        allow = 1 if w.hunger < 0.25 else 0
+        ok, detail = ctx.act("eat", kind="any", allow_harm=allow, wait=2.5)
+        if not ok:
+            last = detail
+            break
+        # 等饥饿真的涨上去才算吃了一口，否则就停——
+        # 一条没生效的进食指令会引来无限重发，一口没吃、草倒被刷光了。
+        rose = False
+        for _ in range(10):
+            ctx._sleep(0.3)
+            w2 = ctx.refresh(force=True)
+            # hunger 是 0~1 的比值，不是百分比。吃一份浆果只涨 0.06 左右，
+            # 阈值写成 0.4 相当于要求"一口涨四成"，永远判定失败。
+            if w2 and w2.hunger > before + 0.01:
+                rose = True
+                break
+        if not rose:
+            # 吃下去 hunger 没涨 = 这一口根本没吃成（移动中被取消 / 没有
+            # 能吃的 / 引擎拒绝）。绝不能当"吃成了"返回 True——那样 drive 会
+            # 以为进食在正常工作，下一轮继续选 cook_and_eat，形成"假装在吃、
+            # 饱食却一路掉到 0"的死循环。用户抓到的第 1 次死亡（starvation）
+            # 就是这样：夜里 hunger=0，30 多条"吃了但没见效"，hp 一路掉光。
+            # 必须如实报失败，让上层换"去采/去找"而不是死磕吃。
+            return False, "吃了但没见效（多半在移动中被取消）"
+        eaten += 1
+        last = detail
+        # 血掉了 = 这东西有毒（红蘑菇、怪物肉）。引擎允许吃，但不该连吃。
+        # 用户看到的就是"吃着吃着血往下掉，它还在吃"。
+        if w2 is not None and w2.hp < hp_before - 1.0:
+            try:
+                import ledger
+                ledger.note("eat", "harmful", False,
+                            f"吃 {detail} 掉了 {hp_before - w2.hp:.0f} 血",
+                            w2.day, w2.phase, float(w2.hunger), float(w2.hp))
+            except Exception:  # noqa: BLE001
+                pass
+            return True, f"吃了会掉血（{hp_before - w2.hp:.0f}），停口（{detail}）"
+        ctx.wait(0.6)
+
+    if eaten:
+        ctx.say(ctx.persona.line("eat"))
+        ctx.memory.event("eat", f"吃了 {eaten} 份，{last}", w.day if w else 0)
+        return True, f"吃了 {eaten} 份（{last}）"
+
+    # 只是"按留粮规则主动不吃"，不是失败。判成失败会触发任务层的重试，
+    # 而这个技能每轮的结果都一样，于是空转。
+    if w is not None and w.food_total <= keep and w.hunger >= 0.2:
+        return True, "只剩一份粮，留着不吃"
+    return False, last or "没吃成"
+
+
+@skill
+def rest(ctx: Ctx, secs: float = 24.0) -> tuple[bool, str]:
+    """在火边待着。夜里不冒险，活着就是成绩。"""
+    for _ in range(max(1, int(secs / 4))):
+        w = ctx.refresh()
+        if not w:
+            return False, "读不到状态"
+        if not w.is_night:
+            return True, "天亮了"
+        if not w.fire() and w.equipped != "torch" and w.count("torch") == 0:
+            return False, "火灭了，得重新点"
+        ctx.wait(4.0)
+    return True, "歇够了"
+
+
+@skill
+def fight(ctx: Ctx, radius: float = 10.0, retreat_at: float = 0.4) -> tuple[bool, str]:
+    """打到附近的敌对目标消失为止；血掉到 retreat_at 就撤。
+
+    为什么需要它：猎犬 10 格/秒，人 6 格/秒——打不过也跑不掉。
+    手里有斧头时硬拼是唯一出路（斧头 34 伤害，猎犬 150 血 ≈ 5 下）。
+    撤退线按"还能挨几下"估：血 40% 以下再打就是赌运气。
+    """
+    hits = 0
+    for _ in range(24):
+        w = ctx.refresh()
+        if not w:
+            return False, "读不到状态"
+        if _torch_conflict(w):
+            flee(ctx)
+            return False, f"{_torch_conflict(w)}，打不了，先跑"
+        if w.hp < retreat_at:
+            flee(ctx)
+            return False, f"血 {w.hp:.0%}，撤了"
+        t = w.nearest_threat(radius)
+        if t is None:
+            return True, f"威胁清掉了（打了 {hits} 下）"
+        ok, detail = ctx.act("attack", radius=radius, wait=1.4)
+        if not ok:
+            # 目标跑出范围/已经死了，重新判定一次
+            if ctx.refresh(force=True) and w.nearest_threat(radius) is None:
+                return True, f"威胁清掉了（打了 {hits} 下）"
+            return False, detail
+        hits += 1
+        ctx.wait(0.8)
+    return False, f"打了 {hits} 下还没解决"
+
+
+@skill
+def hammer(ctx: Ctx, radius: float = 14.0, max_swings: int = 4) -> tuple[bool, str]:
+    """锤掉附近的可锤结构（猪头棒、猪人房、箱子）。
+
+    为什么单独一条：这些结构也有 workable，但动作是 HAMMER 不是 CHOP。
+    以前没有这个动作，AI 看到猪头棒（掉猪皮）只会绕着走。
+    """
+    w = ctx.refresh()
+    if not w:
+        return False, "读不到状态"
+    if _torch_conflict(w):
+        return False, f"{_torch_conflict(w)}，先不锤"
+    targets = w.hammerables(radius)
+    if not targets:
+        return False, "附近没有可锤的东西"
+    target = targets[0]
+    ok, detail = ctx.act("hammer", radius=radius, wait=2.0)
+    if not ok:
+        return False, detail
+    # 连锤在 mod 侧执行（3~4 下），这里等它锤完再捡战利品
+    ctx._sleep(min(6.0, 0.7 * max_swings + 1.5))
+    _pickup_nearby(ctx)
+    return True, f"锤了 {target.get('prefab')}（{detail}）"
+
+
+@skill
+def activate(ctx: Ctx, radius: float = 20.0) -> tuple[bool, str]:
+    """激活附近还没激活的结构——复活石是最重要的一个。
+
+    复活石激活后，死一次会在原地复活（引擎的 resurrector 组件负责），
+    等于多一条命。以前完全没有这个动作，看到它只会绕过去。
+    """
+    w = ctx.refresh()
+    if not w:
+        return False, "读不到状态"
+    targets = w.activatables(radius)
+    if not targets:
+        return False, "附近没有可激活的东西"
+    ok, detail = ctx.act("activate", radius=radius, wait=2.5)
+    if not ok:
+        return False, detail
+    ctx.wait(0.8)
+    return True, f"激活了 {targets[0].get('prefab')}"
+
+
+@skill
+def flee(ctx: Ctx, speed: float | None = None) -> tuple[bool, str]:
+    """逃命不是“走开 20 格”，是“拉开并保持距离直到安全”。
+
+    三个用血换来的结论：
+    1. 旧版单段 goto。rook 冲锋 16 格/秒、我 6——20 格它 2 秒就追平，
+       “到达”那一刻正是被咬的那一刻。段数必须按速度差算。
+    2. 旧版用 12 格圈判“没威胁就收工”。0.4s 采样滞后 × 10 格/秒，
+       威胁“出圈”可能只是快照旧了。收工圈必须含滞后追近量。
+    3. 直线逃最容易撞死角、也最容易被预判。奇数段随机转 ±60°。
+    """
+    w = ctx.refresh()
+    if not w:
+        return False, "读不到状态"
+    t = w.nearest_threat(20.0)
+    if t is None:
+        return True, "附近没有威胁"
+    spd = speed if speed is not None else w.hostile_speed(t)
+    if spd is None:
+        spd = 10.0   # 陌生生物按 hound 量级处理，逃命宁可过量
+    mine = knowledge.player_speed()
+    gap = max(0.0, spd - mine)
+
+    # 收工圈：既然跑不过它，就退到它“横竖追不上”的距离之外。
+    # rook(gap10)≈26 格，hound(gap4)≈19 格，蜘蛛(比人慢)≈14 格。
+    # 但收工判定必须在感知半径内可验证——mod 只报 20 格内的实体，
+    # 一个 26 格的“安全圈”永远等不到判定成立，只会白白跑满段数。
+    safe = min(14.0 + gap * 1.2, 19.0)
+    legs_cap = 2 if gap <= 0 else min(9, 3 + int(gap))   # 蜘蛛2段 hound7段 rook9段
+    seg = 15.0 + gap                  # 段长也跟着速度差走
+
+    if getattr(ctx, "_fleeing", False):
+        return True, "逃跑已在进行"
+    # 记下危险方位：接下来几段路都别往那边走
+    try:
+        ctx.danger = (float(t.get("x") or 0), float(t.get("z") or 0))
+        ctx.danger_legs = 8
+    except Exception:  # noqa: BLE001
+        pass
+    ctx._fleeing = True
+    try:
+        ctx.say(ctx.persona.line("flee"))
+        return _flee_body(ctx, t, spd, safe, legs_cap, seg, mine)
+    finally:
+        ctx._fleeing = False
+
+
+def _flee_body(ctx: Ctx, t: dict, spd: float, safe: float, legs_cap: int, seg: float,
+               mine: float) -> tuple[bool, str]:
+    for leg in range(legs_cap):
+        w = ctx.refresh() or w
+        t2 = w.nearest_threat(24.0)
+        # 至少撤 3 段才认"安全"。猎犬 10 格/秒、人 6——它一旦掉出感知圈，
+        # 实际还在 20 格外追，1 段就收工等于原地等它回来。
+        # （真正跑不过的东西得靠打或火，这条只是别让逃跑变自杀。）
+        if leg >= 3 and (t2 is None or float(t2.get("dist") or 0) >= safe):
+            ctx.memory.event("flee", f"拉开到安全距离（{leg} 段）", w.day)
+            return True, f"威胁已拉开（{leg} 段）"
+        if t2 is None:
+            # 已经看不见了：朝着最后已知的危险方位背面继续撤
+            dx, dz = ctx.danger if ctx.danger else (w.pos[0], w.pos[1] + 1)
+            base = math.atan2(w.pos[1] - dz, w.pos[0] - dx)
+        else:
+            base = math.atan2(w.pos[1] - float(t2.get("z") or 0),
+                              w.pos[0] - float(t2.get("x") or 0))
+        ang = base + (random.choice((-1, 1)) * math.pi / 3 if leg % 2 else 0.0)
+        tx, tz = w.pos[0] + math.cos(ang) * seg, w.pos[1] + math.sin(ang) * seg
+        # 卡住不放弃：换段换方向继续，逃命不能被一棵树终结
+        ctx.goto(tx, tz, timeout=max(4.0, seg / max(mine, 1.0) * 1.6 + 2.0))
+    ctx.memory.event("flee", "拉不开距离，段数用尽", w.day)
+    return False, "拉不开距离（段数用尽）"

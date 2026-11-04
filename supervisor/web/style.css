@@ -1,0 +1,218 @@
+/* 深色、紧凑。这块面板会长时间挂在游戏旁边，
+   所以：信息密度优先，动效一律不要。 */
+:root {
+  --bg: #101419;
+  --panel: #1a2029;
+  --line: #2a333f;
+  --fg: #e6edf5;
+  --dim: #8b96a5;
+  --accent: #58a6ff;
+  --ok: #3fb950;
+  --warn: #d29922;
+  --danger: #f85149;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--fg);
+  font: 13px/1.5 "Microsoft YaHei UI", "Segoe UI", sans-serif;
+}
+
+.app {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  height: 100%;
+  padding: 10px;
+  min-width: 340px;
+}
+
+/* ---------- 顶栏 ---------- */
+header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.dot {
+  width: 8px; height: 8px;
+  border-radius: 50%;
+  flex: none;
+}
+.dot.on { background: var(--ok); }
+.dot.off { background: var(--danger); }
+
+.when { font-weight: 600; font-size: 15px; }
+
+.badge {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--warn);
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  padding: 1px 8px;
+  white-space: nowrap;
+}
+.badge.run { color: var(--ok); border-color: #2a5a33; }
+
+/* ---------- 卡片 ---------- */
+.card {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 7px 9px;
+}
+
+.mono {
+  font-family: Consolas, "Cascadia Mono", monospace;
+  font-size: 12px;
+}
+
+.row { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dim { color: var(--dim); }
+
+/* ---------- 正在做 ---------- */
+.label {
+  font-size: 11px;
+  color: var(--dim);
+  margin-bottom: 2px;
+}
+
+.plan {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--accent);
+  word-break: break-all;
+}
+
+.why {
+  font-size: 12px;
+  color: var(--dim);
+  min-height: 18px;
+}
+
+.say {
+  font-size: 13px;
+  color: var(--warn);
+  min-height: 18px;
+}
+
+/* ---------- 按钮 ---------- */
+.control {
+  display: flex;
+  gap: 6px;
+}
+
+button {
+  font: inherit;
+  border: 0;
+  border-radius: 5px;
+  padding: 8px 10px;
+  cursor: pointer;
+  background: var(--panel);
+  color: var(--fg);
+  transition: background .12s;
+}
+button:hover { background: #232c37; }
+button:active { transform: translateY(1px); }
+
+.primary {
+  flex: 1;
+  background: var(--ok);
+  color: #08130a;
+  font-weight: 700;
+}
+.primary:hover { background: #56d364; }
+
+.danger {
+  flex: 0 0 92px;
+  background: #4a2020;
+  color: #ffd9d6;
+}
+.danger:hover { background: var(--danger); color: #fff; }
+
+.ghost { flex: 1; color: var(--dim); }
+.narrow { flex: 0 0 96px; }
+
+.link {
+  background: none;
+  color: var(--dim);
+  font-size: 11px;
+  padding: 2px 4px;
+}
+.link.on { color: var(--accent); }
+
+/* ---------- 动作网格 ---------- */
+.actions {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+}
+.actions button {
+  font-size: 12px;
+  padding: 7px 4px;
+}
+
+/* ---------- 指令输入 ---------- */
+.cmdbar {
+  display: flex;
+  gap: 6px;
+}
+.cmdbar input {
+  flex: 1;
+  min-width: 0;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  color: var(--fg);
+  font: 12px Consolas, monospace;
+  padding: 7px 8px;
+  outline: none;
+}
+.cmdbar input:focus { border-color: var(--accent); }
+.cmdbar button {
+  background: var(--accent);
+  color: #08131f;
+  font-weight: 700;
+}
+
+/* ---------- 日志 ---------- */
+.logwrap {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 120px;
+}
+
+.loghead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--dim);
+  padding: 0 2px 4px;
+}
+
+.tools { display: flex; gap: 2px; }
+
+.log {
+  flex: 1;
+  margin: 0;
+  padding: 8px;
+  overflow: auto;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  font: 11px/1.55 Consolas, "Cascadia Mono", monospace;
+  color: var(--dim);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+.log .l-say { color: var(--warn); }
+.log .l-ok { color: var(--ok); }
+.log .l-err { color: var(--danger); }
+.log .l-plan { color: var(--accent); }

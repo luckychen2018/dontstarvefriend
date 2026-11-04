@@ -1,0 +1,230 @@
+"""观察接口的 HTTP 版：把 observe.py 读到的数据挂成 REST 端点。
+
+为什么要有它：
+  - 命令行只能一个人用一次；HTTP 可以被浏览器、脚本、面板同时读。
+  - 增量读取靠字节游标（?since=），客户端不需要自己算偏移。
+  - 全部只读：不改游戏、不改配置、不写日志，唯一副作用是进程内缓存。
+
+启动：
+  python tools/serve.py --port 8765
+然后：
+  http://127.0.0.1:8765/               浏览器看板（每 2 秒自刷新）
+  http://127.0.0.1:8765/api/state      当前身体/世界状态
+  http://127.0.0.1:8765/api/log?since=0 新增决策（返回 next 偏移）
+  http://127.0.0.1:8765/api/stats      决策统计
+  http://127.0.0.1:8765/api/ack        最近一条指令回执
+  http://127.0.0.1:8765/api/health     存活探针
+
+只用标准库，不引依赖；默认只绑 127.0.0.1，不对外网开放。
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import observe  # noqa: E402
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "agent"))
+import events  # noqa: E402
+
+PAGE = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
+<title>AI 饥荒 · 观察台</title>
+<style>
+ body{background:#14161a;color:#d8dee9;font:13px/1.6 Consolas,"Microsoft YaHei",monospace;margin:0;padding:16px}
+ h1{font-size:14px;color:#8fbcbb;margin:0 0 10px;font-weight:600}
+ .card{background:#1b1e24;border:1px solid #2b303b;border-radius:8px;padding:12px;margin-bottom:12px}
+ .k{color:#5c6370}.ok{color:#98c379}.warn{color:#e5c07b}.bad{color:#e06c75}
+ pre{white-space:pre-wrap;margin:0}
+</style></head><body>
+<h1>AI 饥荒 · 观察台 <span id="beat" class="k">连接中…</span></h1>
+<div class="card"><div id="state">—</div></div>
+<div class="card"><div class="k">异常</div><pre id="warn">—</pre></div>
+<div class="card"><div class="k">最近决策</div><pre id="log">—</pre></div>
+<script>
+// 两路数据：状态每 2 秒取一次快照（它是"当前值"，天然适合轮询）；
+// 事件走 SSE——它是"流水"，服务器有新事件就推，页面不用轮询。
+let since = null;
+async function tick(){
+  try{
+    const j = await (await fetch('/api/log?since=' + (since === null ? 'tail' : since))).json();
+    since = j.next;
+    document.getElementById('beat').textContent = '已连接';
+    const s = j.state;
+    document.getElementById('state').innerHTML =
+      (s.ok ? `<b class="${s.fresh?'ok':'warn'}">D${s.day} ${s.phase}</b> · hp ${s.hp} 饱 ${s.hunger} 智 ${s.sanity}` +
+      ` · 手 ${s.equipped||'空'} · 包 ${s.bag_slots}格 · (${s.pos[0]},${s.pos[1]})` +
+      `<br><span class="k">内核 ${j.kernel_alive===true?'在跑':(j.kernel_alive===null?'未知':'未运行')}` +
+      ` · 决策 ${j.stats.records} 完成 ${j.stats.ok} 未完成 ${j.stats.fail} 反射 ${j.stats.preempt}</span>`
+      : '读不到状态');
+    const w = document.getElementById('warn');
+    w.textContent = j.anomalies.length ? j.anomalies.join('\\n') : '（无）';
+    w.className = j.anomalies.length ? 'bad' : 'ok';
+  }catch(e){ document.getElementById('beat').textContent = '断开'; }
+}
+function pushLine(text, cls){
+  const box = document.getElementById('log');
+  const line = document.createElement('div');
+  if(cls) line.className = cls;
+  line.textContent = text;
+  box.insertBefore(line, box.firstChild);
+  while(box.childNodes.length > 80) box.removeChild(box.lastChild);
+}
+// 事件流水：一条连接，服务器推什么就显示什么
+const es = new EventSource('/api/stream/sse?since=0');
+es.onmessage = ev => {
+  let e; try{ e = JSON.parse(ev.data); }catch(_){ return; }
+  if(e.kind === 'decision'){
+    const a = e.args && Object.keys(e.args).length ? `(${JSON.stringify(e.args)})` : '()';
+    pushLine(`${new Date(e.ts*1000).toLocaleTimeString()} 计划 ${e.skill}${a} —— ${e.why||''}`);
+  }else if(e.kind === 'result'){
+    pushLine(`    -> ${e.ok?'完成':'未完成'} ${e.detail||''}`, e.ok?'ok':'bad');
+  }else if(e.kind === 'death'){
+    pushLine(`☠ 死亡：${e.cause||''}`, 'bad');
+  }
+};
+es.onerror = () => { document.getElementById('beat').textContent = '事件流断开'; };
+tick(); setInterval(tick, 2000);
+</script></body></html>"""
+
+
+def _payload(since: str | None, lines: int = 20) -> dict:
+    """一次请求要的全部东西。since=tail 表示"只给最近几条"。"""
+    text = observe._read_text(observe.AGENT_LOG)
+    raw = text.encode("utf-8")
+    total = len(raw)
+    records = observe.parse_records(text)
+    state = observe.read_state()
+    alive = observe.kernel_alive()
+
+    if since is None or since == "tail" or since == "":
+        picked = records[-max(1, lines):]
+    else:
+        try:
+            off = max(0, min(int(since), total))
+        except ValueError:
+            off = 0
+        chunk = raw[off:].decode("utf-8", errors="replace")
+        picked = observe.parse_records(chunk)
+
+    return {
+        "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "kernel_alive": alive,
+        "state": state,
+        "ack": observe.read_ack(),
+        "stats": observe.summarize(records),
+        "anomalies": observe.anomalies(records[-40:], state, alive),
+        "records": picked,
+        "next": total,          # 下次带这个值就能只取新增
+    }
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "PlayStarveObserve/1.0"
+
+    def _send(self, code: int, body: bytes, ctype: str) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _json(self, obj: object, code: int = 200) -> None:
+        body = json.dumps(obj, ensure_ascii=False, indent=2).encode("utf-8")
+        self._send(code, body, "application/json; charset=utf-8")
+
+    def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 的约定
+        u = urlparse(self.path)
+        q = parse_qs(u.query)
+        try:
+            if u.path in ("/", "/index.html"):
+                self._send(200, PAGE.encode("utf-8"), "text/html; charset=utf-8")
+                return
+            if u.path == "/api/health":
+                self._json({"ok": True, "time": time.strftime("%Y-%m-%d %H:%M:%S")})
+                return
+            if u.path == "/api/state":
+                self._json(observe.read_state())
+                return
+            if u.path == "/api/stats":
+                self._json(observe.summarize(observe.parse_records(
+                    observe._read_text(observe.AGENT_LOG))))
+                return
+            if u.path == "/api/ack":
+                self._json(observe.read_ack())
+                return
+            if u.path == "/api/stream":
+                since = int(q.get("since", ["0"])[0] or 0)
+                evs, nxt = events.tail(since)
+                self._json({"events": evs, "next": nxt})
+                return
+            if u.path == "/api/stream/sse":
+                self._sse(int(q.get("since", ["0"])[0] or 0))
+                return
+            if u.path == "/api/log":
+                since = q.get("since", ["tail"])[0]
+                lines = int(q.get("lines", ["20"])[0])
+                self._json(_payload(since, lines))
+                return
+            self._json({"error": "unknown endpoint", "path": u.path}, 404)
+        except Exception as exc:  # noqa: BLE001
+            self._json({"error": str(exc)}, 500)
+
+    def _sse(self, since: int) -> None:
+        """SSE 推送：一条连接持续吐出事件，客户端不用轮询。
+
+        这就是"流水接口"的用途——面板、录播、弹幕叠层各自订阅即可。
+        每 0.5 秒看一次文件，有新内容就推；连接断了也能靠 ?since= 断点续传。
+        """
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        offset = since
+        try:
+            while True:
+                evs, offset = events.tail(offset)
+                for e in evs:
+                    payload = json.dumps(e, ensure_ascii=False)
+                    self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
+                if not evs:
+                    # 心跳：让客户端知道连接还活着
+                    self.wfile.write(b": ping\n\n")
+                self.wfile.flush()
+                time.sleep(0.5)
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            return
+
+    def log_message(self, fmt: str, *args) -> None:  # 静音访问日志
+        pass
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="观察接口的 HTTP 版")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=8765)
+    args = ap.parse_args()
+
+    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    print(f"观察服务已启动：http://{args.host}:{args.port}/  （Ctrl+C 停止）")
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        print("\n已停止")
+    finally:
+        srv.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

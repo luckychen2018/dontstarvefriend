@@ -1,0 +1,25 @@
+# 参考资料（用户预导入，1.5 万行，非本项目源码）
+refs/
+
+# 里面可能有 API key，不要提交
+config/llm.json
+
+# 运行时数据（频繁变化、跨局累积，不是源码）
+logs/
+experiments/
+memories/
+knowledge/interactions.jsonl
+knowledge/experience.json
+
+# Python
+__pycache__/
+*.pyc
+
+# 废弃原型（git 引入后历史可查，无需保留目录）
+_legacy/
+
+# 工具托管数据
+.workbuddy/
+
+# 编译产物
+*.exe

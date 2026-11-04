@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI 饥荒 · 控制台</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="app">
+
+  <header>
+    <span id="conn" class="dot off"></span>
+    <span id="when" class="when">未连接</span>
+    <span id="agentState" class="badge">AI 空闲</span>
+  </header>
+
+  <section class="card vitals">
+    <div class="row mono" id="bars">—</div>
+    <div class="row dim mono" id="where">等待游戏写入状态</div>
+  </section>
+
+  <section class="card now">
+    <div class="label">正在做</div>
+    <div id="plan" class="plan">（等待 AI 启动）</div>
+    <div id="why" class="why"></div>
+    <div id="say" class="say"></div>
+  </section>
+
+  <section class="control">
+    <button id="btnStart" class="primary">▶ 开始 AI</button>
+    <button id="btnStop" class="danger">■ 停止</button>
+  </section>
+
+  <section class="control">
+    <button id="btnGame" class="ghost">启动游戏</button>
+    <button id="btnSample" class="ghost narrow">重载采样</button>
+  </section>
+
+  <section class="actions" id="actions"></section>
+
+  <section class="cmdbar">
+    <input id="cmd" placeholder="gather kind=berries radius=25" autocomplete="off">
+    <button id="btnSend">发送</button>
+  </section>
+
+  <section class="logwrap">
+    <div class="loghead">
+      <span>运行日志</span>
+      <span class="tools">
+        <button id="btnClear" class="link">清空</button>
+        <button id="btnAuto" class="link on">自动滚动</button>
+      </span>
+    </div>
+    <pre id="log" class="log"></pre>
+  </section>
+
+</div>
+<script src="app.js"></script>
+</body>
+</html>

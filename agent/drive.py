@@ -1,0 +1,544 @@
+"""驱动力：不列清单，只声明"每个动作能补哪项缺口、代价多少"。
+
+唯一的驱动是**三项状态要满**（血 / 饱食 / 理智）。所有行为——吃饭、生火、
+逃跑、战斗、造工具、探图——都只是"补缺口"的不同手段，由下面的打分选出来：
+
+    分数 = 能补的缺口 × 紧迫度 / (1 + 代价)
+
+这样加新能力（种田、造装备、升科技）时，**不需要改决策逻辑**：
+给它写一条 Option，声明它补什么、代价多少，它自己会在合适的时候被选中。
+旧的写法是一条 if 链，每加一件事就要重排优先级，排错一次就空转一晚上。
+
+代价是"时间 + 资源"的粗估：一次采集 0.3~0.5，一次战斗 0.5（可能掉血），
+探索 0.3（走得远、收益不确定）。数字不求精确，只求相对关系对。
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from brain import Plan
+from world import World, FOOD_WORDS
+
+import desires
+import experience
+
+
+@dataclass
+class Option:
+    """一个可选动作，以及它"补哪项、值多少"。"""
+    skill: str
+    args: dict
+    gain: float          # 能补多少缺口（0~1，1 = 直接解决一个致命问题）
+    cost: float          # 代价（时间/资源/风险）
+    why: str
+
+    @property
+    def score(self) -> float:
+        return self.gain / (1.0 + self.cost)
+
+
+# 能被采到的食物（产物名）。从游戏数据里挑的常见项，不是全部——
+# 目的是"眼前有什么能填肚子"，不是穷举。
+#
+# 注意：这个集合必须和 world.FOOD_WORDS 对齐——后者决定 `food_total`
+# 把什么算作"背包里的食物"，而 `food_total` 又决定会不会进入 cook_and_eat
+# 分支。两者不一致 = 死锁：_visible_food 指着一个"不算食物"的东西让角色
+# 去采（比如花瓣 petals），采完 gather 报"已够"，但 food_total 永远数不到
+# 它，于是 cook_and_eat 永远不触发，角色就在"采→已够→再采"里活活饿死。
+# 用户抓到的第 2 次死亡（starvation）就是这个：饱食 0% 还在反复采花瓣。
+# 所以 petals 必须从这里拿掉——它只回 1 饱食还掉理智/血，不是救命食物。
+FOOD_PRODUCTS = {
+    "berries", "carrot", "corn", "pumpkin", "eggplant", "dragonfruit",
+    "red_cap", "green_cap", "blue_cap", "mushroom", "seeds",
+    "meat", "morsel", "drumstick", "fish", "eel", "froglegs",
+    "honey", "butter", "butterfly",
+}
+
+
+class Drive:
+    name = "drive"
+
+    # 状态"满了"的标准。留一点缓冲：补满的最后一段往往要跑很远，
+    # 性价比低；而 70% 以下才开始补，又常常来不及。
+    FULL = {"hp": 0.75, "hunger": 0.80, "sanity": 0.55}
+    # 火把不在这里：它是光源不是武器。把它算进"武装"会让角色在夜里
+    # 举着火把去跟猎犬硬拼——那等于先把光扔掉再送死。
+    WEAPONS = ("axe", "spear", "pickaxe")
+
+    def __init__(self, persona, memory) -> None:
+        self.p = persona
+        self.memory = memory
+        self.last = ""
+        self.streak = 0
+        # 本局已经试过的配方。台账是跨局的，但只有在"内核"里才会写；
+        # 离线模拟/写入失败时它就靠这个兜底，否则同一个实验会被反复触发。
+        self.tried: set[str] = set()
+        # 科技等级 / 家有没有建。都是"看过就知道"的事实：
+        # 每轮从视野里的实体刷新，没看见就保持上一次的判断。
+        # 用不上持久化——进程重启后重新看一遍就是对的，反而更不容易错。
+        self.tech_rank = 0
+        self.base_built = False
+        # 自强化 L0 的经验表：tools/refine.py 从台账归纳的"降权/跳过"约束。
+        # 进程每次重启都重读——改 experience.json 就能让策略变好，不碰代码。
+        self.exp = experience.load()
+        # 欲望清单：当前聚焦的多步目标、本世已达成锁存、聚焦时长。
+        # 这是"清单驱动"的核心状态——让角色记得"我正推进科技，别被过夜
+        # 备火把抢走"，而不是每 0.4 秒从零重算、目标来回跳。
+        self.focus: str | None = None
+        self.done: set[str] = set()
+        self.focus_ticks = 0
+
+    def note_result(self, skill: str, ok: bool) -> None:
+        self.streak = 0 if ok else self.streak + 1
+
+    # ------------------------------------------------------------------
+    def think(self, w: World) -> Plan:
+        # 记住当前世界：_guard 判断"能不能换方向"要用它。
+        # 夜里没光的时候换方向等于送死，这个信息只有这里拿得到。
+        self._w = w
+        # 视野里有什么机器、有没有火坑：看到了就更新，看不到就保持上一次。
+        # 单靠"当前可见"会让它走远一点就又想造一台——地表只采样二十几格。
+        for e in w.entities:
+            pf = e.get("prefab")
+            if pf == "sciencemachine":
+                self.tech_rank = max(self.tech_rank, 1)
+            elif pf == "alchemymachine":
+                self.tech_rank = max(self.tech_rank, 2)
+            elif pf == "firepit":
+                self.base_built = True
+        opts = self._options(w)
+        # 自强化 L0：经验表（refine 归纳、数据驱动）先过一遍——
+        # "从未成功"的组合直接跳过，"反复失败"的降权。程序自己就能避开
+        # 重踩同一个坑，不需要 AI、不需要改代码。全被跳过才落到下面的
+        # explore 兜底，不会空转。
+        if opts and self.exp:
+            live = []
+            for o in opts:
+                key = str(o.args.get("name") or o.args.get("product")
+                          or o.args.get("kind") or "")
+                if experience.skip_never(self.exp, o.skill, key):
+                    continue
+                o.cost += experience.demote_cost(self.exp, o.skill, key)
+                live.append(o)
+            opts = live
+        if not opts:
+            return Plan("explore", {"legs": 3}, "没有缺口也没有事做，去看看世界",
+                        self.p.line("explore"))
+        # 台账里反复失败的组合降权。这是"记得自己试过"的地方：
+        # 没有它，同一个失败（比如材料不足）可以重犯一晚上。
+        for o in opts:
+            key = str(o.args.get("name") or o.args.get("product") or o.args.get("kind") or "")
+            reason = self._failed_before(o.skill, key)
+            if reason:
+                o.cost += 1.0
+                o.why = f"{o.why}（之前失败：{reason[:18]}）"
+
+        # ---- 欲望清单：聚焦 + 锁存（"清单驱动"的核心）----
+        # 聚焦的目标达成了 → 锁存，本世不再碰（不因材料被后续步骤消耗而重启）。
+        if self.focus is not None:
+            self.focus_ticks += 1
+            if desires.satisfied(self.focus, self, w):
+                self.done.add(self.focus)
+                self.focus = None
+                self.focus_ticks = 0
+            elif self.focus_ticks > 30:
+                # 聚焦太久没达成（缺料卡死等）→ 放弃聚焦，交给经验表降权，
+                # 角色改去灵活处理，而不是死磕一个当下推不动的目标。
+                self.focus = None
+                self.focus_ticks = 0
+        # 聚焦期内：无关的目标/背景动作降权，让角色持续推进当前这一件事。
+        # 储备（gather/chop/mine/craft）和紧急（光/威胁/濒死）都不降权——
+        # 前者是目标的前置手段、后者是保命，永远优先。
+        if self.focus is not None and self.focus in desires.GOALS:
+            exc = desires.GOALS[self.focus]["exclude"]
+            for o in opts:
+                if o.skill in exc:
+                    o.cost += 2.0
+
+        best = max(opts, key=lambda o: o.score)
+        # 选中了多步目标 → 设为聚焦，下一轮起享受聚焦保护。
+        if best.skill in desires.GOALS and best.skill not in self.done:
+            self.focus = best.skill
+            self.focus_ticks = 0
+        return self._guard(Plan(best.skill, dict(best.args), best.why,
+                                self.p.line(best.skill, "")))
+
+    def _options(self, w: World) -> list[Option]:
+        out: list[Option] = []
+        dark = w.is_night and not self._lit(w)
+        dusk_dark = w.is_dusk and not self._lit(w)
+        threats = w.threats(12.0)
+        threat = threats[0] if threats else None
+        hd = max(0.0, 1.0 - w.hunger)      # 饥饿缺口
+        pd = max(0.0, 1.0 - w.hp)          # 血量缺口
+        sd = max(0.0, 1.0 - w.sanity)      # 理智缺口
+
+        # ---- 光：夜里没光 = 直接死，gain 拉满 ----
+        if dark:
+            out.append(Option("ensure_light", {}, 1.00, 0.1,
+                              f"夜里没光（手 {w.equipped or '空'}，包 {w.count('torch')} 火把，"
+                              f"草 {w.count('cutgrass')} 枝 {w.count('twigs')}）"))
+        elif dusk_dark and w.count("cutgrass") >= 2 and w.count("twigs") >= 2:
+            out.append(Option("ensure_light", {}, 0.45, 0.1, "先把火把备好，天黑就来不及了"))
+
+        # ---- 威胁：打得过就打，打不过就跑 ----
+        if threat is not None:
+            name = str(threat.get("prefab"))
+            armed = w.equipped in self.WEAPONS or any(w.count(x) for x in self.WEAPONS)
+            spd = w.hostile_speed(threat)
+            faster = spd is not None and spd >= self._my_speed()
+            # 只在一对一、血够高时才硬拼。两只猎犬一起上，
+            # 五下砍死一只的十秒里，另一只会把血磨掉一截——那不是勇敢，是算术不划算。
+            if (armed and w.hp >= 0.80 and len(threats) == 1
+                    and (faster or float(threat.get("dist") or 99) < 6)):
+                # 硬拼的前提：血够、有武器。赢了不但解围，还掉肉（补饥饿）。
+                out.append(Option("fight", {}, 0.55 + 0.35 * pd, 0.5,
+                                  f"{name} 追得上我，只有打（血 {w.hp:.0%}）"))
+            else:
+                out.append(Option("flee", {}, 0.45 + 0.45 * pd, 0.15, f"{name} 在附近"))
+
+        # ---- 饥饿 ----
+        if hd > 1.0 - self.FULL["hunger"]:
+            if w.food_total >= 2:
+                out.append(Option("cook_and_eat", {"keep": 1}, 0.55 + 0.45 * hd, 0.15,
+                                  f"饱食 {w.hunger:.0%}，先吃"))
+            elif w.food_total >= 1 and w.hunger < 0.55:
+                # 只剩一份也吃：留着最后一口然后饿死，是真实发生过的死法
+                out.append(Option("cook_and_eat", {"keep": 0}, 0.70 + 0.30 * hd, 0.15,
+                                  f"饱食 {w.hunger:.0%}，最后一份也吃"))
+            else:
+                # 采什么由眼前有什么决定，不写死 berries。
+                # 写死的结果是：附近没有浆果丛时，半径一路放大到 60 格还在找，
+                # 满屏"半径 X 内没有可采集的 berries"——而旁边可能就有一丛胡萝卜。
+                near = self._visible_food(w)
+                if near is not None:
+                    out.append(Option("gather", {"product": near[0], "target": 4},
+                                      0.55 + 0.50 * hd, 0.40,
+                                      f"饱食 {w.hunger:.0%}，去采 {near[0]}（{near[1]:.0f} 格外）"))
+                else:
+                    # 视野里没有吃的：走到别处找，而不是原地放大搜索半径。
+                    # 但濒死（饱食 <20%）时不能纯随机 explore——explore 是
+                    # 随机选方向，明知地图里更远的地方有浆果丛也不去，只会
+                    # 原地乱走直到饿死（第 6 次死亡，D2 饥饿：饱食 15% 一路
+                    # explore 到 0，全程没触发一次采集）。濒死改走 gather 兜底：
+                    # gather 技能内部会用 map.find 导航到已探明的最近食物点，
+                    # 而不是靠运气乱走。
+                    if w.hunger < 0.20:
+                        out.append(Option("gather", {"product": "berries", "target": 4},
+                                          0.80 + 0.50 * hd, 0.45,
+                                          f"饱食 {w.hunger:.0%} 濒死，去已知食物点找 berries"))
+                    else:
+                        out.append(Option("explore", {"legs": 2},
+                                          0.55 + 0.50 * hd, 0.40,
+                                          f"饱食 {w.hunger:.0%}，附近没吃的，得走出去找"))
+
+        # ---- 理智 ----
+        # sanity 低不只是"状态差"——低于一定线会刷 crawlinghorror（会追着人
+        # 打），等于一个随时会出现的死亡威胁。所以回理智的 gain 要随理智缺口
+        # 非线性抬升：掉到 30% 以下时，采花回理智的优先级必须压过"找吃的"
+        # 甚至"探索"。用户抓到的第 2 次死亡（combat，D7）就是 sanity 掉到
+        # 13% 刷出 crawlinghorror，而当时所有精力都在"找不掉血的吃的"上，
+        # 采花的 gain（0.64）被 cook_and_eat（0.86）压过，等意识到已经晚了。
+        if sd > 1.0 - self.FULL["sanity"]:
+            # 理智越空越要命：sd 从 0.45 涨到 1.0，gain 从 0.45 冲到 1.05，
+            # 压过 cook_and_eat 和 explore，逼它先回头采花把理智稳住。
+            sanity_gain = 0.30 + 0.75 * sd
+            if w.sanity < 0.30:
+                sanity_gain += 0.25      # 濒临刷怪线，额外加码
+            out.append(Option("gather", {"product": "petals", "target": 6},
+                              sanity_gain, 0.35, f"理智 {w.sanity:.0%}，采花稳住"))
+
+        # ---- 能力储备：火把 ----
+        # 收益必须给得高。储备是"延迟收益"，纯按即时缺口算永远输给探索——
+        # 模拟里连续三个种子全死在天黑，因为整个白天都拿去探图了。
+        # 越接近黄昏越急：黄昏备料已经晚了，收益再抬一档。
+        # 注意要把"手上举着的"算进来：造完火把会立刻装备，
+        # 而装备后它就不在背包列表里了。只数背包会以为没有火把，
+        # 于是一根接一根地造——材料就这么被吃光，然后夜里没东西可点。
+        # ---- 常备底仓 + 过夜硬需求 ----
+        # 用户定的生存底仓：草、枝各 1 组（20），达到就停、不满才补。
+        # 火把/营火/工具/科技/建家都从这几样取料，底仓满了就不会"要用时
+        # 满地图找"，也不会"已经采了一堆还在反复采"（用户抓到的浪费）。
+        #
+        # 两档优先级：
+        #   - 过夜硬需求：黄昏草枝够 2 先做火把（天黑没光一定死），gain 最高
+        #   - 常备底仓：草/枝 < 20 就补采，白天攒、黄昏前补够
+        torch_have = w.count("torch") + (1 if w.equipped == "torch" else 0)
+        if not w.is_night and not w.fire():
+            dusk = w.is_dusk
+            budget_grass, budget_twigs = 20, 20
+            grass = w.count("cutgrass")
+            twigs = w.count("twigs")
+            # 黄昏：草枝够 2 先做火把（保命），不管底仓满没满
+            if dusk and torch_have == 0 and grass >= 2 and twigs >= 2:
+                out.append(Option("craft", {"name": "torch"}, 0.72, 0.15,
+                                  f"天快黑了，先把火把做出来（草 {grass}/2 枝 {twigs}/2）"))
+            elif grass < 2 or twigs < 2:
+                # 火把底线：草 2 + 枝 2 是"天黑有光"的最低门槛。以前草采满
+                # 20 才轮到枝，结果草一路采、枝始终是 0——夜里草 8 枝 0，
+                # 造火把（需草2+枝2）永远凑不齐，眼睁睁饿死在黑暗里（第 3 次
+                # 死亡，D1 夜里）。所以底线必须**成对**补：哪种不到 2 就先补
+                # 哪种，草枝交替着凑够 2+2，而不是一根筋采草。
+                if grass < 2 and twigs < 2:
+                    # 都缺：优先枝（火把、斧头、镐子、锤子全要枝，草相对好捡）
+                    prod, need = ("twigs", 2) if twigs <= grass else ("cutgrass", 2)
+                elif grass < 2:
+                    prod, need = "cutgrass", 2
+                else:
+                    prod, need = "twigs", 2
+                out.append(Option("gather", {"product": prod, "target": 2},
+                                  0.74 if dusk else 0.68, 0.32,
+                                  f"过夜底线：{prod} {w.count(prod)}/2（火把要草2+枝2）"))
+            # 底线够了，再补常备底仓：草没满 20 → 采草
+            elif grass < budget_grass:
+                out.append(Option("gather", {"product": "cutgrass", "target": budget_grass},
+                                  0.66 if dusk else 0.62, 0.32,
+                                  f"常备底仓：草 {grass}/{budget_grass}"))
+            # 枝没满底仓 → 采枝（到 20 就停）
+            elif twigs < budget_twigs:
+                out.append(Option("gather", {"product": "twigs", "target": budget_twigs},
+                                  0.66 if dusk else 0.62, 0.32,
+                                  f"常备底仓：枝 {twigs}/{budget_twigs}"))
+            # 草枝都满 20 了还没火把 → 做一把放包里备用
+            elif torch_have == 0:
+                out.append(Option("craft", {"name": "torch"}, 0.66, 0.15,
+                                  f"底仓已满（草 {grass}/20 枝 {twigs}/20），做把火把"))
+
+        # ---- 世界交互：能激活的先激活，能锤的锤掉 ----
+        # 复活石激活后死一次能原地复活，等于多一条命。看到就先去点。
+        act_targets = w.activatables(20.0)
+        if act_targets:
+            out.append(Option("activate", {}, 0.62, 0.25,
+                              f"有 {act_targets[0].get('prefab')}，先去激活（多一条命）"))
+
+        hammer_targets = w.hammerables(14.0)
+        if hammer_targets and w.is_day:
+            if w.count("hammer") > 0:
+                out.append(Option("hammer", {}, 0.40, 0.35,
+                                  f"{hammer_targets[0].get('prefab')} 能锤，拆了拿材料"))
+            elif (w.count("twigs") >= 3 and w.count("rocks") >= 3
+                  and w.count("cutgrass") >= 6):
+                out.append(Option("craft", {"name": "hammer"}, 0.42, 0.30,
+                                  "附近有能锤的东西，先造把锤子"))
+
+        # ---- 资源：木头。营火、工具、建筑都要它 ----
+        # 这条以前完全没有：AI 从不砍树，于是"造营火"这个选项永远凑不齐材料，
+        # 建筑与烹饪整条链都是死的。资源不是状态，是"以后能做的事"的原料。
+        # 只白天砍：黄昏/夜里手上要么举火把、要么在火堆旁，换斧头会丢光，
+        # 用户抓到过"举着火把砍树"——就是这里放开了 dusk。
+        if (w.is_day and w.count("log") < 4
+                and (w.count("axe") > 0 or w.equipped == "axe")):
+            out.append(Option("chop", {"target": 4}, 0.45 if w.count("log") < 2 else 0.35,
+                              0.45, f"木头 {w.count('log')} 个，砍点备着"))
+
+        # ---- 资源储备：石头。火坑 12 石、科技 4 石、墙和工具都要它 ----
+        # 石头是"建家"和"科技"的硬通货。常备 1 组（20），不满才挖、满了就停。
+        # 不提前储备，等要造火坑才发现 0 石头、再满地图找矿就太晚了。
+        # gain 略高于无目的探索（0.45）：缺料时"去挖"比"瞎转"更值。
+        # mine 技能内部会先造镐子（枝+燧石），没燧石就失败降权，回到探索捡燧石。
+        if w.is_day and w.count("rocks") < 20:
+            out.append(Option("mine", {"kind": "rocks", "target": 20}, 0.45, 0.45,
+                              f"常备底仓：石头 {w.count('rocks')}/20"))
+
+        # ---- 白天把手上的火把收起来 ----
+        # 火把只烧 75 秒，白天举着纯属干烧：到黄昏就没得用了。
+        # 这条是"省着用"而不是"补缺口"，收益不高但代价几乎为零。
+        if w.phase == "day" and w.equipped == "torch":
+            out.append(Option("unequip", {}, 0.22, 0.05, "天亮了，火把收起来，别白烧"))
+
+        # ---- 生火堆：夜里既能照明又能烤东西，是"能生火"这个目标的落点 ----
+        # 火把只烧 75 秒、只能照明；火堆能烧 270 秒、能烤、能取暖。
+        # 分两档触发：
+        #   - 黄昏/夜里：有木有草就生火堆（照明+取暖+省火把），不要求有吃的；
+        #     以前这里加了 raw_food_n>=2 的门槛，结果"夜里没东西烤就不生火、
+        #     只举火把"，用户要的"能生火"迟迟落不了地。
+        #   - 白天：只有有生食要烤才生，否则白天生火纯浪费。
+        # 数"份数"不是"种类数"：3 颗浆果是 3 份，不是 1 份。
+        if not w.fire() and w.count("log") >= 2 and w.count("cutgrass") >= 3:
+            if w.is_dusk or w.is_night:
+                out.append(Option("craft", {"name": "campfire"}, 0.72, 0.30,
+                                  "天黑生火堆：烧 270 秒，比火把稳，还能烤东西"))
+            else:
+                raw_food_n = sum(q for n, q in (w.counts or {}).items()
+                                 if "cooked" not in n and n in ("berries", "carrot", "meat", "morsel", "seeds"))
+                if raw_food_n >= 2:
+                    out.append(Option("craft", {"name": "campfire"}, 0.30, 0.30,
+                                      "生个火堆：能烤东西，也省火把"))
+
+        # ---- 火在烧 + 有生食 → 顺手烤了 ----
+        # 生火是第一步，烤是第二步。以前"烤"绑在 cook_and_eat 里、只在饿的时候
+        # 触发，于是夜里生了一堆火、手里有生食却站着不烤——等饿了才想起来，
+        # 火早灭了。用户抓到"放下火堆不烤食物"就是这里断的链。
+        # 烤食纯赚（饱食 +33%、还回理智），火已经在烧，不烤就是浪费这堆火。
+        if w.fire() and any("cooked" not in x for x in w.bag_food()):
+            out.append(Option("cook", {}, 0.30, 0.10, "火在烧，把生食烤了"))
+
+        # ---- 能力储备：斧头。它不是状态，是"以后能做的事"的门票 ----
+        if (w.count("axe") == 0 and w.equipped != "axe"
+                and w.count("twigs") >= 1 and w.count("flint") >= 1):
+            out.append(Option("craft", {"name": "axe"}, 0.35, 0.20, "没有斧头，砍不了树也打不了架"))
+
+        # ---- 好奇心：做没做过的事 ----
+        # 这不是"探索"的同义词：探索是走没走过的路，这是**做没做过的事**。
+        # 只挑材料有富余（≥2 倍）的、且从没造过的配方，避免为了好奇
+        # 把过夜的火把材料花掉。每一笔都进台账，跨局累积。
+        if not w.is_night:
+            fresh = self._untried_recipes(w)
+            if fresh:
+                name = fresh[0]
+                # 立刻记下：一个配方一局只"好奇"一次。试完不管成败都不再重复——
+                # 失败也是知识，重试只是浪费材料。
+                self.tried.add(name)
+                out.append(Option("craft", {"name": name}, 0.48, 0.30,
+                                  f"没造过 {name}，材料有富余，试试看"))
+
+        # ---- 发展：科技 / 建家 ----
+        # 和"活着"不一样：这两件事的收益不在当下，而在后面几十天。
+        # 所以 gain 不按缺口算，而按"这一步解锁了什么"算。
+        # 顺序：科技 → 家 → 更远的科技。背包挂在科学机器上，火坑要 12 块石头。
+        #
+        # 只白天做：科技/建家要砍树挖矿（手持工具，白天才安全），而且它们是
+        # 多材料的多步项目。黄昏该把时间留给"备火把/生火"的过夜准备，别两头
+        # 都做、互相抢材料——用户抓到的现场：造科技机器缺镐子、镐子缺燧石，
+        # 正该去找燧石，结果黄昏的"过夜预算"抢了先造火把，把树枝吃掉了，
+        # 镐子更造不出来。把时段切开，这种冲突就没了。
+        if w.is_day:
+            if self.tech_rank == 0:
+                out.append(Option("tech_up", {"rank": 1}, 0.62, 0.55,
+                                  "还没有科技机器：背包、箱子、二本全挂在它后面"))
+            if self.tech_rank >= 1 and not self.base_built and w.day >= 2:
+                out.append(Option("build_base", {}, 0.42, 0.60,
+                                  "该有个落脚点了：火坑省火把，箱子省格子"))
+
+        # ---- 背包：只要草和枝、不占手，黄昏也能做（有科技机器就行）----
+        if not dark and self.tech_rank >= 1 and w.equipped != "backpack" \
+                and w.count("backpack") == 0:
+            out.append(Option("make_backpack", {}, 0.50, 0.35,
+                              "15 格不够周转，造背包（4 草 4 枝）"))
+
+        # ---- 夜里：举着火把就继续干，别站着 ----
+        # 以前这里有个 rest 选项，结果是"天一黑就杵着不动"。
+        # 火把能烧 75 秒、夜里只有 60 秒——举着火把的每一秒都是资源，
+        # 站在那儿等天亮等于白烧。而且 DS 里 rest 根本不回血，纯浪费。
+        # 所以夜里只在"看不见"或"血低"时才停，其余照常探索/采集。
+
+        # ---- 探索：状态都满时才冒头的溢出行为 ----
+        # 夜里只要手里有光就照样走：这是用户明确要求的（举着火把还能动）。
+        if not w.is_night or not dark:
+            calm = 1.0 - max(hd, pd, sd)
+            out.append(Option("explore", {"legs": 2}, 0.20 + 0.25 * calm, 0.45,
+                              "三项都稳，去把地图推开"))
+
+        # ---- 低血避险：血掉到一半以下，缩回安全区、优先吃回血食物 ----
+        # 血量缺口 pd 在此之前没有任何选项使用它——血 39% 还在砍树、找吃、
+        # 探图，猎犬潮（hound，20 伤/2 秒）一贴脸，两口就把半血带走
+        # （第 5 次死亡，combat/hound，D5；lessons 里同类 combat 反复出现）。
+        # DS 回血主要靠吃熟食（+1~3 血），所以低血时：① 抬高"吃"的收益
+        # （吃熟食回血），② 压低一切"外出冒险"的收益，让它缩在安全处
+        # 而不是继续往危险里钻。血越空，避险越强。
+        if pd > 0.5:  # hp < 50%
+            risky = {"explore", "chop", "mine", "tech_up", "build_base",
+                     "make_backpack", "activate", "hammer"}
+            for o in out:
+                if o.skill in risky:
+                    o.cost += 1.5 + 1.5 * pd   # 低血时冒险代价陡增
+                elif o.skill == "cook_and_eat":
+                    o.gain += 0.35 * pd        # 吃熟食能回血，血越空越要吃
+        return out
+
+    # ------------------------------------------------------------------
+    def _untried_recipes(self, w: World) -> list[str]:
+        """材料有富余、且从没造过的配方。"""
+        try:
+            import knowledge
+            import ledger
+        except Exception:  # noqa: BLE001
+            return []
+        out: list[str] = []
+        for name in knowledge.craftable(w.counts, limit=12):
+            if name in ("torch", "campfire", "axe", "pickaxe"):
+                continue   # 这些是保命的，不能拿来做实验
+            ing = knowledge.ingredients(name)
+            if not ing:
+                continue
+            # 富余标准：每样材料都有 2 倍，试错成本可承受
+            if not all(w.count(k) >= v * 2 for k, v in ing.items()):
+                continue
+            if name in self.tried:
+                continue
+            if ledger.tries("craft", name) > 0:
+                continue
+            out.append(name)
+        return out
+
+    def _failed_before(self, action: str, target: str) -> str | None:
+        try:
+            import ledger
+            return ledger.failed_before(action, target, 3)
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _visible_food(self, w: World, max_dist: float = 30.0) -> tuple[str, float] | None:
+        """视野内最近的可采食物。返回 (产物名, 距离)。
+
+        用实体的 product 字段而不是实体名：浆果丛的 prefab 是 berrybush，
+        产物才是 berries；胡萝卜是 carrot_planted → carrot。
+
+        关键约束：这里挑出来的产物，必须能被 world.food_total 识别成食物。
+        否则采完东西 gather 报"已够"，food_total 却数不到它，cook_and_eat
+        永远不触发，角色就饿死在"采→已够→再采"的死循环里（第 2 次死亡）。
+        所以判据要和 world 的 FOOD_WORDS 对齐，而不是另起一个 FOOD_PRODUCTS。
+        """
+        best: tuple[str, float] | None = None
+        for e in w.pickables():
+            prod = str(e.get("product") or "")
+            if not prod:
+                continue
+            # 判据：产物名本身能被 world 认作食物。只认 mod 的 food 标志不够——
+            # 离线模拟器没有这个字段；而 FOOD_PRODUCTS 又可能和 food_total 的
+            # FOOD_WORDS 不一致（花瓣就是前车之鉴）。这里直接问 world 的判据。
+            if not (any(fw in prod for fw in FOOD_WORDS) and prod in FOOD_PRODUCTS):
+                continue
+            d = float(e.get("dist") or 99)
+            if d > max_dist:
+                continue
+            if best is None or d < best[1]:
+                best = (prod, d)
+        return best
+
+    def _lit(self, w: World) -> bool:
+        """夜里举着火把才算有光——背包里的火把不发光。"""
+        return bool(w.fire()) or w.equipped == "torch"
+
+    def _my_speed(self) -> float:
+        try:
+            import knowledge
+            return float(knowledge.player_speed())
+        except Exception:  # noqa: BLE001
+            return 6.0
+
+    def _guard(self, plan: Plan) -> Plan:
+        """同一动作连做多次没进展就换件事做，别死磕。
+
+        效用制解决了"优先级排错"，但没解决"技能一直失败还一直被选"——
+        失败的代价没有反馈到打分里。这条是补丁，等技能自己会报告
+        "成功概率"之后可以换成动态代价。
+        """
+        key = f"{plan.skill}:{plan.args}"
+        if key == self.last:
+            self.streak += 1
+        else:
+            self.last, self.streak = key, 0
+        if self.streak >= 3 and plan.skill != "explore":
+            w = getattr(self, "_w", None)
+            # 夜里没光时**不能**换方向：explore 在黑暗里会被直接拒绝，
+            # 换过去就是"站着等死"。宁可继续摸黑找材料——那是唯一还有意义的事。
+            # 用户贴的那段日志就是这个死循环：ensure_light 失败 3 次 → explore →
+            # "天黑了，不能继续乱走" → 再回来，直到血掉光。
+            if w is not None and w.is_night and not (w.fire() or w.equipped == "torch"):
+                self.streak = 0
+                return plan
+            self.last, self.streak = "explore:", 0
+            return Plan("explore", {"legs": 2},
+                        f"{plan.skill} 连续 3 次没有进展，换个方向", "")
+        return plan
