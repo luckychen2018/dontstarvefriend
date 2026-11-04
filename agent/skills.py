@@ -428,15 +428,20 @@ def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
     hx, hz = ctx.home
     away = math.hypot(px - hx, pz - hz)
 
-    # 沿海绕圈时，离家远 / 连续撞墙都是正常的——绕大陆一整圈本来就要走远、
-    # 海岸拐弯本来就会撞墙（每撞一次更新切线方向继续绕）。这两条"回撤内陆"
-    # 的限制只在内陆扫图时生效，否则角色沿海走远一点就被拉回去，永远绕不完
-    # 一圈（模拟实测：沿海往东 98 格就触发了 away>90 回头，绕行被打断）。
+    # 沿海绕圈时，离家远是正常的（绕大陆一整圈本来就要走远）。但**连续撞墙**
+    # 不是——海岸拐弯是偶发撞一下，半岛尖/凹角是三面海、绕不过去、连撞。
+    # 所以 stuck_streak（连续撞墙）回撤在沿海绕时也必须生效：脱离沿海绕，
+    # 回撤内陆绕过这个尖角，再重新沿海绕。上一版把这条在沿海绕时关掉了，
+    # 结果角色在半岛尖端反复撞海、卡死不动。
     coastal = ctx.coast_walk is not None
 
     # 连续撞墙太多次 = 困在海岸边角/死角，四面八方都是海。别再按 novelty
-    # 打分往边角里钻，直接朝 home（内陆）回撤，走出去再重新探。
-    if ctx.stuck_streak >= 3 and not coastal:
+    # 打分往边角里钻，直接回撤内陆，走出去再重新探（或重新沿海绕）。
+    if ctx.stuck_streak >= 3:
+        if coastal:
+            ctx.coast_walk = None
+            ctx.coast_start = None
+            ctx.coast_dist = 0.0
         ang = math.atan2(hz - pz, hx - px)
         return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
 
