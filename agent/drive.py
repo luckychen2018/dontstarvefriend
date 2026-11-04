@@ -53,6 +53,9 @@ FOOD_PRODUCTS = {
     "red_cap", "green_cap", "blue_cap", "mushroom", "seeds",
     "meat", "morsel", "drumstick", "fish", "eel", "froglegs",
     "honey", "butter", "butterfly",
+    # 沙漠生态主食：仙人掌（采 cactus 掉 cactus_meat，+8血+5理智 VEGGIE）。
+    # 缺它时 _visible_food 在沙漠里永远返回 None，饥饿只能盲目 explore 饿死。
+    "cactus_meat", "cactus_flower",
 }
 
 
@@ -260,9 +263,16 @@ class Drive:
                         # 活活饿死。而 robin/crow/rabbit 是可再生、分布广的稳定
                         # 肉源。所以濒死兜底改成：先狩猎（扩大搜索半径），
                         # 采浆果降为次选，两条都上，谁分高选谁。
-                        if w.nearest_huntable(28.0) is not None:
+                        #
+                        # 但狩猎要**真能打到**才值：robin/crow 受惊即飞，超过
+                        # 8 格追打全是白费（第 13 次死亡 D4 濒死，28 格内"有
+                        # 猎物"就反复选 hunt，一下午 20+ 次全"猎物跑了/没打中"，
+                        # 饱食 19%→0% 活活饿死）。濒死时猎物得**贴脸**（<6 格）
+                        # 才值得赌一枪，远了就老实去采已知食物点——那才是
+                        # 稳定不跑的食物，不会浪费濒死的时间。
+                        if w.nearest_huntable(6.0) is not None:
                             out.append(Option("hunt", {}, 0.82 + 0.50 * hd, 0.40,
-                                              f"饱食 {w.hunger:.0%} 濒死，附近有猎物，打来吃"))
+                                              f"饱食 {w.hunger:.0%} 濒死，猎物就在跟前，打来吃"))
                         out.append(Option("gather", {"product": "berries", "target": 4},
                                           0.66 + 0.50 * hd, 0.45,
                                           f"饱食 {w.hunger:.0%} 濒死，去已知食物点找 berries"))
@@ -333,6 +343,24 @@ class Drive:
             if dusk and torch_have == 0 and grass >= 2 and twigs >= 2:
                 out.append(Option("craft", {"name": "torch"}, 0.72, 0.15,
                                   f"天快黑了，先把火把做出来（草 {grass}/2 枝 {twigs}/2）"))
+            elif grass < 6:
+                # 草见底预警：草是生存命脉（火把、营火都要它），草从 6 消耗到
+                # 0 只要造 2~3 把火把/生一堆火。之前草掉到 5、4 时还在走"常备
+                # 底仓"gain 0.62，压不过 tech_up(0.72)/其他动作，草被一路消耗
+                # 不补，夜里草=0 造不出火把、ensure_light"材料不够生火、地上
+                # 也没得捡"，黑暗活活扣死（L003 第 18 死 D4 darkness）。给草
+                # 一个"见底预警"档：草 <6 时补草 gain 抬到 0.75，压过 tech_up
+                # 和一切消耗草的动作，先把草拉回安全线，别等归零再救。
+                # 但也要守住枝的底线：草 1 枝 0 时如果只补草、枝还是 0，夜里
+                # 造火把（草2+枝2）照样卡（第 10 次死亡草枝失衡的回归）。枝也
+                # 见底(<2)时先成对补枝，保证火把底线，再谈草的安全线。
+                if twigs < 2 and twigs <= grass:
+                    prod, target, label = "twigs", 2, f"枝 {twigs}/2（火把底线）"
+                else:
+                    prod, target, label = "cutgrass", 12, f"草 {grass}/6"
+                out.append(Option("gather", {"product": prod, "target": target},
+                                  0.78 if dusk else 0.75, 0.32,
+                                  f"草见底预警：先补 {label}，别让夜里造不出火"))
             elif grass < 2 or twigs < 2:
                 # 火把底线：草 2 + 枝 2 是"天黑有光"的最低门槛。以前草采满
                 # 20 才轮到枝，结果草一路采、枝始终是 0——夜里草 8 枝 0，
@@ -349,7 +377,19 @@ class Drive:
                 out.append(Option("gather", {"product": prod, "target": 2},
                                   0.74 if dusk else 0.68, 0.32,
                                   f"过夜底线：{prod} {w.count(prod)}/2（火把要草2+枝2）"))
-            # 底线够了，再补常备底仓：草没满 20 → 采草
+            # 底线够了，再补常备底仓。关键：草、枝不能"串行"补——以前
+            # `elif grass<budget` 在前，草一路采到满 40 才轮到枝，结果草 25、
+            # 枝 0（第 10 次死亡，D4 夜里）：夜里造火把要草2+枝2，枝=0 就
+            # 点不了火，ensure_light 反复"材料不够生火、地上也没得捡"，眼睁睁
+            # 死在黑暗里。必须**失衡感知**：草明显甩开枝（草≥枝×2 且枝还欠）
+            # 时优先补枝，逼草枝交替涨，别让某一样归零。
+            both_short = grass < budget_grass and twigs < budget_twigs
+            grass_dominates = twigs < budget_twigs and grass >= max(2, twigs * 2)
+            if both_short and grass_dominates:
+                # 草已经比枝多出一倍以上，先补枝，别让枝归零
+                out.append(Option("gather", {"product": "twigs", "target": budget_twigs},
+                                  0.70 if dusk else 0.66, 0.32,
+                                  f"常备底仓：草多枝少，先补枝（草 {grass} 枝 {twigs}/{budget_twigs}）"))
             elif grass < budget_grass:
                 out.append(Option("gather", {"product": "cutgrass", "target": budget_grass},
                                   0.66 if dusk else 0.62, 0.32,
@@ -397,8 +437,26 @@ class Drive:
         # 用户抓到的"碰到金矿也不挖一下"。看到就挖，收益压过普通石头。
         if w.is_day and w.gold_rocks(20.0):
             # 金矿稀有，看到就挖，优先级压过草枝/石头这些普通储备（0.47/0.31）。
-            out.append(Option("mine", {"kind": "goldnugget", "target": 8}, 0.72, 0.45,
-                              "附近有金矿，挖了（金块稀有）"))
+            # 但金矿是"为未来囤料"，不解决眼前的饿——第 8 次死亡（lived 11 天，
+            # cause=unknown 实为饥饿）：D6 饱食 28% 还在执着挖金矿（gain 固定
+            # 0.72，饥饿濒死降权 +0.167 压不住），缺镐子挖不动、反复失败，
+            # 被钉在矿区活活饿死。让金矿收益随饥饿衰减：饱食越低，挖金越不值，
+            # 让觅食/吃压过囤料。
+            # 第 22 次死亡（life2 D1 tallbird，lived 1 天）：day1 白天 hp100%
+            # 冲去挖金矿，被护巢型高脚鸟打死。金矿（rock2）在饥荒地图里常与
+            # 高脚鸟巢（tallbirdnest）同区生成，高脚鸟护巢（DEFEND_DIST=12 格）
+            # 主动追打、每下 50 血（2 秒一咬，3 口秒杀）。挖矿连挥的十几秒里
+            # 人站矿边不动，reflex 每 0.6s 才让位一次，而高脚鸟 walk=6 与人
+            # 同速、flee 拉不开距离——等 flee 跑起来血已经掉到死线。看到金矿
+            # 就冲，等于拿命换金块。金矿旁 18 格内有 tallbird 就整项跳过，
+            # 宁可这趟不挖，也别贴脸挨 50 血。
+            if not any(str(t.get("prefab")) == "tallbird"
+                       and float(t.get("dist") or 99) < 18.0
+                       for t in threats):
+                gold_gain = 0.72 * min(1.0, w.hunger / 0.60)   # 饱食≥60% 全额，越低越折
+                out.append(Option("mine", {"kind": "goldnugget", "target": 8}, gold_gain, 0.45,
+                                  "附近有金矿，挖了（金块稀有）"))
+            # else: 金矿旁有高脚鸟，跳过，留给 flee/其他目标处理
 
         # ---- 资源储备：石头。火坑 12 石、科技 4 石、墙和工具都要它 ----
         # 石头是"建家"和"科技"的硬通货。常备 1 组（20），不满才挖、满了就停。
@@ -408,6 +466,19 @@ class Drive:
         if w.is_day and w.count("rocks") < 20:
             out.append(Option("mine", {"kind": "rocks", "target": 20}, 0.45, 0.45,
                               f"常备底仓：石头 {w.count('rocks')}/20"))
+
+        # ---- 资源储备：燧石。斧头/镐子的命门 ----
+        # 燧石是"镐子"的原料（枝+燧石），镐子是"挖石头"的前提，石头是
+        # "科技机器"的原料——燧石断了，整条科技链从第一步就卡死。第 11/12 次
+        # 死亡（D1 夜里）surface 上是黑暗，但根子在白天：tech_up 反复报
+        # "没有镐子：造 pickaxe 失败（材料不足，还缺 flint x2）"，白天只顾
+        # 探图/推科技，从没主动捡过燧石。燧石是地上掉落物、靠 pickup，之前
+        # 没有任何 Option 去捡，只有饿时（food=True）的 _pickup_nearby 顺手
+        # 带一下——不饿时燧石躺在脚边也没人捡。补一个"捡燧石"的底仓项，
+        # 让它像草枝石头一样成为常备，科技链才推得动。
+        if w.is_day and w.count("flint") < 4:
+            out.append(Option("collect", {"kind": "flint", "target": 4}, 0.50, 0.40,
+                              f"常备底仓：燧石 {w.count('flint')}/4（镐子斧头都要它）"))
 
         # ---- 白天把手上的火把收起来 ----
         # 火把只烧 75 秒，白天举着纯属干烧：到黄昏就没得用了。
@@ -477,7 +548,27 @@ class Drive:
                 # 永远排不上（真机 D8 木头 0、一本未造，就是被理智40%采花+饱食
                 # 59%找吃长期压着）。0.72 让它在三围"还凑合"(理智>55%)时就推科技，
                 # 只在理智<50%(有影怪)时才先回理智。
-                out.append(Option("tech_up", {"rank": 1}, 0.72, 0.48,
+                #
+                # 但科技不能"缺料硬试"：researchlab = 1金 + 4木 + 4石，
+                #   4木 要 axe（枝+燧石），4石 要 pickaxe（枝+燧石），
+                #   所以整条链的命门是 **flint（燧石）**。燧石不足时，axe/pickaxe
+                #   都造不出，砍不了树挖不了矿，tech_up 只会反复报
+                #   "log 差 4 / rocks 差 4 / 没有镐子：pickaxe 缺料（flint 差 N）"。
+                #   真机一天 tech_up 试 20+ 次全失败（第 13~16 次死亡、以及本轮
+                #   4 个未分析死亡里的 L001/L002/L003 全都是这个空转）。修复：
+                #   tech_up 的 gain 随"原料缺口"衰减——燧石/木头/石头没就绪时，
+                #   让"备料"（collect flint / chop / mine）压过它，先把命门补上，
+                #   再回来一次推成，而不是在"试→失败→explore→再试"里空转一整天。
+                tech_gain = 0.72
+                if w.count("flint") < 2:
+                    # 燧石不够 2（一把工具的底线），斧头/镐子都造不出，科技必卡。
+                    # gain 直接腰斩以下，让 collect flint（0.50）压过去。
+                    tech_gain = 0.30
+                elif w.count("log") < 4 or w.count("rocks") < 4:
+                    # 燧石够了、但木头/石头还没囤到 researchlab 的 4+4，
+                    # 稍微降权让 chop/mine 先跑，别急着空试。
+                    tech_gain = 0.55
+                out.append(Option("tech_up", {"rank": 1}, tech_gain, 0.48,
                                   "还没有科技机器：背包、箱子、二本全挂在它后面"))
             elif self.tech_rank == 1:
                 # 二本（researchlab2 = 4板2砖2晶体管 = 16木12石4金，晶体管是配方
@@ -529,6 +620,24 @@ class Drive:
                     o.cost += 1.5 + 1.5 * pd   # 低血时冒险代价陡增
                 elif o.skill == "cook_and_eat":
                     o.gain += 0.35 * pd        # 吃熟食能回血，血越空越要吃
+            # 低血时"采集不回血的杂料"也要降权：第 6 次死亡（combat/hound，
+            # D5）就是 hp 只剩 33% 还去挖绿蘑菇（理智 50% 触发的 gather），
+            # 猎犬贴脸两口带走。绿蘑菇是回理智的、花瓣是造花环的，都不回血，
+            # 血快没了还低头挖这些，是把命押在"猎犬不出现"上。采能回血的东西
+            # （blue_cap 生吃 +20 血）不降权，其余采集一律压低。
+            heal_food = set(strategy.health_food())
+            for o in out:
+                if o.skill == "gather":
+                    prod = (o.args or {}).get("product")
+                    if prod not in heal_food:
+                        o.cost += 0.8 + 1.0 * pd
+            # 背包里若有能回血的食物，血越低越要先吃——策略知识库里蓝蘑菇
+            # （生吃 +20 血）、熟肉（+3 血）都记了，这里直接查，不硬编码。
+            for f in strategy.health_food():
+                if w.count(f) > 0:
+                    out.append(Option("cook_and_eat", {"keep": 0}, 0.60 + 0.40 * pd, 0.15,
+                                      f"血 {w.hp:.0%}，吃 {f} 回血"))
+                    break
 
         # 饥饿濒死时，挖矿/砍树这类"为未来囤料"的动作要显著降权——它们不
         # 解决眼前的饿，却把角色钉在矿边/树边挨饿、被护巢怪（tallbird）贴脸。
@@ -551,7 +660,13 @@ class Drive:
         except Exception:  # noqa: BLE001
             return []
         out: list[str] = []
-        for name in knowledge.craftable(w.counts, limit=12):
+        # 候选来源：优先游戏实测的"现在能造"清单（mod 对每个配方调了
+        # builder:CanBuild，科技 + 材料 + DLC 都判准了，草帽/陷阱/长矛这些
+        # 都能进来）；旧 state.json 没有 recipes 字段时退回离线 JSON——
+        # 而离线 JSON 之前 limit=12 按源码顺序取前 12 个就停，草帽排在
+        # 几百名开外永远轮不到，现在 craftable() 已改为全量返回。
+        candidates = w.buildable() if w.recipes else knowledge.craftable(w.counts)
+        for name in candidates:
             if name in ("torch", "campfire", "axe", "pickaxe"):
                 continue   # 这些是保命的，不能拿来做实验
             ing = knowledge.ingredients(name)

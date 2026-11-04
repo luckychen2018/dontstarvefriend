@@ -272,6 +272,11 @@ def gather(ctx: Ctx, product: str = "cutgrass", target: int = 6,
     """
     w = ctx.refresh()
     if w and w.count(product) >= target:
+        # "已够"秒返回这条路径以前不 reflex：花瓣采够 6 朵后 gather 每次
+        # 都秒返回 True，kernel 下一轮又因理智还低再产出 gather(petals)，
+        # 形成"采→已够→再采"的每秒一轮空转，期间 threat（hound）贴脸
+        # 也没人让位（第 9 次死亡 combat/hound，D10 采花被咬死）。补上让位。
+        ctx.reflex(w)
         return True, f"{product} 已够（{w.count(product)}）"
 
     # 最多 4 轮。找不到时不再"原地放大半径"（那是旧毛病：半径 61 内没有
@@ -282,6 +287,7 @@ def gather(ctx: Ctx, product: str = "cutgrass", target: int = 6,
         if not w:
             return False, "读不到状态"
         if w.count(product) >= target:
+            ctx.reflex(w)
             return True, f"{product} 已够（{w.count(product)}）"
         if w.is_full:
             ctx.say(ctx.persona.line("bag_full"))
@@ -622,8 +628,15 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
         w = ctx.refresh()
         if not w:
             return False, "读不到状态"
-        if w.is_night and not w.fire() and w.equipped != "torch":
-            return False, "天黑了，不能继续乱走"
+        if w.is_night and not w.fire():
+            if w.equipped != "torch":
+                return False, "天黑了，不能继续乱走"
+            # 火把是消耗品，只烧 75 秒。举着火把乱走时烧完了不会报警，
+            # equipped 字段还停在 "torch"（残渣），人就继续摸黑走、黑暗扣血
+            # 致死（第 5 次死亡，D4 夜里举火把 explore 找吃的，火把烧尽）。
+            # 燃料剩不到三成就别再赶路了：停下来让上层重新 ensure_light。
+            if w.hand_fuel is not None and w.hand_fuel < 0.30:
+                return False, "火把快烧尽了，先停下来续光"
         # 主动看海：mod 采到了周围地形，海在哪个方向是算出来的，不是撞出来的。
         # 周围 8 格内有海 → 直接贴海岸绕，切线方向 = 海中心方向 - 90°（逆时针、
         # 海在右侧）。这取代了旧版"撞到海才沿海绕"——提前看到海岸线就不会
@@ -798,6 +811,34 @@ def _pickup_nearby(ctx: Ctx, limit: int = 3, food: bool = True) -> None:
             picked += 1
 
 
+@skill
+def collect(ctx: Ctx, kind: str = "flint", target: int = 4) -> tuple[bool, str]:
+    """捡地上的掉落物（flint/rocks/goldnugget 等）到 target 个。
+
+    flint（燧石）是镐子/斧头的命门，而它只能靠 pickup——不是植物、不能
+    gather。之前整个 drive 没有一条 Option 主动捡它，只有饿时 _pickup_nearby
+    顺手带一下，结果白天不饿时燧石躺在脚边也没人捡，镐子造不出来、科技链
+    卡死（第 11/12 次死亡的深层根因）。专门一条技能，找不到就挪几步再捡——
+    燧石在岩石区是成片掉的，走几步大概率踩到。
+    """
+    for _ in range(6):
+        w = ctx.refresh()
+        if not w:
+            return False, "读不到状态"
+        if w.count(kind) >= target:
+            ctx.reflex(w)
+            return True, f"{kind} 已够（{w.count(kind)}）"
+        got = _pickup_kind(ctx, kind, max_dist=16.0, budget=4)
+        if w.count(kind) >= target:
+            return True, f"捡够 {kind}×{w.count(kind)}"
+        # 这一片没有 → 挪一段再捡（岩石区燧石成片掉，走走就能碰到）
+        ok2, _ = ctx.goto(w.pos[0] + 8.0, w.pos[1] + 8.0, timeout=8.0)
+        if not ok2:
+            break
+    w = ctx.refresh()
+    return False, f"没捡够 {kind}（{w.count(kind) if w else 0}/{target}）"
+
+
 def _pickup_kind(ctx: Ctx, kind: str, max_dist: float = 12.0, budget: int = 10) -> int:
     """把地上的 kind 掉落物捡进背包，捡到这一片没有/预算用完为止。
 
@@ -854,6 +895,9 @@ def mine(ctx: Ctx, kind: str = "rocks", target: int = 4,
     """
     w = ctx.refresh()
     if w and w.count(kind) >= target:
+        # 与 gather 同款：挖矿"已够"秒返回路径以前不 reflex，空转期间
+        # 威胁贴脸没人让位。补上。
+        ctx.reflex(w)
         return True, f"{kind} 已够（{w.count(kind)}）"
     if _torch_conflict(w):
         return False, f"{_torch_conflict(w)}，先不挖矿"
@@ -1241,6 +1285,33 @@ def ensure_light(ctx: Ctx) -> tuple[bool, str]:
 
     if got:
         return False, f"摸黑捡了 {got} 样材料，但还是凑不出火把"
+
+    # 脚下没有材料可捡：原地空转必死。摸黑挪一段换地方捡——黑暗扣血是
+    # 按秒算的，走 6~10 格十几秒掉的血，比原地站一整夜掉的血少得多；
+    # 而且草、树枝是连续分布的，走几步大概率能踩到可捡的东西。
+    # 这是第 11/12/13 次死亡（D1 夜里材料不够、ensure_light 原地空转、
+    # 黑暗活活扣死）逼出来的最后一张牌：就算要摸黑，也得动起来。
+    dark_got = 0
+    for _ in range(3):
+        ok2, _ = ctx.goto(w.pos[0] + 9.0, w.pos[1] + 9.0, timeout=6.0)
+        if not ok2:
+            break
+        for kind, want in (("cutgrass", 2), ("twigs", 2)):
+            while w.count(kind) < want:
+                p, _ = ctx.act("pickup", kind=kind, radius=16.0, wait=1.2)
+                if not p:
+                    break
+                dark_got += 1
+                w = ctx.refresh(force=True) or w
+        if w.count("cutgrass") >= 2 and w.count("twigs") >= 2:
+            ok, _ = ctx.act("craft", name="torch")
+            if ok:
+                ctx.act("equip", name="torch")
+                ctx.say("摸黑挪了挪，翻出点材料。")
+                ctx.memory.event("light", "摸黑换地方做了火把", w.day)
+                return True, "摸黑挪地方捡到材料，火把点上了"
+    if dark_got:
+        return False, f"摸黑挪了地方捡 {dark_got} 样，还是凑不出火把"
     return False, "材料不够生火（需草×2+枝×2 或 草×3+木×2），地上也没得捡"
 
 

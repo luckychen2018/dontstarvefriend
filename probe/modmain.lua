@@ -478,6 +478,54 @@ local function sample_sea(px, pz, radius)
 end
 
 
+-- 核心配方清单：AI 关心的"可造物"，不是游戏全部配方（那有几百个，每 2 秒
+-- 全查一遍没必要）。每次采样对这些调 CanBuild，把"能造 / 未解锁 / 缺什么料"
+-- 写进 state.json，让上层第一次能**真实知道"现在能造什么"**——而不是靠
+-- Python 侧离线 JSON + limit 截断去猜。
+--
+-- 这是读状态，不是替引擎判定：能不能造由 builder:CanBuild 说了算，
+-- 缺料明细由 inventory:Has 说了算，我一行都不替引擎做决定。
+local WATCHED_RECIPES = {
+    "torch", "campfire", "firepit", "axe", "pickaxe", "hammer", "trap",
+    "flowerhat", "strawhat", "backpack", "spear", "armor_grass", "armor_wood",
+    "researchlab", "researchlab2", "cookpot", "icebox", "treasurechest",
+    "slow_farmplot", "fast_farmplot", "rope", "boards", "cutstone", "transistor",
+    "tent", "pighouse", "birdcage", "dryingrack", "razor", "heatrock",
+}
+
+-- 单个配方的可造状态：{ name, ok } 或 { name, ok=false, locked } 或
+-- { name, ok=false, need={...} }。GetRecipe 返回 nil = 这个 DLC 没有它，
+-- 直接跳过，别把"海难配方"当成"原版缺料"。
+local function recipe_status(builder, name)
+    local recipe = safe(function() return G.GetRecipe(name) end, nil)
+    if recipe == nil then return nil end
+    if safe(function() return builder:CanBuild(name) end, false) then
+        return { name = name, ok = true }
+    end
+    local out = { name = name, ok = false }
+    if not safe(function() return builder:KnowsRecipe(name) end, true) then
+        out.locked = true
+        return out
+    end
+    -- 没解锁就不查缺料；解锁了还造不出，就是材料不够，列出缺什么。
+    local inv = safe(function()
+        return builder.inst ~= nil and builder.inst.components.inventory or nil
+    end, nil)
+    if inv ~= nil then
+        local need = {}
+        for _, ing in pairs(recipe.ingredients or {}) do
+            local amt = math.max(1, math.ceil(ing.amount * (builder.ingredientmod or 1)))
+            local has = safe(function() return inv:Has(ing.type, amt, true) end, false)
+            if not has then
+                table.insert(need, string.format("%s x%d", tostring(ing.type), amt))
+            end
+        end
+        if #need > 0 then out.need = need end
+    end
+    return out
+end
+
+
 local function sample_state()
     if player == nil or not player:IsValid() then return nil end
 
@@ -516,6 +564,12 @@ local function sample_state()
 
     local bag = {}
     local counts = {}
+    -- 食物属性：prefab -> {health, hunger, sanity, type}。
+    -- 之前背包只有名字和数量，上层在"决定吃之前"根本不知道这口吃下去
+    -- 是 +20 血还是 -20 血（红蘑菇生吃 -20、蓝蘑菇 +20，都在吃下去那一刻
+    -- 才在 do_eat 的返回消息里报一个数字）。这里把 edible 组件的基础值
+    -- 直接采上来，同一 prefab 只记一次，开销可忽略。
+    local food_stats = {}
     if inv ~= nil then
         safe(function()
             local slots = inv:GetItems(function() return true end)
@@ -534,6 +588,20 @@ local function sample_state()
                             return tonumber(v) or 1
                         end, 1) or 1
                         counts[it.prefab] = (counts[it.prefab] or 0) + n
+                        if food_stats[it.prefab] == nil then
+                            safe(function()
+                                local ed = it.components.edible
+                                if ed ~= nil then
+                                    food_stats[it.prefab] = {
+                                        health = ed.healthvalue or 0,
+                                        hunger = ed.hungervalue or 0,
+                                        sanity = ed.sanityvalue or 0,
+                                        ftype = ed.foodtype or "GENERIC",
+                                    }
+                                end
+                                return true
+                            end, nil)
+                        end
                     end
                 end
             end
@@ -566,6 +634,14 @@ local function sample_state()
         end
         return table.concat(out, ",")
     end)()))
+    table.insert(parts, string.format(',"food_stats":{%s}', (function()
+        local out = {}
+        for k, v in pairs(food_stats) do
+            table.insert(out, string.format('"%s":{"health":%s,"hunger":%s,"sanity":%s,"type":%s}',
+                esc(k), num(v.health, 1), num(v.hunger, 1), num(v.sanity, 1), str(v.ftype)))
+        end
+        return table.concat(out, ",")
+    end)()))
     table.insert(parts, "},")
 
     table.insert(parts, '"world":{')
@@ -583,6 +659,32 @@ local function sample_state()
         '"ground":{"sea":[%s]},',
         (sea ~= nil and #sea > 0) and table.concat(sea, ",") or ""
     ))
+
+    -- 核心配方可造状态：上层第一次能真实知道"现在能造什么"，而不是靠
+    -- 离线 JSON + limit 截断猜。每个配方给出 ok（能造）/ locked（科技没解锁）
+    -- / need（缺哪些料）。全读 builder 组件，不碰任何写操作。
+    local builder = safe(function() return player.components.builder end, nil)
+    if builder ~= nil then
+        local rec_parts = {}
+        for _, rname in ipairs(WATCHED_RECIPES) do
+            local st = recipe_status(builder, rname)
+            if st ~= nil then
+                local extra = {}
+                if st.locked then table.insert(extra, '"locked":true') end
+                if st.need ~= nil and #st.need > 0 then
+                    local needstr = {}
+                    for _, s in ipairs(st.need) do
+                        needstr[#needstr + 1] = str(s)
+                    end
+                    table.insert(extra, '"need":[' .. table.concat(needstr, ",") .. ']')
+                end
+                rec_parts[#rec_parts + 1] = string.format('{"name":%s,"ok":%s%s}',
+                    str(st.name), st.ok and "true" or "false",
+                    (#extra > 0 and ("," .. table.concat(extra, ",")) or ""))
+            end
+        end
+        table.insert(parts, string.format('"recipes":[%s],', table.concat(rec_parts, ",")))
+    end
 
     local ents = collect_entities(px, pz)
     local ent_parts = {}

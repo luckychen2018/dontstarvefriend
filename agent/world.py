@@ -18,6 +18,11 @@ FOOD_WORDS = (
     "berries", "berry", "carrot", "corn", "pumpkin", "potato", "dragonfruit",
     "mushroom", "egg", "honey", "meat", "morsel", "drumstick", "fish",
     "seeds", "koalefant", "fruit", "veg", "cooked",
+    # 沙漠生态的主食：仙人掌（DLC prefab `cactus`，采了掉 `cactus_meat` /
+    # `cactus_flower`）。edible 组件 +8 血 +5 理智 VEGGIE。缺这两个词，
+    # 整片沙漠地图的食物源被 food_total/_visible_food 全部忽略，角色在
+    # 仙人掌丛里活活饿死（L003 第1/2死、以及本轮 D3 活体角色的死循环）。
+    "cactus",
 )
 
 JUNK = {"poop", "guano", "rot", "spoiled_food", "ash"}
@@ -34,6 +39,14 @@ class World:
         self.info = self.raw.get("world") or {}
         self.entities = self.raw.get("entities") or []
         self.ground = self.raw.get("ground") or {}
+        # 食物属性：prefab -> {health, hunger, sanity, type}。由 mod 从
+        # edible 组件直接采上来，是"这一口吃下去加/掉多少"的真实数值，
+        # 取代之前靠名字猜的 FOOD_WORDS 判定。
+        self.food_stats = self.player.get("food_stats") or {}
+        # 核心配方可造状态：[{name, ok, locked?, need?}]。由 mod 对每个
+        # 配方调 builder:CanBuild / KnowsRecipe 得到，是"现在能造什么"的
+        # 真实清单，取代离线 JSON + limit 截断的猜测。
+        self.recipes = self.raw.get("recipes") or []
 
     def __bool__(self) -> bool:
         return bool(self.player)
@@ -179,6 +192,65 @@ class World:
         c = self.counts
         return sum(n for name, n in c.items()
                    if name not in JUNK and any(w in name for w in FOOD_WORDS))
+
+    def food_effect(self, prefab: str) -> dict | None:
+        """这件食物的真实效果 {health, hunger, sanity, type}。
+
+        数据来自 mod 采上来的 edible 组件（真实数值），不是靠名字猜。
+        老版本 state.json 没有 food_stats 字段时返回 None——调用方应退回
+        strategy.FOODS 的静态表，而不是据此判"这不能吃"。
+        """
+        return self.food_stats.get(prefab)
+
+    def harmful_food(self) -> set[str]:
+        """背包里"吃了会掉血 / 掉大量理智"的食物名。
+
+        吃之前就该看到，别等吃下去血掉了才在日志里发现。阈值和 strategy
+        的 is_harmful_food 一致：health < 0 或 sanity < -10。
+        """
+        out: set[str] = set()
+        for name, st in self.food_stats.items():
+            try:
+                if float(st.get("health") or 0) < 0 or float(st.get("sanity") or 0) < -10:
+                    out.add(str(name))
+            except (TypeError, ValueError):
+                continue
+        return out
+
+    # ---------- 可造物（mod 实测，取代离线 JSON 猜测） ----------
+
+    def _recipe(self, name: str) -> dict | None:
+        for r in self.recipes:
+            if r.get("name") == name:
+                return r
+        return None
+
+    def can_build(self, name: str) -> bool:
+        """游戏实测：这个配方现在能不能造（材料 + 科技 + 解锁都满足）。
+
+        老 state.json 没有 recipes 字段时返回 False——调用方要据此退回
+        离线判断，而不是把它当成"配方不存在"。
+        """
+        r = self._recipe(name)
+        return bool(r and r.get("ok"))
+
+    def buildable(self) -> list[str]:
+        """游戏实测：现在能造的配方名列表。
+
+        这是"能看到草帽 / 陷阱 / 长矛"的关键——不是离线 JSON 里前 12 个，
+        而是游戏按当前材料 + 科技逐条算出来的真实清单。
+        """
+        return [str(r["name"]) for r in self.recipes if r.get("ok")]
+
+    def recipe_need(self, name: str) -> list[str]:
+        """造不出时缺什么料（游戏实测），如 ["log x4", "rocks x4"]。"""
+        r = self._recipe(name)
+        return list(r.get("need") or []) if r else []
+
+    def recipe_locked(self, name: str) -> bool:
+        """是不是科技还没解锁（而非缺料）。"""
+        r = self._recipe(name)
+        return bool(r and r.get("locked"))
 
     # ---------- 空间 ----------
 

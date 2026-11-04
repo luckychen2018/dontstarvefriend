@@ -193,9 +193,19 @@ class LLMBrain:
             lines.append("脚边有火。")
         # 把"现在能造什么"直接算出来喂给它。让模型自己比对背包和配方
         # 是纯浪费 token，而且它经常算错。
-        can_make = knowledge.craftable(w.counts or {})
+        # 优先用游戏实测的可造清单（mod 对每个配方调了 builder:CanBuild，
+        # 科技 + 材料 + DLC 都判准了）；老 state.json 没有这字段时退回离线。
+        can_make = w.buildable()
         if can_make:
             lines.append(f"现在能做：{'、'.join(can_make)}")
+        elif not w.recipes:
+            can_make = knowledge.craftable(w.counts or {})
+            if can_make:
+                lines.append(f"现在能做：{'、'.join(can_make)}")
+        # 有害食物：吃下去掉血 / 掉大量理智的，提前点名，别等吃了才后悔。
+        harmful = w.harmful_food()
+        if harmful:
+            lines.append(f"⚠ 背包里的有害食物（吃了掉血/掉理智）：{'、'.join(sorted(harmful))}")
         lines.append(f"附近：{_fmt_near(w)}")
         if self.recent:
             lines.append("[最近几轮]")

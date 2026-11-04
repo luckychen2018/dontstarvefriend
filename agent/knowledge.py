@@ -86,12 +86,17 @@ def recipe(name: str, dlc_name: str | None = None) -> dict[str, Any] | None:
     return next((r for r in load(dlc_name)["recipes"] if r["name"] == name), None)
 
 
-def craftable(counts: dict[str, int], limit: int = 6,
+def craftable(counts: dict[str, int], limit: int | None = None,
               dlc_name: str | None = None) -> list[str]:
     """背包里材料够、且没有科技门槛的配方。
 
     只算 TECH.NONE：把"火坑"列出来会误导模型以为现在就能造，
     实际还要科学机器。宁可少列，不要列假的。
+
+    limit 默认 None = 返回全部。之前默认按 JSON 原始顺序取前 N 个就 break，
+    而 base.json 里配方顺序是源码加载顺序、没有意义——草帽（flowerhat）
+    排在第几百名，永远轮不到，于是"捡了一堆花瓣却不知道能造草帽"。
+    现在按名字排序、默认全量返回，由调用方自己决定取几个、造哪个。
     """
     out: list[str] = []
     for r in load(dlc_name)["recipes"]:
@@ -100,8 +105,9 @@ def craftable(counts: dict[str, int], limit: int = 6,
             continue
         if all(counts.get(k, 0) >= v for k, v in ing.items()):
             out.append(r["name"])
-            if len(out) >= limit:
-                break
+    out.sort()
+    if limit is not None:
+        out = out[:limit]
     return out
 
 
