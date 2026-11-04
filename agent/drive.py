@@ -252,7 +252,7 @@ class Drive:
                     # explore 到 0，全程没触发一次采集）。濒死改走 gather 兜底：
                     # gather 技能内部会用 map.find 导航到已探明的最近食物点，
                     # 而不是靠运气乱走。
-                    if w.hunger < 0.20:
+                    if w.hunger < 0.30:
                         # 第 7 次死亡（D4 饥饿→猎犬补刀）：濒死时把 berries
                         # 当唯一兜底是错的——浆果是可再生周期长的资源，这世
                         # 早期已把地图上有限的浆果丛采秃，濒死时 map.find 找不到、
