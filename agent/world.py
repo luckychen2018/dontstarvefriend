@@ -308,7 +308,19 @@ class World:
         # frog（青蛙）同理：没 hostile 标签，但会主动跳咬靠近的玩家，
         # 蛙雨时成群出现，不识别就是站着被一群青蛙磨死（第 32 次死亡
         # L001 D2，hp 100%→73%→0，snap cause=frog，全程 threat=false）。
-        AGGRESSIVE = {"tallbird", "frog"}
+        # 领地型/主动型：引擎没打 hostile 标签，但会主动咬靠近的人。
+        # 真机一个个补出来的：
+        #   tallbird（高脚鸟，护巢 DEFEND_DIST=12 格，每下 50 血）
+        #   frog（青蛙，主动跳咬，第 3 世 D3 被围）
+        #   merm（鱼人，沼泽巡逻，第 2 世 D3 hp38%→18%→0 就是它）
+        # 其余是同类"看着温顺其实会主动开打"的：海象、杀人蜂、发条三兄弟、
+        # 蝙蝠、蚊子、浣熊、坎普斯。宁可多躲一次，别拿命试。
+        AGGRESSIVE = {
+            "tallbird", "frog", "merm", "walrus", "killerbee",
+            "bishop", "knight", "rook", "bat", "batwing",
+            "mosquito", "catcoon", "krampus", "spider_warrior",
+            "spiderqueen", "mermhouse",
+        }
 
         out = []
         for e in self.entities:

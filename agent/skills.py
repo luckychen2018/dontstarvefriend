@@ -998,10 +998,30 @@ _KEEP_ALWAYS = {
 }
 # 可以丢的"占位物"，按"越靠前越该丢"排。petals/pinecone/红蘑菇都是
 # 顺手捡的边角料，凑不成任何有用的配方（花环要 12 片、种树只要 2 个）。
+# torch 也在里面：火把**不堆叠**，一把占一格，囤 3 把等于白吃 3 格背包
+# （真机第 2 世包 15/15 里就有 torch×3）。但要留一把照明，见下面的特殊判断。
 _DROPPABLE = (
     "petals", "pinecone", "red_cap", "rot", "spoiled_food",
-    "monster_meat", "seeds", "carrot_seeds",
+    "monster_meat", "seeds", "carrot_seeds", "torch",
 )
+
+
+@skill
+def unequip(ctx: Ctx) -> tuple[bool, str]:
+    """把手上的东西收回背包。
+
+    drive 一直在发 `Option("unequip", ...)`（天亮了把火把收起来，别白烧 75 秒
+    耐久），但 skills 里从来没有这个函数——日志里满是
+    `!! 未知技能 unequip`，白亮三次之后被 _guard 判"连续没有进展"换方向，
+    每过一个白天就浪费一轮决策。
+    """
+    w = ctx.refresh()
+    if w is not None and w.equipped is None:
+        return True, "手上本来就是空的"
+    ok, detail = ctx.act("unequip", wait=1.0)
+    if ok:
+        return True, "收进背包了"
+    return False, f"收不起来（{detail}）"
 
 
 @skill
@@ -1024,6 +1044,9 @@ def drop_junk(ctx: Ctx, keep_petals: int = 12) -> tuple[bool, str]:
             continue
         # 花瓣凑够能造花环（回理智），没凑够就是纯占位
         if name == "petals" and n >= keep_petals:
+            continue
+        # 火把留一把照明就够（手里那根不算在 count 里，所以丢背包里的多出来的）
+        if name == "torch" and n <= 1:
             continue
         ok, detail = ctx.act("drop", name=name, wait=1.0)
         if ok:
@@ -1440,7 +1463,11 @@ def ensure_light(ctx: Ctx) -> tuple[bool, str]:
                 return True, "换上备用火把"
             # 备用也是残渣，无效换，落回下面造新火把/生营火。
 
-    if w.count("cutgrass") >= 2 and w.count("twigs") >= 2:
+    # 火把不堆叠，一把占一格。囤到 3 把就是白白吃掉 3 格背包——真机第 2 世
+    # 包里 twigs/cutgrass/axe/seeds/petals/red_cap/log/pinecone/flint + torch×3，
+    # 15 格塞满后石头金块全捡不进来。留两把（手里一把、备用一把）足够。
+    if (w.count("cutgrass") >= 2 and w.count("twigs") >= 2
+            and w.count("torch") < 2):
         ok, _ = ctx.act("craft", name="torch")
         if ok:
             ctx.memory.event("light", "造了火把", w.day)

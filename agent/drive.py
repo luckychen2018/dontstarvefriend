@@ -498,15 +498,22 @@ class Drive:
         # 建筑与烹饪整条链都是死的。资源不是状态，是"以后能做的事"的原料。
         # 只白天砍：黄昏/夜里手上要么举火把、要么在火堆旁，换斧头会丢光，
         # 用户抓到过"举着火把砍树"——就是这里放开了 dusk。
-        if (w.is_day and w.count("log") < 8
+        # 木头目标：科技没起来时"够一本"就够了——researchlab 只要 4 木，
+        # 砍到 8 等于在同一片林子里多耗一倍时间，而这些时间本该用来找矿。
+        # 一本立住（tech_rank>=1）之后再按 8 囤（火坑 2 + 营火 2 + 后续建筑）。
+        log_target = 4 if self.tech_rank == 0 else 8
+        if (w.is_day and w.count("log") < log_target
                 and (w.count("axe") > 0 or w.equipped == "axe")):
             # 木头是一本/火坑/营火的硬材料。gain 抬到压过"常备底仓采草"——
             # 否则 AI 在 D0 死磕采草到 40，科技链（砍树→造一本）永远排不上
             # （真机：D0 17 次 gather 采草，chop 一次没轮到，一本缺 log×4）。
             # cost 也从 0.45 降到 0.30：光抬 gain 不够——score=gain/(1+cost)，
             # 0.68/1.45=0.47 还是输给采草的 0.66/1.32=0.50，有斧头也不砍树。
-            out.append(Option("chop", {"target": 8}, 0.68 if w.count("log") < 4 else 0.50,
-                              0.30, f"木头 {w.count('log')} 个，砍点备着（一本4+火坑2+营火2）"))
+            out.append(Option("chop", {"target": log_target},
+                              0.68 if w.count("log") < 4 else 0.50,
+                              0.30,
+                              f"木头 {w.count('log')}/{log_target}"
+                              + ("（一本要 4）" if self.tech_rank == 0 else "（火坑2+营火2）")))
 
         # ---- 金矿：稀有资源，看到就挖 ----
         # 金块是科技链硬通货（一本 1 金、冰箱 2 金），金矿（rock2）比普通
@@ -567,7 +574,10 @@ class Drive:
         # 硬材料，优先级不该低于"多囤几根草"。真机上 D0 采草 17 次、mine 一次
         # 没轮到，一本缺 rocks×4，就是这里 gain 太低被采草压死。
         # mine 技能内部会先造镐子（枝+燧石），没燧石就失败降权，回到捡燧石。
-        if w.is_day and w.count("rocks") < 20:
+        # 石头目标同理：一本只要 4 石，挖到 20 是在同一片矿区多耗五倍时间。
+        # 一本立住之后才按 20 囤（火坑 12 + 二本砖 6）。
+        rocks_target = 4 if self.tech_rank == 0 else 20
+        if w.is_day and w.count("rocks") < rocks_target:
             # cost 0.45→0.30：光抬 gain 不够，0.68/1.45=0.47 还是输给
             # 采草的 0.66/1.32=0.50，有镐子也不挖石头、一本永远缺 rocks×4。
             #
@@ -579,8 +589,9 @@ class Drive:
             #   和 collect flint。判定用"手边/背包有没有镐子"，而不是猜。
             has_pick = w.count("pickaxe") > 0 or w.equipped == "pickaxe"
             mine_gain = 0.68 if has_pick else 0.25
-            out.append(Option("mine", {"kind": "rocks", "target": 20}, mine_gain, 0.30,
-                              f"常备底仓：石头 {w.count('rocks')}/20"
+            out.append(Option("mine", {"kind": "rocks", "target": rocks_target}, mine_gain, 0.30,
+                              f"石头 {w.count('rocks')}/{rocks_target}"
+                              + ("（一本要 4）" if self.tech_rank == 0 else "（火坑12+二本砖6）")
                               + ("" if has_pick else "（还没镐子，先找燧石）")))
 
         # ---- 资源储备：燧石。斧头/镐子的命门 ----
