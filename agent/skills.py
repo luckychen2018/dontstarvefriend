@@ -816,8 +816,16 @@ def _route_replan(ctx: Ctx, w: World, fog: Fog) -> bool:
     #   时针，自己给自己来回瞎走」就是这里没传，规划器每次重规划都可能
     #   挑到另一侧更近的前沿，走出来的轨迹旋向翻转 14 次 / 59 段。
     #   没发现海时（还没定旋向）传 None，让内陆远征自由推进。
-    turn_side = (ctx.coast_side if getattr(ctx, "coast_side_locked", False)
-                 else None)
+    # ★★ GATHER 阶段旋向还没定（coast_side_locked=False），此前传 None，
+    #   规划器在 U 型迷雾边的两条臂之间来回挑——真机 00:41 出生在沼泽、
+    #   补货补不满，fog 航点绕着湾边下了东臂又折回西臂。给这一阶段也锁
+    #   一个确定性的绕行方向（-1，与巡线默认一致），同一世内不再变。
+    if getattr(ctx, "coast_side_locked", False):
+        turn_side = ctx.coast_side
+    elif _mode.MODE.phase == "gather":
+        turn_side = -1
+    else:
+        turn_side = None
     route = fog.plan_route(px, pz, bearing=ctx.sweep_bearing,
                            turn_side=turn_side)
     ctx._route_plan_at = time.time()

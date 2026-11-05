@@ -93,6 +93,20 @@ MIN_LAP = 420               # 走够这么远才允许判"绕完一圈"
 MIN_SWEEP = math.radians(340)  # 还要真的转满一圈，不能只靠"路过起点"
 LAP_TOL = 42                # 回到起点的容差
 
+# ★ 贴水退让的方向阶梯：第一轮走陆地扇区中心（切角平分线），一轮退不
+# 出去（blocked ≥2）就 ±30°、∓30°、±60°… 换着角度侧移，绕开挡路的障碍。
+# 真机 00:41 楔形尖角上轮轮失败、方向在 243°↔207° 之间永久振荡，就是
+# "每轮都重新算同一个会失败的方向"造成的。
+SHORE_RETRY_STEP = math.radians(30)
+SHORE_RETRY_MAX = 3         # 偏移倍数封顶（±90° 为止）
+# ★ GATHER 空转出口：出生点是沼泽这类贫瘠地形时，核心物资根本补不满，
+# 干等 50 轮超时（约 8 分钟）期间 fog 航点在内陆和 U 型湾边来回折返——
+# 用户 00:41 看到的正是这个。连续这么多个 tick 背包总量一点没涨，就认定
+# "这一带收不着了"，提前进 APPROACH，路上顺手补（用户原话：路上顺手把
+# 资源补足上限）。
+GATHER_IDLE_TICKS = 12
+GATHER_IDLE_MIN = 18        # 至少先给补货这么多个 tick 的机会
+
 
 def _ang_diff(a: float, b: float) -> float:
     return abs((a - b + math.pi) % (2 * math.pi) - math.pi)
@@ -192,6 +206,11 @@ class Mode:
         # 贴到水皮时锁定"朝内陆"连走几段，别每段都在 2/4 档之间抖。
         self.shore_legs = 0
         self.shore_dir: float | None = None
+        # 贴水退让连续失败的轮数：决定下一轮往切角平分线哪边侧移多少。
+        self.shore_tries = 0
+        # GATHER 空转计数：连续这么久背包总量没涨就提前出门找岸。
+        self.gather_idle = 0
+        self.gather_inv: int | None = None
 
     # ------------------------------------------------------------ 形态推进
     def update(self, w) -> None:
@@ -228,6 +247,10 @@ class Mode:
                         # 指向海的错误方向，恢复时一律清零重新判。
                         self.cape_legs = 0
                         self.cape_dir = None
+                        # 贴水退让同理：方向绑定旧位置，恢复时清掉。
+                        self.shore_legs = 0
+                        self.shore_dir = None
+                        self.shore_tries = 0
                         self.sweep = math.radians(float(d.get("sweep_deg") or 0))
                         self.start = (tuple(d["start"])
                                       if d.get("start") else None)
@@ -262,7 +285,27 @@ class Mode:
 
         if self.phase == "gather":
             self.gather_ticks += 1
-            if self.stocked(w) or self.gather_ticks >= GATHER_MAX_TICKS:
+            # ★ 空转出口：背包核心物资总量连续 12 个 tick 一点没涨 = 这
+            # 一带（多半是沼泽/沙滩）收不着东西。与其干等 50 轮超时、让
+            # fog 航点在内陆来回折返，不如现在就去找岸开巡，路上顺手补。
+            try:
+                inv = sum(w.count(p) for p in CORE_GOALS)
+            except Exception:  # noqa: BLE001
+                inv = None
+            if inv is None:
+                self.gather_idle = 0
+            elif self.gather_inv is not None and inv > self.gather_inv:
+                self.gather_idle = 0        # 收到东西了，重新计时
+            elif self.gather_inv is not None and inv < self.gather_inv:
+                self.gather_idle = 0        # 消耗/丢失不算空转，也别惩罚
+            else:
+                self.gather_idle += 1
+            if inv is not None:
+                self.gather_inv = inv
+            if (self.stocked(w)
+                    or self.gather_ticks >= GATHER_MAX_TICKS
+                    or (self.gather_ticks >= GATHER_IDLE_MIN
+                        and self.gather_idle >= GATHER_IDLE_TICKS)):
                 self.phase = "approach"
         elif self.phase == "approach":
             if cn is not None and cn[1] <= self.target_dist() + COAST_TOL:
@@ -310,6 +353,8 @@ class Mode:
         # 走通了说明已经离开尖角，不用硬凑满 6 段
         if self.cape_legs > 0:
             self.cape_legs = min(self.cape_legs, 1)
+        # 走通了 = 退让方向没被挡，侧移阶梯从头计
+        self.shore_tries = 0
 
     def note_blocked(self) -> None:
         self.blocked_legs = min(6, self.blocked_legs + 1)
@@ -396,14 +441,36 @@ class Mode:
             return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
 
         # ★ 贴到水皮（<=4 格）不是"稍微偏一点"能解决的：射线读数在
-        # 2/4 档之间抖，每段修一次就变成来回摆。锁定内陆方向连走 3 段
+        # 2/4 档之间抖，每段修一次就变成来回摆。锁定退让方向连走 3 段
         # 一口气退开，再回正常巡线。旋向锁不变。
+        #
+        # ★★ 退让方向必须用「陆地扇区中心」（_land_center），绝不能用
+        # 「最近海的反方向」（sea+180°）。真机 00:41 楔形尖角：最近海在
+        # dir 0 / dir 90 两根射线之间逐帧跳（两边都是 2 格），sea+180°
+        # 就跟着在 180°/270° 之间跳，再被 40° 限幅切成 243°↔207° 永久
+        # 振荡——人一步没走出去，上一世就这么饿死的。land_center 是对
+        # **整个海方向集合**求的，最近射线跳不跳集合都不变，方向稳定。
         if dist < COAST_BAND_LO and self.shore_legs <= 0:
+            base = _land_center(sea_dirs)
+            if base is None:
+                base = (sea + math.pi) % (2 * math.pi)
+            # 上一轮退让没退出去（还在贴水且一直在撞）→ 下一轮往平分线
+            # 旁边侧移，±30° → ∓30° → ±60° …，绕开挡路的障碍；走通过了
+            # 就从头再来（note_ok 会清 shore_tries）。倍数单独封顶：k 若
+            # 整体截断，tries≥4 之后会永远停在 -60° 不再升级。
+            if self.blocked_legs >= 2:
+                self.shore_tries += 1
+            else:
+                self.shore_tries = 0
+            mult = min((self.shore_tries + 1) // 2, SHORE_RETRY_MAX)
+            off = (SHORE_RETRY_STEP * mult
+                   * (1 if self.shore_tries % 2 == 0 else -1))
+            self.shore_dir = (base + off) % (2 * math.pi)
             self.shore_legs = 3
-            self.shore_dir = (sea + math.pi) % (2 * math.pi)
         if self.shore_legs > 0 and self.shore_dir is not None:
             self.shore_legs -= 1
             ang = _limit_turn(self.heading, self.shore_dir, MAX_TURN_WIDE)
+            ang = _avoid_water(ang, sea, sea_dirs, self.heading)
             if self.heading is not None:
                 self.sweep += (ang - self.heading + math.pi) % (2 * math.pi) - math.pi
             self.heading = ang
