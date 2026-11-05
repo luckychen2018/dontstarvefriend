@@ -307,6 +307,14 @@ class Drive:
                     o.cost = min(o.cost, 0.12)
                 elif o.skill in ("gather", "chop", "mine", "pickup", "collect"):
                     o.gain = min(o.gain, 0.30)
+        elif _ph == "settled":
+            # 真机 00:20 误判"绕完一圈"后 explore 落到 fog 航点，出现
+            # 98 格一段的大跳，人瞬间被拽进内陆。探路完成后主任务应该
+            # 交回建家/科技/补货，别再让探图继续抢方向盘。
+            for o in opts:
+                if o.skill == "explore":
+                    o.gain = min(o.gain, 0.10)
+                    o.cost += 1.0
 
         best = max(opts, key=lambda o: o.score)
         # 选中了多步目标 → 设为聚焦，下一轮起享受聚焦保护。

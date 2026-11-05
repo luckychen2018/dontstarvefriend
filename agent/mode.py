@@ -67,10 +67,16 @@ GATHER_MAX_TICKS = 50
 COAST_DIST_COARSE = 8
 COAST_DIST_FINE = 5
 COAST_TOL = 2               # 死区：±2 格内不做修正，避免贴着阈值抖
-COAST_K = 0.75              # 距离误差 → 朝海/朝内陆修正向量的强度
-MAX_TURN = math.radians(22)  # 相邻两段方向变化上限
-MAX_TURN_HARD = math.radians(38)  # 快撞海时允许的上限
+# ★ 距离控制：显式角度 P 控制，不是"向量合成 + 一刀切 clamp"。
+# 旧版把 err clamp 到 ±1.5，合成方向最多朝海偏 48°，再被 22° 限幅，
+# 每段只往海靠 3 格；海岸一弯就追不上，真机离岸从 2 → 32 → 72 → 104
+# 一路飘进内陆，绕的是陆地内部的一个圈，根本不是海岸线。
+COAST_K_ANGLE = 0.60        # err → 修正角 atan(K*err)，误差越大越急
+COAST_ERR_CAP = 8.0         # 允许的最大归一化误差（防射线噪声炸掉）
+MAX_TURN = math.radians(22)  # 贴岸时的相邻段限幅
+MAX_TURN_WIDE = math.radians(46)  # 明显偏离时放宽，才追得回海岸
 MIN_LAP = 420               # 走够这么远才允许判"绕完一圈"
+MIN_SWEEP = math.radians(340)  # 还要真的转满一圈，不能只靠"路过起点"
 LAP_TOL = 42                # 回到起点的容差
 
 
@@ -145,6 +151,9 @@ class Mode:
         # 期间不再逐帧重算方向（逐帧重算就是来回弹的根源）。
         self.cape_legs = 0
         self.cape_dir: float | None = None
+        # 累计带符号转角。只靠"回到起点附近"判闭合会被路过起点骗到——
+        # 真机 00:20 在内陆绕了个圈就报 laps=1，然后 fog 航点接管大跳。
+        self.sweep = 0.0
 
     # ------------------------------------------------------------ 形态推进
     def update(self, w) -> None:
@@ -178,6 +187,7 @@ class Mode:
                         self.last_dist = d.get("dist")
                         self.cape_legs = int(d.get("cape_legs") or 0)
                         self.cape_dir = d.get("cape_dir")
+                        self.sweep = math.radians(float(d.get("sweep_deg") or 0))
                         self.start = (tuple(d["start"])
                                       if d.get("start") else None)
                 except (OSError, ValueError, TypeError, KeyError):
@@ -200,6 +210,7 @@ class Mode:
                     "coast_legs": self.coast_legs,
                     "blocked_legs": self.blocked_legs,
                     "cape_legs": self.cape_legs, "cape_dir": self.cape_dir,
+                    "sweep_deg": round(math.degrees(self.sweep), 1),
                     "fine": self.fine, "summary": self.summary(),
                     "gather_ticks": self.gather_ticks,
                     "heading": self.heading, "last_sea": self.last_sea,
@@ -216,7 +227,11 @@ class Mode:
             if cn is not None and cn[1] <= self.target_dist() + COAST_TOL:
                 self._enter_coast(w, cn)
         elif self.phase == "coast":
-            if (self.lap_dist > MIN_LAP and self.start is not None
+            if self.start is None:
+                self.start = tuple(w.pos)   # 恢复/手工重启形态后重新记起点
+            if (self.lap_dist > MIN_LAP
+                    and abs(self.sweep) >= MIN_SWEEP
+                    and self.start is not None
                     and math.hypot(w.pos[0] - self.start[0],
                                    w.pos[1] - self.start[1]) < LAP_TOL):
                 self.laps += 1
@@ -287,9 +302,9 @@ class Mode:
         # 连续撞墙时临时把目标距离放大，让修正向量把人往内陆推；
         # 走通一段就归零，回到用户要的五步。
         target = self.target_dist() + min(9.0, self.blocked_legs * 1.8)
-        # 直线 14 格会切过海湾（岸是弯的，弦会落进水里）。缩短到 10 格，
-        # 每段重新测一次离岸距离，曲线就跟得住。
-        leg = min(leg, 10.0)
+        # 直线 14 格会切过海湾（岸是弯的，弦会落进水里）。缩到 8 格，
+        # 每段重测一次离岸距离，曲线才跟得住、也不容易飘进内陆。
+        leg = min(leg, 8.0)
 
         if cn is not None:
             sea = math.radians(cn[0])
@@ -314,6 +329,8 @@ class Mode:
         if self.cape_legs > 0 and self.cape_dir is not None:
             self.cape_legs -= 1
             ang = self.cape_dir
+            if self.heading is not None:
+                self.sweep += (ang - self.heading + math.pi) % (2 * math.pi) - math.pi
             self.heading = ang
             self.coast_legs += 1
             self.lap_dist += leg
@@ -321,15 +338,27 @@ class Mode:
 
         tangent = _coast_tangent(sea, side)
         err = (dist - target) / max(1.0, float(target))
-        err = max(-1.5, min(1.5, err))
-        # 误差 >0：离岸太远 → 往海侧靠；<0：太近 → 往内陆退。
-        # 用向量合成而不是直接加减角度，拐弯自然连续。
-        vx = math.cos(tangent) + COAST_K * err * math.cos(sea)
-        vz = math.sin(tangent) + COAST_K * err * math.sin(sea)
-        ang = math.atan2(vz, vx) % (2 * math.pi)
-        cap = MAX_TURN_HARD if dist <= 3 else MAX_TURN
+        err = max(-COAST_ERR_CAP, min(COAST_ERR_CAP, err))
+        # ★ 时时刻刻贴边：偏得越远，朝海偏得越急。
+        #   dist=10(5 的两倍) → 约 31°；dist=35 → 约 74°（几乎直接朝海）
+        #   dist<5 → 反向朝内陆退。±2 格死区防止在目标附近左右摆。
+        # 这是连续 P 控制，不是"超过阈值就插一段朝海走"的离散切换——
+        # 后者在 cn 距离抖动时会每两段掉一次头，之前踩过，别再回去。
+        if abs(dist - target) <= COAST_TOL:
+            corr = 0.0
+        else:
+            corr = math.atan(COAST_K_ANGLE * err)
+        # -side*corr：side=-1 时 err>0 → 切线朝海侧转；err<0 → 朝内陆。
+        ang = (tangent - side * corr) % (2 * math.pi)
+        cap = MAX_TURN if abs(err) < 1.0 else MAX_TURN_WIDE
         ang = _limit_turn(self.heading, ang, cap)
 
+        # 只有**贴着岸**走过的转角才算"绕圈"。从内陆朝海急转也会累计
+        # 一大堆角度，那是在原地调头追海岸，不是绕大陆一圈（模拟里
+        # 7 段就累计到 -350° 被误判闭合）。
+        if (self.heading is not None
+                and abs(dist - self.target_dist()) <= COAST_TOL * 4):
+            self.sweep += (ang - self.heading + math.pi) % (2 * math.pi) - math.pi
         self.heading = ang
         self.coast_legs += 1
         self.lap_dist += leg
@@ -344,6 +373,7 @@ class Mode:
             turn = "逆时针" if self.side == -1 else "顺时针"
             return (f"{name} · 锁定{turn} · 目标离岸 {self.target_dist()} 格"
                     f"（实测 {self.last_dist}）/ 已走 {self.lap_dist:.0f} 格"
+                    f" / 累计转角 {math.degrees(self.sweep):.0f}°"
                     f" / 完成 {self.laps} 圈")
         return name
 
