@@ -538,6 +538,9 @@ class Drive:
                        and float(t.get("dist") or 99) < 18.0
                        for t in threats):
                 gold_gain = 0.72 * min(1.0, w.hunger / 0.60)   # 饱食≥60% 全额，越低越折
+                # 没镐子挖不动——看到金矿也只能先记着，让位去凑燧石（同 mine rocks）。
+                if w.count("pickaxe") == 0 and w.equipped != "pickaxe":
+                    gold_gain = 0.25
                 # target：一本只要 1 块金。以前固定 8，看到金矿就要挖到 8 块，
                 # 一本永远"在挖金的路上"。科技没起来时只挖够用的量，
                 # 等一本立住再谈为二本囤料（二本要 4 金）。
@@ -548,13 +551,20 @@ class Drive:
             # else: 金矿旁有高脚鸟，跳过，留给 flee/其他目标处理
 
         # 一本的硬门槛：1 个金块。附近视野里没金矿也不能干等——主动去找。
-        # mine 技能在"附近没有可挖的"时会 explore 一段再找（skills.py:972），
+        # mine 技能在"附近没有可挖的"时会 explore 一段再找（skills.py），
         # 正好和"死磕全图探索"同一条腿。没有这条，角色只会挖石头囤到 20，
         # 然后 tech_up 反复报"goldnugget 差 1"，一本永远差那一块金。
+        # ★ 但没镐子时同样必须让位（和 mine rocks 一个道理）：挖金矿也要镐子，
+        #   pickaxe = 枝×2 + flint×2。真机新世界 D0 就是死在这：
+        #   mine(gold) 一直拿 0.75 的分，反复"没有镐子：flint 差 2"失败，
+        #   而旁边 2 个 rock1 干看着，explore 找燧石的路一直被压着。
         if (w.is_day and self.tech_rank == 0 and w.count("goldnugget") < 1
                 and not w.gold_rocks(20.0)):
-            out.append(Option("mine", {"kind": "goldnugget", "target": 1}, 0.75, 0.30,
-                              "一本差 1 个金块，主动去找金矿"))
+            has_pick = w.count("pickaxe") > 0 or w.equipped == "pickaxe"
+            out.append(Option("mine", {"kind": "goldnugget", "target": 1},
+                              0.75 if has_pick else 0.25, 0.30,
+                              "一本差 1 个金块，主动去找金矿"
+                              + ("" if has_pick else "（还没镐子，先找燧石）")))
 
         # ---- 背包维护：满了先清一格 ----
         # 15 格塞满之后**什么都捡不进来**：石头、金块躺在地上也拿不了，
