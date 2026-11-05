@@ -187,6 +187,46 @@ def movement(log: Path | None, limit: int = 80) -> dict:
     return out
 
 
+def circuit(window: int = 60) -> dict:
+    """从 explore_trace.jsonl 算『绕了多大一圈』。
+
+    绕海岸的判据不是净位移（绕圈本来就回到起点），而是**方向累计转角**：
+    一直朝同一侧转，转满 360° 就是绕了一圈；来回摆的话带符号转角互相抵消。
+    先做 5 点滑动平均去掉单段抖动，再累加带符号角差。
+    """
+    out = {"segments": 0, "sweep": 0.0, "flip": 0, "usable": False}
+    try:
+        f = ROOT / "logs" / "explore_trace.jsonl"
+        rows = [json.loads(x) for x in f.read_text(encoding="utf-8").splitlines()
+                if x.strip()][-window:]
+        dirs = []
+        for r in rows:
+            dx, dz = r["tx"] - r["x"], r["tz"] - r["z"]
+            if math.hypot(dx, dz) < 4:
+                continue
+            dirs.append(math.atan2(dz, dx))
+        if len(dirs) < 6:
+            return out
+        sm = []
+        for i in range(len(dirs)):
+            lo, hi = max(0, i - 2), min(len(dirs), i + 3)
+            sx = sum(math.cos(a) for a in dirs[lo:hi])
+            sz = sum(math.sin(a) for a in dirs[lo:hi])
+            sm.append(math.atan2(sz, sx))
+        sweep = 0.0
+        flip = 0
+        for a, b in zip(sm, sm[1:]):
+            d = (b - a + math.pi) % (2 * math.pi) - math.pi
+            sweep += d
+            if abs(d) > 1.0:      # 单段 >57° 的平滑后拐弯，记一次"甩头"
+                flip += 1
+        out.update({"segments": len(dirs), "sweep": round(math.degrees(sweep), 1),
+                    "flip": flip, "usable": True})
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
 def recent_skills(n: int = 120) -> dict:
     try:
         p = ROOT / "logs" / "events.jsonl"
@@ -277,6 +317,7 @@ def build() -> dict:
     ground = st.get("ground") or {}
     log = latest_life_log()
     mv = movement(log)
+    cir = circuit()
     mem = world_memory()
     health = kernel_health(log)
     skills = recent_skills()
@@ -354,6 +395,7 @@ def build() -> dict:
             "recent_cmds": cmds,
         },
         "movement": mv,
+        "circuit": cir,
         "world_memory": mem,
         "recent_skills": skills,
         "health": health,
@@ -435,6 +477,7 @@ def hints(r: dict) -> list[str]:
 
 def render_md(r: dict) -> str:
     mv, it, mem = r["movement"], r["intent"], r["world_memory"]
+    cir = r.get("circuit") or {}
     hp = r["player"]
     d = r.get("discipline") or {}
     c = d.get("recent_cmds") or {}
@@ -492,6 +535,10 @@ def render_md(r: dict) -> str:
         f"（用户反馈『左走右走』的量化指标）",
         f"- 轨迹覆盖 span_x={mv['span_x']} span_z={mv['span_z']}，"
         f"起 {mv['start']} → 终 {mv['end']}",
+        (f"- 绕行进度（最近 {cir['segments']} 段方向累计转角）"
+         f" **{cir['sweep']:.0f}°**（一圈=360°；正=逆时针 负=顺时针），"
+         f"平滑后大拐弯 {cir['flip']} 次"
+         if cir.get("usable") else "- 绕行进度：轨迹样本不足"),
         "",
         "## 本地地图记忆（跨世累积，仅作参考）",
         f"- 已探区块 {mem.get('cells')} 个，跨度 {mem.get('span_x')}×{mem.get('span_z')}",
