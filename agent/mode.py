@@ -221,7 +221,8 @@ class Mode:
                         self.coast_legs = int(d.get("coast_legs") or 0)
                         self.gather_ticks = int(d.get("gather_ticks") or 0)
                         self.heading = d.get("heading")
-                        self.last_sea = d.get("last_sea")
+                        # 旧法线绑定旧位置，恢复时清掉让第一帧重新测
+                        self.last_sea = None
                         self.last_dist = d.get("dist")
                         # 脱困方向绑定当时那一帧的海分布，换个位置就是
                         # 指向海的错误方向，恢复时一律清零重新判。
@@ -354,10 +355,13 @@ class Mode:
             # 人就在 2↔24 格之间来回摆。只认小幅变化，大幅全当噪声。
             if self.last_sea is not None:
                 dsea = (sea - self.last_sea + math.pi) % (2 * math.pi) - math.pi
-                if abs(dsea) > math.radians(60):
-                    sea = self.last_sea
-                else:
-                    sea = (self.last_sea + SEA_SMOOTH * dsea) % (2 * math.pi)
+                # ★ 大跳不能整个丢弃：真机 00:33 热重启从 mode.json 恢复了
+                # 旧位置的 last_sea，之后每帧 dir 都和它差 >60° 被当噪声
+                # 丢掉，海法线永远不更新 → 切线固定 → 一路直线飘到 104 格。
+                # 改成"限幅靠拢"：单帧最多认 60°，但总要往新方向靠 25%，
+                # 真实大拐弯跟得上，单帧噪声也抖不动。
+                dsea = max(-math.radians(60), min(math.radians(60), dsea))
+                sea = (self.last_sea + SEA_SMOOTH * dsea) % (2 * math.pi)
             self.last_sea, self.last_dist = sea, dist
         else:
             # 这一帧射线没扫到海（海湾拐角 / 短暂离岸太远）。
@@ -416,8 +420,20 @@ class Mode:
             # 兜底：上面锁定段刚走完、还没退够时继续朝内陆。
             corr = -COAST_LAND_MAX
             cap = MAX_TURN_WIDE
+        elif dist > 40.0:
+            # 已经完全脱线（真机出现过 104 格）：这时候讲"顺着切线"没有
+            # 意义，人根本不在海岸边。直接朝海法线回岸，回到带宽内再
+            # 恢复纯切线。这跟之前"在近处对着海直冲到 2 格"是两回事。
+            ang = _limit_turn(self.heading, sea, MAX_TURN_WIDE)
+            ang = _avoid_water(ang, sea, sea_dirs, self.heading)
+            if self.heading is not None:
+                self.sweep += (ang - self.heading + math.pi) % (2 * math.pi) - math.pi
+            self.heading = ang
+            self.coast_legs += 1
+            self.lap_dist += leg
+            return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
         elif dist > COAST_BAND_HI:
-            # 离远了才往海靠，而且最多偏 35°，绝不直冲。
+            # 离远了才往海靠，而且最多偏 42°，绝不直冲。
             # 误差越小修正越弱（接近减速），不会一步冲过头。
             err = min(2.0, (dist - band_hi) / max(1.0, target))
             corr = min(COAST_SEA_MAX, math.atan(COAST_SEA_K * err))
