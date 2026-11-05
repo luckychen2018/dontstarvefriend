@@ -113,6 +113,27 @@ def _land_center(sea_dirs) -> float | None:
     return math.atan2(sz, sx) % (2 * math.pi)
 
 
+def _avoid_water(ang: float, sea: float, sea_dirs,
+                 heading: float | None) -> float:
+    """硬校验：算出来的方向不能扎进 8 格内已知是海的方向。
+
+    P 控制在离岸太远时会朝海偏到 70°，很容易一头冲到 2 格贴着水皮；
+    岬角脱困算出的 cape_dir 也可能正好落在海扇区（真机 00:25
+    cape_dir=307.5°，而 sea 里就有 300/315）。这时别再讲切线，
+    直接朝最近海的正反方向（内陆）退，走通了再回正常巡线。
+    """
+    for a in sea_dirs or []:
+        # 12° 而不是 28°：切线本来就和海法线差 90°，弯曲海岸上会擦到
+        # 海扇区边缘（模拟里误差一放宽到 28°，平均离岸就被这道校验从
+        # 5.2 推到 9.1 格，反而违背"时时刻刻贴边"）。只拦真正正对海
+        # 的方向；00:25 那个 cape_dir=307.5° 与海方向 300/315 差 7.5°，
+        # 12° 照样拦得住。
+        if _ang_diff(math.radians(float(a)), ang) < math.radians(12):
+            inland = (sea + math.pi) % (2 * math.pi)
+            return _limit_turn(heading, inland, MAX_TURN_WIDE)
+    return ang
+
+
 def _limit_turn(old: float | None, new: float, cap: float) -> float:
     """把新方向拉到"离上一段不超过 cap"的范围里。"""
     if old is None:
@@ -185,8 +206,10 @@ class Mode:
                         self.heading = d.get("heading")
                         self.last_sea = d.get("last_sea")
                         self.last_dist = d.get("dist")
-                        self.cape_legs = int(d.get("cape_legs") or 0)
-                        self.cape_dir = d.get("cape_dir")
+                        # 脱困方向绑定当时那一帧的海分布，换个位置就是
+                        # 指向海的错误方向，恢复时一律清零重新判。
+                        self.cape_legs = 0
+                        self.cape_dir = None
                         self.sweep = math.radians(float(d.get("sweep_deg") or 0))
                         self.start = (tuple(d["start"])
                                       if d.get("start") else None)
@@ -323,12 +346,17 @@ class Mode:
         # 锁定"陆地扇区中心"连走 6 段走出尖角，再回正常巡线。
         # 旋向锁不变，脱困后仍按原方向绕——这不是翻旋向，是绕过一个凸角。
         sea_dirs = getattr(w, "sea_dirs", None) or []
-        if _sea_span(sea_dirs) > 210 and self.cape_legs <= 0:
+        # 阈值 210° 太低：站在**正常直海岸**边，8 格内的海方向本来就能
+        # 覆盖 180~255°（真机 00:25 sea 亮 18 个方向、span 255°，陆地
+        # 扇区还有 105°，完全不是尖角），却被误判成岬角锁住方向。
+        # 真正的岬角是陆地只剩很窄一条，要 >285°（真机 00:14 那次
+        # sea 22/24、span 300°，仍会正确触发）。
+        if _sea_span(sea_dirs) > 285 and self.cape_legs <= 0:
             self.cape_legs = 6
             self.cape_dir = _land_center(sea_dirs)
         if self.cape_legs > 0 and self.cape_dir is not None:
             self.cape_legs -= 1
-            ang = self.cape_dir
+            ang = _avoid_water(self.cape_dir, sea, sea_dirs, self.heading)
             if self.heading is not None:
                 self.sweep += (ang - self.heading + math.pi) % (2 * math.pi) - math.pi
             self.heading = ang
@@ -352,6 +380,7 @@ class Mode:
         ang = (tangent - side * corr) % (2 * math.pi)
         cap = MAX_TURN if abs(err) < 1.0 else MAX_TURN_WIDE
         ang = _limit_turn(self.heading, ang, cap)
+        ang = _avoid_water(ang, sea, sea_dirs, self.heading)
 
         # 只有**贴着岸**走过的转角才算"绕圈"。从内陆朝海急转也会累计
         # 一大堆角度，那是在原地调头追海岸，不是绕大陆一圈（模拟里
