@@ -548,6 +548,24 @@ def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
             ctx.coast_dist = 0.0
         ctx.scan_dir = None  # 卡死打乱了扫描轴，重新选
         ctx.scan_shift = None
+        # 计数器必须清零。以前没清，一旦连续撞 3 次，之后每一段都走这个分支
+        # ——真机第 2 世一路往北推了 247 格，就在这儿被拖回开局点附近，
+        # 前面探的全白费（"走两步回撤一步"的元凶之一）。
+        ctx.stuck_streak = 0
+        # 还没见过海的探索期：撞墙就换个"最没探过"的方向接着走，
+        # **不要朝 home 撤**——home 是开局位置，走两百格再往回撤等于
+        # 把刚探过的路重走一遍。回撤只在内陆全扫完/沿海卡死角时才需要。
+        if not ctx.sea_seen:
+            best_a, best_f = ctx.scan_dir or 0.0, -1.0
+            for i in range(8):
+                a = i * math.pi / 4
+                f = ctx.map.freshness(px, pz, a)
+                if f > best_f:
+                    best_a, best_f = a, f
+            ctx.scan_dir = best_a
+            ctx.scan_legs = 0
+            ctx.last_heading = best_a
+            return (px + math.cos(best_a) * leg, pz + math.sin(best_a) * leg)
         ang = math.atan2(hz - pz, hx - px)
         return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
 
@@ -965,6 +983,53 @@ def _pickup_kind(ctx: Ctx, kind: str, max_dist: float = 12.0, budget: int = 10) 
         misses = 0
         got += 1
     return got
+
+
+# ---------------------------------------------------------------- 背包维护
+# 背包只有 15 格。塞满之后**什么都捡不进来**：石头、金块全在地上也拿不了，
+# 一本的 4 石 1 金永远进不来（真机第 2 世 D2 包 15/15，塞的是 pinecone 6 /
+# petals 6 / 毒蘑菇这类占位物，还在一路砍树找矿）。
+# 这些"顺手捡的东西"单件都不亏，但堆起来会把科技链的命门材料挤掉。
+
+# 绝不丢：科技/工具的命门材料，以及能立刻换成光和安全的消耗品
+_KEEP_ALWAYS = {
+    "log", "rocks", "flint", "goldnugget", "cutgrass", "twigs",
+    "axe", "pickaxe", "torch", "hammer", "backpack",
+}
+# 可以丢的"占位物"，按"越靠前越该丢"排。petals/pinecone/红蘑菇都是
+# 顺手捡的边角料，凑不成任何有用的配方（花环要 12 片、种树只要 2 个）。
+_DROPPABLE = (
+    "petals", "pinecone", "red_cap", "rot", "spoiled_food",
+    "monster_meat", "seeds", "carrot_seeds",
+)
+
+
+@skill
+def drop_junk(ctx: Ctx, keep_petals: int = 12) -> tuple[bool, str]:
+    """背包满了就清一格垃圾出来。
+
+    只在"满了"的时候动手，平时不碰背包——多捡两片花瓣不是错，被挤掉
+    一格石头才是错。丢一整堆（mod 的 drop 丢整 stack），够腾出若干格。
+    """
+    w = ctx.refresh()
+    if not w:
+        return False, "读不到状态"
+    if not w.is_full:
+        return True, "背包还有空位，不用清"
+    for name in _DROPPABLE:
+        if name in _KEEP_ALWAYS:
+            continue
+        n = w.count(name)
+        if n <= 0:
+            continue
+        # 花瓣凑够能造花环（回理智），没凑够就是纯占位
+        if name == "petals" and n >= keep_petals:
+            continue
+        ok, detail = ctx.act("drop", name=name, wait=1.0)
+        if ok:
+            ctx.memory.event("drop", f"背包满，丢了 {name}×{n}", w.day)
+            return True, f"背包满，丢了 {name}×{n}"
+    return False, "背包满了，但没有可以丢的边角料"
 
 
 # ---------------------------------------------------------------- 从零到有
@@ -1385,7 +1450,12 @@ def ensure_light(ctx: Ctx) -> tuple[bool, str]:
             # 就别再 equip——否则 do_equip 在背包里找不到，白报一个失败，
             # 日志里"craft torch 成功 + equip 失败"成对出现就是这么来的。
             w2 = ctx.refresh(force=True) or w
-            if w2.equipped != "torch":
+            # ★ 但手里那根是**残渣**时必须换。之前只判 "equipped != torch"，
+            # 而残渣火把的 equipped 也是 "torch"，于是新造的这根永远进不了手：
+            # 下一轮又判 low、又造一把，草枝白烧。真机日志就是连续两次
+            # "火把已点"、燃料 24%→22%（造了两把，手上还在烧旧的）。
+            if (w2.equipped != "torch"
+                    or (w2.hand_fuel is not None and w2.hand_fuel < 0.30)):
                 ctx.act("equip", name="torch")
             ctx.say("火把。光。安全感。")
             return True, "火把已点"

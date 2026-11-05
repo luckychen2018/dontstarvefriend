@@ -1139,11 +1139,21 @@ end
 local function do_equip(name)
     local inv = get_inv(player)
     if inv == nil then return false, "背包不可用" end
+    -- 同名物品可能有好几件（典型：一堆火把，有的快烧完、有的是新的）。
+    -- 以前取第一个就 break，于是"换火把"换到的常常还是最旧那根残渣，
+    -- 上层判"燃料还低"、又造一把，草枝白烧。带 fueled 组件的优先取燃料最多的。
     local item = nil
+    local best_fuel = -1.0
     for _, it in pairs(safe(function() return inv:GetItems(function() return true end) end, nil) or {}) do
         if it ~= nil and it.prefab == name and it.components.equippable ~= nil then
-            item = it
-            break
+            local f = 1.0
+            if it.components.fueled ~= nil then
+                f = safe(function() return it.components.fueled:GetPercent() end, 1.0) or 1.0
+            end
+            if f > best_fuel then
+                best_fuel = f
+                item = it
+            end
         end
     end
     if item == nil then return false, "背包里没有可装备的 " .. tostring(name) end
@@ -1154,6 +1164,31 @@ local function do_equip(name)
     -- 走 BufferedAction 才会走完 UI 那一整套事件。
     perform(G.BufferedAction(player, nil, G.ACTIONS.EQUIP, item))
     return true, "已装备 " .. tostring(name)
+end
+
+
+-- 丢弃背包里的一整堆东西。背包只有 15 格，塞满就**捡不进任何新东西**——
+-- 石头、金块全在地上也拿不了，一本的 4 石 1 金永远进不来（真机第 2 世
+-- D2 包 15/15，塞的是 pinecone 6 / petals 6 / 毒蘑菇这类占位物）。
+-- 走 BufferedAction 而不是直接 RemoveItem：HUD 的槽位记账在动作回调里，
+-- 直接删物品会让 inventorybar 拿到 nil 并崩（inventorybar.lua:991 那个坑）。
+local function do_drop(name)
+    local inv = get_inv(player)
+    if inv == nil then return false, "背包不可用" end
+    local item = nil
+    for _, it in pairs(safe(function() return inv:GetItems(function() return true end) end, nil) or {}) do
+        if it ~= nil and it.prefab == name then
+            item = it
+            break
+        end
+    end
+    if item == nil then return false, "背包里没有 " .. tostring(name) end
+    local pos = safe(function() return player:GetPosition() end, nil)
+    local ok, err = perform(safe(function()
+        return G.BufferedAction(player, nil, G.ACTIONS.DROP, item, pos)
+    end, nil))
+    if not ok then return false, tostring(err) end
+    return true, "丢弃 " .. tostring(name)
 end
 
 ---------------------------------------------------------------------------
@@ -1616,6 +1651,8 @@ local function execute_command(c)
 
     elseif cmd == "equip" then
         return do_equip(c.name)
+    elseif cmd == "drop" then
+        return do_drop(c.name)
 
     elseif cmd == "sample" then
         return start_sampling(tonumber(c.v) or 0.5)
