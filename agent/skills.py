@@ -798,37 +798,63 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
             ctx.scan_dir = None
             ctx.scan_legs = 0
             ctx.scan_shift = None
-        # 路过就伸手。不采的话，走一小时背包还是 0/15——
-        # 旧版这里只捡"地上的和能吃的"，三棵 sapling 就在 5 格外也不碰。
-        # 饿的时候（饱食 <50%）更要积极：采食物植物 + 多捡掉落物——
-        # seeds 是救命粮，饿了还只捡一件杂料，就是活活饿死在食物旁边。
+        # 路过就伸手。真人不会空手走过一丛浆果、一块燧石。
+        # 把**本段前进方向**传下去：顺手函数只处理前方扇区内的目标，
+        # 于是可以放心把半径从 4/6 格放宽到 10/16 格而不产生折返。
+        # 旧版 6 格 + limit=2 让 94 次 explore 几乎零捡拾，一路的
+        # flint/rocks/log/食物全漏——一本也因此永远凑不齐材料。
+        px, pz = w.pos
+        heading = math.atan2(tz - pz, tx - px)
         hungry = w.hunger < 0.5
-        _harvest_passing(ctx, limit=2 if hungry else 1)
-        _pickup_nearby(ctx, limit=3 if hungry else 2, food=hungry)
+        _harvest_passing(ctx, limit=2, heading=heading)
+        _pickup_nearby(ctx, limit=4 if hungry else 3,
+                       food=hungry, heading=heading)
     w = ctx.refresh()
     if done == 0:
         return False, f"一段也没走通（{reason or '未知'}）"
     return True, f"走了 {done}/{legs} 段，现在 {w.brief() if w else '?'}"
 
 
-def _harvest_passing(ctx: Ctx, limit: int = 1, within: float = 4.0) -> int:
+def _ahead(w: World, e: dict, heading: float | None,
+           tol: float = 1.05) -> bool:
+    """只处理**前进方向扇区内**的目标（约 ±60°）。
+
+    「顺手捡」曾经为了躲折返把半径收到 4~6 格，代价是走 2569 格一路
+    东西全漏（自检报告：explore 94 次、pickup/collect 几乎为 0）。
+    正确的折中点不是缩短距离，而是**只捡前方的**：顺路弯腰不算折返，
+    回头捡才算。没传 heading 时（技能内部调用）不做过滤，保持原行为。
+    """
+    if heading is None:
+        return True
+    ex, ez = float(e.get("x") or 0), float(e.get("z") or 0)
+    if ex == 0.0 and ez == 0.0:
+        return True   # 实体没带坐标就别过滤，宁可多捡
+    ea = math.atan2(ez - w.pos[1], ex - w.pos[0])
+    return abs((ea - heading + math.pi) % (2 * math.pi) - math.pi) <= tol
+
+
+def _harvest_passing(ctx: Ctx, limit: int = 1, within: float = 4.0,
+                     heading: float | None = None) -> int:
     """走路顺手采。真人不会空手走过一棵树枝苗。
 
     只采一两种、限次数：N 段路不该变成一场采集作业，但一路什么都
     不碰就完全学不到东西——没树枝没草，火把和营火永远凑不齐。
-    半径从 7 收到 4：gather 的 BufferedAction 会自动走向目标，7 格内
-    有个植物在探索方向反面时，角色会"走一段→折返去采→再折返继续"，
-    这就是用户看到的"去捡东西走一半又折返"。脚下 4 格内的才顺手采。
+    半径从 7 收到 4 是为了躲折返，现在有了 heading（前进方向）就
+    可以放宽到 10 格：只采前方扇区内的，不会"走一段→折返去采"。
+    技能内部没传 heading 时仍保持 4 格的保守值。
     """
     w = ctx.refresh()
     if not w or w.is_full:
         return 0
+    radius = 10.0 if heading is not None else within
     got = 0
     seen: set[str] = set()
     for e in w.pickables():
         if got >= limit:
             break
-        if float(e.get("dist") or 99) > within:
+        if float(e.get("dist") or 99) > radius:
+            continue
+        if not _ahead(w, e, heading):
             continue
         product = e.get("product")
         prefab = e.get("prefab")
@@ -839,7 +865,7 @@ def _harvest_passing(ctx: Ctx, limit: int = 1, within: float = 4.0) -> int:
             # 忽略等于放弃整片沙漠，也是"持续饥饿找不到食物"的一部分原因。
             if prefab and prefab not in seen:
                 seen.add(prefab)
-                if ctx.act("gather", kind=prefab, radius=int(within) + 2, wait=1.5)[0]:
+                if ctx.act("gather", kind=prefab, radius=int(radius) + 2, wait=1.5)[0]:
                     got += 1
                     _pickup_nearby(ctx, limit=2, food=False)
             continue
@@ -847,7 +873,7 @@ def _harvest_passing(ctx: Ctx, limit: int = 1, within: float = 4.0) -> int:
             continue
         seen.add(product)
         before = w.count(product)
-        if not ctx.act("gather", kind=product, radius=int(within) + 2, wait=1.5)[0]:
+        if not ctx.act("gather", kind=product, radius=int(radius) + 2, wait=1.5)[0]:
             continue
         # 采完立刻走开等于白采：PICK 有动画，物品要一两秒才进包。
         # 按"数量有没有涨"等，而不是固定睡一觉。
@@ -860,7 +886,8 @@ def _harvest_passing(ctx: Ctx, limit: int = 1, within: float = 4.0) -> int:
     return got
 
 
-def _pickup_nearby(ctx: Ctx, limit: int = 3, food: bool = True) -> None:
+def _pickup_nearby(ctx: Ctx, limit: int = 3, food: bool = True,
+                   heading: float | None = None) -> None:
     """路过顺手采/捡。真人不会空手走过一丛浆果。
 
     这是"活下去"的关键补充：如果只在饿的时候才找吃的，等饿到 60%
@@ -888,15 +915,17 @@ def _pickup_nearby(ctx: Ctx, limit: int = 3, food: bool = True) -> None:
                 return
 
     # 背包紧了就不再捡杂料，把格子留给食物。
-    # 阈值原来是 8，实测太保守：9 格时就把掉在地上的原木全放过了，
-    # 而原木是硬通货（营火、工具）。15 格里留 3 格余量就够周转。
-    if len(w.inventory) > 12:
+    # 留 3 格余量（15 格时是 12，背上 20 格背包后自动放宽到 17）——
+    # 写死 12 会让新买的 5 格永远用不上。
+    if len(w.inventory) > w.bag_slots - 3:
         return
 
-    # 掉落物距离阈值：饿时（food=True）放宽到 22（seeds 常在 15~20 格外，
-    # 14 格会漏掉救命粮）；不饿时收到 6（只捡脚下，避免 BufferedAction
-    # 自动走远折返——用户看到的"去捡东西走一半折返"）。
-    max_dist = 22 if food else 6
+    # 掉落物距离阈值：饿时放宽到 22（seeds 常在 15~20 格外）；
+    # explore 传了 heading 时放宽到 16，但**只捡前方扇区**，所以不会折返；
+    # 技能内部没传 heading 时仍保持 6 格的保守值。
+    # 旧版不饿时只有 6 格 + limit=2，走 2569 格一路的材料/食物全漏在
+    # 6 格外——用户亲眼看到的"路上能捡的没捡很多"就是这里。
+    max_dist = 22 if food else (16 if heading is not None else 6)
     # 排序：食物掉落物 > 工具原料（燧石/石头/金块/原木）> 其他杂料，距离次之。
     # 燧石是斧头/镐子的原料、石头是火坑的原料，缺了科技和建家链就断，
     # 不能排在杂料后面。
@@ -911,6 +940,8 @@ def _pickup_nearby(ctx: Ctx, limit: int = 3, food: bool = True) -> None:
         if picked >= limit:
             break
         if float(e.get("dist") or 99) > max_dist:
+            continue
+        if not _ahead(w, e, heading):
             continue
         name = str(e.get("prefab"))
         if name in ("poop", "guano", "rot", "spoiled_food", "ash"):

@@ -260,7 +260,14 @@ def build() -> dict:
     prefabs = [str(e.get("prefab")) for e in ents]
     sea = ground.get("sea") or []
     sea_far = ground.get("sea_far") or []
-    can_build = [r.get("name") for r in (st.get("recipes") or []) if r.get("ok")]
+    recipes = st.get("recipes") or []
+    can_build = [r.get("name") for r in recipes if r.get("ok")]
+    backpack_rec = next((x for x in recipes if x.get("name") == "backpack"), {})
+    lab_need = next((x.get("need") for x in recipes
+                     if x.get("name") == "researchlab"), None)
+    dropped = [(str(e.get("prefab")), round(float(e.get("dist") or 99), 1))
+               for e in ents if "pickup" in (e.get("caps") or [])]
+    dropped.sort(key=lambda t: t[1])
     pigking = "pigking" in prefabs
 
     report = {
@@ -286,6 +293,12 @@ def build() -> dict:
                               if x in ("firepit", "treasurechest", "sciencemachine",
                                        "alchemymachine", "pighouse")],
             "can_build": can_build,
+            # 用户关注项：背包没造过、路上东西没捡。背包其实是被一本科技
+            # 卡住（locked=True），所以要连一本的缺口一起报，别误判成"忘了造"。
+            "backpack_ok": bool(backpack_rec.get("ok")),
+            "backpack_locked": bool(backpack_rec.get("locked")),
+            "researchlab_need": lab_need,
+            "dropped_nearby": dropped[:8],
         },
         "movement": mv,
         "world_memory": mem,
@@ -312,6 +325,17 @@ def hints(r: dict) -> list[str]:
         h.append("还没见过猪王：『找猪王建家』未开始，继续沿未探区域推进。")
     if it["base_entities"]:
         h.append(f"已出现建家/科技实体：{it['base_entities']}")
+    if it.get("backpack_locked"):
+        h.append("背包 locked=True：不是忘了造，是一本科技没立起来；"
+                 f"先凑齐 researchlab 的 {it.get('researchlab_need')}，"
+                 "背包挂在它后面（4 草 4 枝）。")
+    _key_drops = {"flint", "rocks", "goldnugget", "log", "charcoal", "nitre",
+                  "berries", "seeds", "carrot", "meat", "morsel"}
+    missed = [f"{n}@{d}格" for n, d in (it.get("dropped_nearby") or [])
+              if n in _key_drops]
+    if missed:
+        h.append(f"路上还有没捡的关键材料/食物：{missed}；检查 explore 的"
+                 "顺手捡（_pickup_nearby 距离与前方扇区过滤）是否生效。")
     if hp.get("hp") is not None and float(hp["hp"]) <= 0:
         h.append("hp=0：已死亡，内核应写死亡信封并走重试开新局。")
     age = r["health"].get("log_age_min")
@@ -347,6 +371,13 @@ def render_md(r: dict) -> str:
         f"- 视野内猪王：**{'是' if it['pigking_in_view'] else '否'}**；"
         f"地图记忆里：{'有' if it['pigking_in_memory'] else '无'}",
         f"- 建家/科技实体：{it['base_entities'] or '无'}",
+        "",
+        "## 背包 / 科技门槛 / 路上可捡",
+        f"- 背包可造：**{'是' if it.get('backpack_ok') else '否'}**；"
+        f"科技锁住：{'是' if it.get('backpack_locked') else '否'}"
+        + ("  ← 不是忘了造，是一本没立起来" if it.get("backpack_locked") else ""),
+        f"- 一本 researchlab 还缺：{it.get('researchlab_need') or '（材料齐或不在清单）'}",
+        f"- 当前视野可捡掉落物：{it.get('dropped_nearby') or '无'}",
         "",
         "## 移动质量（当前这一世，最近 200 个坐标）",
         f"- 总路程 {mv['distance']} 格 / 净位移 {mv['net']} 格"

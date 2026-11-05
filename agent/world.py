@@ -157,8 +157,20 @@ class World:
         return None if v is None else float(v)
 
     @property
+    def bag_slots(self) -> int:
+        """当前背包总格数。state.json 没有容量字段，只能靠有没有背包推断。
+
+        造出/背上 backpack 后是 20 格，否则 15。以前 is_full 写死 15，
+        造了背包也照样在 15 格就停手——多出来的 5 格等于白造，
+        接着又"捡不下"，正好是用户看到的"路上东西没捡多少"。
+        """
+        if self.equipped == "backpack" or self.count("backpack") > 0:
+            return 20
+        return BAG_SLOTS
+
+    @property
     def is_full(self) -> bool:
-        return len(self.inventory) >= BAG_SLOTS
+        return len(self.inventory) >= self.bag_slots
 
     @property
     def counts(self) -> dict[str, int]:
@@ -467,7 +479,7 @@ class World:
         px, pz = self.pos
         return (f"D{self.day} {self.phase} ({px:.0f},{pz:.0f}) "
                 f"hp{self.hp:.0%} 饱{self.hunger:.0%} 智{self.sanity:.0%} "
-                f"包{len(self.inventory)}/{BAG_SLOTS}")
+                f"包{len(self.inventory)}/{self.bag_slots}")
 
     def __repr__(self) -> str:
         return f"<World {self.brief()}>"
