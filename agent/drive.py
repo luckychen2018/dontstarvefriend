@@ -400,7 +400,10 @@ class Drive:
                 if twigs < 2 and twigs <= grass:
                     prod, target, label = "twigs", 2, f"枝 {twigs}/2（火把底线）"
                 else:
-                    prod, target, label = "cutgrass", 12, f"草 {grass}/6"
+                    # target 12→6：一次 gather 只有 52 秒窗口，采不到 12 根就
+                    # 报"超时"再采一遍，草没补满、时间全耗在这。回到"补到安全
+                    # 线 6 就够"——够造 2 把火把/1 堆营火，剩下的交给常备底仓。
+                    prod, target, label = "cutgrass", 6, f"草 {grass}/6"
                 out.append(Option("gather", {"product": prod, "target": target},
                                   0.78 if dusk else 0.75, 0.32,
                                   f"草见底预警：先补 {label}，别让夜里造不出火"))
