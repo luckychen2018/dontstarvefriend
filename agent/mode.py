@@ -71,10 +71,22 @@ COAST_TOL = 2               # 死区：±2 格内不做修正，避免贴着阈�
 # 旧版把 err clamp 到 ±1.5，合成方向最多朝海偏 48°，再被 22° 限幅，
 # 每段只往海靠 3 格；海岸一弯就追不上，真机离岸从 2 → 32 → 72 → 104
 # 一路飘进内陆，绕的是陆地内部的一个圈，根本不是海岸线。
-COAST_K_ANGLE = 0.60        # err → 修正角 atan(K*err)，误差越大越急
-COAST_ERR_CAP = 8.0         # 允许的最大归一化误差（防射线噪声炸掉）
-MAX_TURN = math.radians(22)  # 贴岸时的相邻段限幅
-MAX_TURN_WIDE = math.radians(46)  # 明显偏离时放宽，才追得回海岸
+# ★ 用户 00:27 定调：「贴着，距离海一段距离的地方，顺着走。不是直接贴着海。」
+# 所以是**距离带**控制，不是一个点：离得太近就明确退开，离得远了才慢慢
+# 往海靠，带内什么都不做、只走切线。上一版 err 不封顶（corr 能到 79°）
+# 等于对着海直冲，一步从 24 格冲到 2 格贴水皮，来回摆 2↔24。
+# 带宽要够宽：射线是 24 方向 × 离散档位（2/4/6/8/12/16/24/…），
+# 海岸本身也有曲率，一步 8 格就能让读数变 4~6 格。带子太窄（4~10）
+# 会变成每段都在"太近→退 / 太远→靠"的来回摆，正是用户说的锯齿。
+# 用户要的是"距离海一段距离顺着走"，不是精确钉在 5 格上。
+COAST_BAND_LO = 4.0         # 低于这个才明确朝内陆退（别贴水皮）
+COAST_BAND_HI = 20.0        # 高于这个才往海靠（别深入内陆）
+COAST_SEA_MAX = math.radians(35)   # 往海靠的最大偏角，绝不直冲
+COAST_LAND_MAX = math.radians(42)  # 太贴水时朝内陆退的偏角
+COAST_SEA_K = 0.45          # 往海靠的 P 系数（接近时自动减速）
+SEA_SMOOTH = 0.25           # 海法线低通：dir 逐帧跳会带着切线一起跳
+MAX_TURN = math.radians(22)  # 带内相邻段限幅
+MAX_TURN_WIDE = math.radians(40)  # 出带时限幅
 MIN_LAP = 420               # 走够这么远才允许判"绕完一圈"
 MIN_SWEEP = math.radians(340)  # 还要真的转满一圈，不能只靠"路过起点"
 LAP_TOL = 42                # 回到起点的容差
@@ -175,6 +187,9 @@ class Mode:
         # 累计带符号转角。只靠"回到起点附近"判闭合会被路过起点骗到——
         # 真机 00:20 在内陆绕了个圈就报 laps=1，然后 fog 航点接管大跳。
         self.sweep = 0.0
+        # 贴到水皮时锁定"朝内陆"连走几段，别每段都在 2/4 档之间抖。
+        self.shore_legs = 0
+        self.shore_dir: float | None = None
 
     # ------------------------------------------------------------ 形态推进
     def update(self, w) -> None:
@@ -332,6 +347,15 @@ class Mode:
         if cn is not None:
             sea = math.radians(cn[0])
             dist = float(cn[1])
+            # ★ 海法线低通：coast_near 是 24 条射线里"最近那片海"的方向，
+            # 站在海湾里前后都有海时它会逐帧跳 150°+，切线跟着跳，
+            # 人就在 2↔24 格之间来回摆。只认小幅变化，大幅全当噪声。
+            if self.last_sea is not None:
+                dsea = (sea - self.last_sea + math.pi) % (2 * math.pi) - math.pi
+                if abs(dsea) > math.radians(60):
+                    sea = self.last_sea
+                else:
+                    sea = (self.last_sea + SEA_SMOOTH * dsea) % (2 * math.pi)
             self.last_sea, self.last_dist = sea, dist
         else:
             # 这一帧射线没扫到海（海湾拐角 / 短暂离岸太远）。
@@ -357,6 +381,23 @@ class Mode:
         if self.cape_legs > 0 and self.cape_dir is not None:
             self.cape_legs -= 1
             ang = _avoid_water(self.cape_dir, sea, sea_dirs, self.heading)
+            ang = _limit_turn(self.heading, ang, MAX_TURN_WIDE)
+            if self.heading is not None:
+                self.sweep += (ang - self.heading + math.pi) % (2 * math.pi) - math.pi
+            self.heading = ang
+            self.coast_legs += 1
+            self.lap_dist += leg
+            return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
+
+        # ★ 贴到水皮（<=4 格）不是"稍微偏一点"能解决的：射线读数在
+        # 2/4 档之间抖，每段修一次就变成来回摆。锁定内陆方向连走 3 段
+        # 一口气退开，再回正常巡线。旋向锁不变。
+        if dist < COAST_BAND_LO and self.shore_legs <= 0:
+            self.shore_legs = 3
+            self.shore_dir = (sea + math.pi) % (2 * math.pi)
+        if self.shore_legs > 0 and self.shore_dir is not None:
+            self.shore_legs -= 1
+            ang = _limit_turn(self.heading, self.shore_dir, MAX_TURN_WIDE)
             if self.heading is not None:
                 self.sweep += (ang - self.heading + math.pi) % (2 * math.pi) - math.pi
             self.heading = ang
@@ -365,20 +406,25 @@ class Mode:
             return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
 
         tangent = _coast_tangent(sea, side)
-        err = (dist - target) / max(1.0, float(target))
-        err = max(-COAST_ERR_CAP, min(COAST_ERR_CAP, err))
-        # ★ 时时刻刻贴边：偏得越远，朝海偏得越急。
-        #   dist=10(5 的两倍) → 约 31°；dist=35 → 约 74°（几乎直接朝海）
-        #   dist<5 → 反向朝内陆退。±2 格死区防止在目标附近左右摆。
-        # 这是连续 P 控制，不是"超过阈值就插一段朝海走"的离散切换——
-        # 后者在 cn 距离抖动时会每两段掉一次头，之前踩过，别再回去。
-        if abs(dist - target) <= COAST_TOL:
-            corr = 0.0
+        # ★ 距离带：带内只走切线，什么距离修正都不做——这才是"顺着走"。
+        # 撞墙时 target 会被临时放大，带宽跟着整体往内陆挪。
+        band_lo = max(3.0, COAST_BAND_LO + (target - 5.0))
+        band_hi = COAST_BAND_HI + (target - 5.0)
+        if dist < band_lo:
+            # 兜底：上面锁定段刚走完、还没退够时继续朝内陆。
+            corr = -COAST_LAND_MAX
+            cap = MAX_TURN_WIDE
+        elif dist > COAST_BAND_HI:
+            # 离远了才往海靠，而且最多偏 35°，绝不直冲。
+            # 误差越小修正越弱（接近减速），不会一步冲过头。
+            err = min(2.0, (dist - band_hi) / max(1.0, target))
+            corr = min(COAST_SEA_MAX, math.atan(COAST_SEA_K * err))
+            cap = MAX_TURN_WIDE
         else:
-            corr = math.atan(COAST_K_ANGLE * err)
-        # -side*corr：side=-1 时 err>0 → 切线朝海侧转；err<0 → 朝内陆。
+            corr = 0.0
+            cap = MAX_TURN
+        # -side*corr：side=-1 时 corr>0 → 切线朝海侧转；corr<0 → 朝内陆。
         ang = (tangent - side * corr) % (2 * math.pi)
-        cap = MAX_TURN if abs(err) < 1.0 else MAX_TURN_WIDE
         ang = _limit_turn(self.heading, ang, cap)
         ang = _avoid_water(ang, sea, sea_dirs, self.heading)
 
@@ -400,7 +446,8 @@ class Mode:
                                                                 self.phase)
         if self.phase == "coast":
             turn = "逆时针" if self.side == -1 else "顺时针"
-            return (f"{name} · 锁定{turn} · 目标离岸 {self.target_dist()} 格"
+            return (f"{name} · 锁定{turn} · 保持离岸 "
+                    f"{COAST_BAND_LO:.0f}~{COAST_BAND_HI:.0f} 格"
                     f"（实测 {self.last_dist}）/ 已走 {self.lap_dist:.0f} 格"
                     f" / 累计转角 {math.degrees(self.sweep):.0f}°"
                     f" / 完成 {self.laps} 圈")
