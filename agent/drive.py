@@ -873,6 +873,17 @@ class Drive:
             # 这不是死锁——保命(0.86+)、饿死线、天黑无光都还在它上面。
             if self.explore_streak:
                 explore_gain += min(0.05 * self.explore_streak, 0.25)
+            # ★ 饿到 35% 以下：探图必须给觅食让路。explore 内部在 hunger<25%
+            # 会拒绝执行（"体力撑不住了"），如果这里还靠惯性顶着不降权，
+            # 就是"选中→拒绝→再选中"的无限空转——真机饱食 14% 连刷 7 次
+            # explore 全是"未完成：体力撑不住了"，人站在那儿准备饿死。
+            # 拒绝条件和选它的条件必须咬合：内部会拒，外部就别抬它。
+            if w.hunger < 0.35:
+                explore_gain = min(explore_gain, 0.22)
+                explore_cost = 1.2
+            # 连续失败的空转保险：同一个 explore 连试两次都没进展，别再顶。
+            if self.streak >= 2:
+                explore_gain *= 0.6
             out.append(Option("explore", {"legs": 6}, explore_gain, explore_cost,
                               "去把地图推开（顺便找燧石/金矿）"))
 

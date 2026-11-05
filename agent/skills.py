@@ -927,10 +927,15 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
             if w.hand_fuel is not None and w.hand_fuel < 0.30:
                 return False, "火把快烧尽了，先停下来续光"
         # ★ 远征不轻易打断（用户："资源够了就该坚持很长时间去探图"）。
-        # 只在**真的会死**的时候收工：快饿死 / 血快见底。其余一切
+        # 只在**真的会死**的时候收工：血快见底 / 快饿死。其余一切
         # （缺草、缺燧石、看见浆果、理智掉了一点）都不许把远征叫停——
         # 那些正是把"绕海岸一圈"碎成一格一格折返的元凶。
-        if w.hunger < 0.25 or w.hp < 0.35:
+        #
+        # 饥饿阈值只到 12%：走动本身就是找食物的手段，饿到 25% 就停步
+        # 等于"站在原地等饿死"。真机踩过——饱食 14% 时 explore 每轮都返回
+        # "体力撑不住"，而 drive 又没有别的可选项，连刷 7 次空转。
+        # 血是另一回事：血低时走动会被打死，硬停。
+        if w.hp < 0.35 or w.hunger < 0.12:
             return False, (f"体力撑不住了（饱 {w.hunger:.0%} 血 {w.hp:.0%}），"
                            f"先停下处理再走")
         # 主动看海：mod 采到了周围地形，海在哪个方向是算出来的，不是撞出来的。
@@ -983,10 +988,12 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
                 sea_center_cn = math.radians(cn[0])
                 first_sight = ctx.coast_walk is None
                 if first_sight:
-                    # 从"看见海"这一刻起才算绕圈起点。以前只在撞墙分支记，
-                    # 靠 coast_near 提前看到海的路径永远没有起点 → coast_dist
-                    # 不累计 → "绕满一圈"的判定从未触发过。
-                    if ctx.coast_start is None:
+                    # 绕圈起点必须记在**真正贴岸**的位置。以前只要"看见海"
+                    # 就记，而海岸射线能看到 48 格外，于是起点记在离岸几十格
+                    # 的内陆，绕完一圈回到岸边时 dist 还有 40+ 格，闭合判定
+                    # 永远不触发——同一圈绕了 2 遍（真机 1255 格路程 / 净位移
+                    # 14 格 / 覆盖只有 197×137）。
+                    if ctx.coast_start is None and cn[1] <= 12:
                         ctx.coast_start = w.pos
                         ctx.coast_dist = 0.0
                 _tune_coast(ctx, sea_center_cn)
@@ -996,6 +1003,11 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
                     # 真机上 cn 的方向在 0/195/240/75 之间反复跳，
                     # 因为人站在海湾里，前后都有海。
                     approach = cn
+                # （曾在这里加过"离岸 >24 格就朝海走一段回岸边"。真机证明
+                # 这是个锯齿制造机：cn 的距离在 16~32 格之间抖动，一旦越过
+                # 24 就插一段朝海走（方向 15°），下一段又回切线（285°），
+                # 于是每两段就掉一次头——比绕飘本身更糟。离岸远时按切线走
+                # 本来就是合理的"大致沿海岸"运动，闭合判定靠 40 格容差兜住。）
             else:
                 far_center = _sea_center(w.sea_far)
                 if far_center is not None:
@@ -1024,9 +1036,10 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
             # 就是一圈走完了，转内陆扫，别一直贴着海岸空转。
             if ctx.coast_walk is not None and ctx.coast_start is not None:
                 ctx.coast_dist += leg_dist
-                # 150 格太短：大陆海岸周长通常 600~1200 格，走 150 格就判
-                # "一圈走完"等于刚出门就收工，绕圈永远绕不满。
-                if ctx.coast_dist > 300 and dist(w.pos, ctx.coast_start) < 20:
+                # 绕完一圈的判定：走够了 + 回到起点附近。300 格是下限
+                # （防止刚出门就被判闭合），40 格是"回到起点"的容差——
+                # 20 格太严，岸边绕一圈本来就落在起点前后十几格。
+                if ctx.coast_dist > 320 and dist(w.pos, ctx.coast_start) < 40:
                     ctx.coast_walk = None
                     ctx.coast_start = None
                     ctx.coast_dist = 0.0
