@@ -88,6 +88,25 @@ def _sea_span(sea_dirs) -> float:
     return math.degrees(2 * math.pi - max(gaps))
 
 
+def _land_center(sea_dirs) -> float | None:
+    """陆地扇区的中心角：24 个方向里**没被海占**的那些方向的圆平均。
+
+    岬角上不能用「最近那片海的反方向」——真机 00:14 抓到 coast_near
+    在 0°/90° 之间逐帧跳，反方向就跟着在 180°/270° 之间跳，限幅 45°
+    之后变成 197°/242° 两段来回弹，人就在两个坐标之间原地磨了十几段。
+    正确做法是把整圈 24 方向里剩下的陆地扇区取出来，求它的中心。
+    """
+    sea = {int(round(float(d) / 15.0) * 15) % 360 for d in sea_dirs}
+    land = [d for d in (i * 15 for i in range(24)) if d not in sea]
+    if not land:
+        return None
+    sx = sum(math.cos(math.radians(d)) for d in land)
+    sz = sum(math.sin(math.radians(d)) for d in land)
+    if math.hypot(sx, sz) < 1e-6:
+        return None
+    return math.atan2(sz, sx) % (2 * math.pi)
+
+
 def _limit_turn(old: float | None, new: float, cap: float) -> float:
     """把新方向拉到"离上一段不超过 cap"的范围里。"""
     if old is None:
@@ -122,6 +141,10 @@ class Mode:
         # 连续 goto 失败次数：贴岸太紧、直线切过海湾时会被挡。失败越多，
         # 目标离岸距离临时越大，人自然往内陆退一点，脱开之后归零。
         self.blocked_legs = 0
+        # 岬角脱困：一旦判出三面环海，锁定"陆地扇区中心"连走几段，
+        # 期间不再逐帧重算方向（逐帧重算就是来回弹的根源）。
+        self.cape_legs = 0
+        self.cape_dir: float | None = None
 
     # ------------------------------------------------------------ 形态推进
     def update(self, w) -> None:
@@ -153,6 +176,8 @@ class Mode:
                         self.heading = d.get("heading")
                         self.last_sea = d.get("last_sea")
                         self.last_dist = d.get("dist")
+                        self.cape_legs = int(d.get("cape_legs") or 0)
+                        self.cape_dir = d.get("cape_dir")
                         self.start = (tuple(d["start"])
                                       if d.get("start") else None)
                 except (OSError, ValueError, TypeError, KeyError):
@@ -174,6 +199,7 @@ class Mode:
                     "lap": round(self.lap_dist, 1), "laps": self.laps,
                     "coast_legs": self.coast_legs,
                     "blocked_legs": self.blocked_legs,
+                    "cape_legs": self.cape_legs, "cape_dir": self.cape_dir,
                     "fine": self.fine, "summary": self.summary(),
                     "gather_ticks": self.gather_ticks,
                     "heading": self.heading, "last_sea": self.last_sea,
@@ -225,6 +251,9 @@ class Mode:
     # ------------------------------------------------------------ 撞墙反馈
     def note_ok(self) -> None:
         self.blocked_legs = 0
+        # 走通了说明已经离开尖角，不用硬凑满 6 段
+        if self.cape_legs > 0:
+            self.cape_legs = min(self.cape_legs, 1)
 
     def note_blocked(self) -> None:
         self.blocked_legs = min(6, self.blocked_legs + 1)
@@ -274,16 +303,17 @@ class Mode:
                 self.heading - side * math.pi / 2)
             dist = target
 
-        # ★ 岬角脱困：真机 00:09 站在一个三面环海的尖角上（sea 亮了
-        # 13/24 个方向，跨 210°+），切线往哪边都是水，连续 10 段 goto
-        # "卡住"、人在原地磨。此时沿切线继续走没有意义，应该朝**陆地
-        # 扇区的中线**走一段脱离尖角，再接着巡线。旋向锁不变，脱困后
-        # 仍按原方向绕——这不是翻旋向，是绕开一个凸角。
+        # ★ 岬角脱困（真机 00:14）：站在一个只有约 30° 陆地扇区的尖角上，
+        # sea 亮 22/24 个方向，切线往哪边都是水。此时**别再逐帧算切线**，
+        # 锁定"陆地扇区中心"连走 6 段走出尖角，再回正常巡线。
+        # 旋向锁不变，脱困后仍按原方向绕——这不是翻旋向，是绕过一个凸角。
         sea_dirs = getattr(w, "sea_dirs", None) or []
-        span = _sea_span(sea_dirs)
-        if span > 210:
-            land_dir = (sea + math.pi) % (2 * math.pi)
-            ang = _limit_turn(self.heading, land_dir, math.radians(45))
+        if _sea_span(sea_dirs) > 210 and self.cape_legs <= 0:
+            self.cape_legs = 6
+            self.cape_dir = _land_center(sea_dirs)
+        if self.cape_legs > 0 and self.cape_dir is not None:
+            self.cape_legs -= 1
+            ang = self.cape_dir
             self.heading = ang
             self.coast_legs += 1
             self.lap_dist += leg
