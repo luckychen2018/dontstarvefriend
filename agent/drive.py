@@ -240,7 +240,10 @@ class Drive:
             # 狩猎只在猎物很近时才打：鸟(robin/crow)受惊会飞，14 格外追着打
             # 全是白费（真机一晚上 hunt 13 次全"猎物跑了/没打中"）。8 格内
             # 还有可能追上，远了就放弃，把时间留给砍树挖矿推科技。
-            if w.nearest_huntable(8.0) is not None:
+            # 但兔子（rabbit）不会飞、能追上，14 格内都值得打——这是温带
+            # 稀疏地图最可靠的肉源，别和鸟一刀切只认 8 格。
+            if w.nearest_huntable(8.0) is not None or \
+                    any(str(e.get("prefab")) == "rabbit" for e in w.huntables(14.0)):
                 out.append(Option("hunt", {}, 0.55 + 0.35 * hd, 0.35,
                                   f"饱食 {w.hunger:.0%}，猎物就在跟前，打来吃"))
             # 只把"能安全吃下"的食物算作可吃的库存。food_total 把红蘑菇、
@@ -304,6 +307,19 @@ class Drive:
                                           0.66 + 0.50 * hd, 0.45,
                                           f"饱食 {w.hunger:.0%} 濒死，去已知食物点找 berries"))
                     else:
+                        # 视野里没有可采食物，不代表附近没有能打的猎物。这张
+                        # 温带地图食物源极稀（50 实体里才 1 浆果丛 1 胡萝卜），
+                        # 兔子（rabbit）是不会飞、能追上的稳定肉源——比鸟（robin/
+                        # crow 受惊即飞、8 格外白追）好打得多。第 36 次死亡
+                        # （D2 饱 33%→26%，_visible_food 一直 None，角色只会
+                        # explore 随机乱走，撞不到那仅有的食物点，夜里黑暗+饥饿
+                        # 双杀）就是漏了"附近有兔子可以打"。兔子 14 格内追得上，
+                        # 有就打，别傻乎乎乱走等饿死。
+                        rabbits = [e for e in w.huntables(14.0)
+                                   if str(e.get("prefab")) == "rabbit"]
+                        if rabbits:
+                            out.append(Option("hunt", {}, 0.66 + 0.50 * hd, 0.40,
+                                              f"饱食 {w.hunger:.0%}，附近有兔子，打来吃"))
                         out.append(Option("explore", {"legs": 2},
                                           0.55 + 0.50 * hd, 0.40,
                                           f"饱食 {w.hunger:.0%}，附近没吃的，得走出去找"))
@@ -458,8 +474,10 @@ class Drive:
             # 木头是一本/火坑/营火的硬材料。gain 抬到压过"常备底仓采草"——
             # 否则 AI 在 D0 死磕采草到 40，科技链（砍树→造一本）永远排不上
             # （真机：D0 17 次 gather 采草，chop 一次没轮到，一本缺 log×4）。
+            # cost 也从 0.45 降到 0.30：光抬 gain 不够——score=gain/(1+cost)，
+            # 0.68/1.45=0.47 还是输给采草的 0.66/1.32=0.50，有斧头也不砍树。
             out.append(Option("chop", {"target": 8}, 0.68 if w.count("log") < 4 else 0.50,
-                              0.45, f"木头 {w.count('log')} 个，砍点备着（一本4+火坑2+营火2）"))
+                              0.30, f"木头 {w.count('log')} 个，砍点备着（一本4+火坑2+营火2）"))
 
         # ---- 金矿：稀有资源，看到就挖 ----
         # 金块是科技链硬通货（一本 1 金、冰箱 2 金），金矿（rock2）比普通
@@ -496,7 +514,9 @@ class Drive:
         # 没轮到，一本缺 rocks×4，就是这里 gain 太低被采草压死。
         # mine 技能内部会先造镐子（枝+燧石），没燧石就失败降权，回到捡燧石。
         if w.is_day and w.count("rocks") < 20:
-            out.append(Option("mine", {"kind": "rocks", "target": 20}, 0.68, 0.45,
+            # cost 0.45→0.30：光抬 gain 不够，0.68/1.45=0.47 还是输给
+            # 采草的 0.66/1.32=0.50，有镐子也不挖石头、一本永远缺 rocks×4。
+            out.append(Option("mine", {"kind": "rocks", "target": 20}, 0.68, 0.30,
                               f"常备底仓：石头 {w.count('rocks')}/20"))
 
         # ---- 资源储备：燧石。斧头/镐子的命门 ----
@@ -508,8 +528,18 @@ class Drive:
         # 没有任何 Option 去捡，只有饿时（food=True）的 _pickup_nearby 顺手
         # 带一下——不饿时燧石躺在脚边也没人捡。补一个"捡燧石"的底仓项，
         # 让它像草枝石头一样成为常备，科技链才推得动。
+        #
+        # 但 flint 只能靠 pickup、不能 gather，它是否在附近取决于地图生成——
+        # 森林生态图（第 37/38/39 死）视野内根本没有 flint 掉落物，collect
+        # 反复"没捡够（0/4）"、然后 explore 2 段又回来 collect，一整天烧在这
+        # 个不存在的资源上，既不找食物（seeds 很快吃光）也不备过夜材料（草枝
+        # 归零），夜里黑暗/spider 收场。视野内没有 flint 时 collect 必败，该把
+        # gain 压到 explore 之下——扫图（explore）本身就是发现 flint 的手段，
+        # 让它去"路过发现"而不是"原地死磕"。
         if w.is_day and w.count("flint") < 4:
-            out.append(Option("collect", {"kind": "flint", "target": 4}, 0.75, 0.40,
+            has_flint_nearby = bool(w.dropped("flint"))
+            flint_gain = 0.75 if has_flint_nearby else 0.15
+            out.append(Option("collect", {"kind": "flint", "target": 4}, flint_gain, 0.40,
                               f"常备底仓：燧石 {w.count('flint')}/4（镐子斧头都要它）"))
 
         # ---- 白天把手上的火把收起来 ----
