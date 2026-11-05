@@ -66,11 +66,25 @@ def food_effect(name: str) -> dict | None:
 
 
 def is_safe_food(name: str) -> bool:
-    """能不能放心吃：不大量掉血、不大量掉理智。"""
+    """能不能放心吃：不大量掉血、不大量掉理智。
+
+    关键：蓝蘑菇 blue_cap 生吃 **回 20 血**（health=+20），却同时掉 15 理智
+    （sanity=-15）。旧的 `sanity >= -10` 把它一票否决成"不安全"，导致它在
+    森林生态（只有蘑菇、没浆果/胡萝卜）里被 drive 的 safe_food 过滤掉，
+    角色背着回血 20 的蓝蘑菇活活饿死（第 40 次死亡 starvation）。规则改为：
+    只要"明显回血"（health >= +5），sanity 的轻微负值（>= -20）就不构成否决
+    ——回血食物在缺血/饥饿时就是救命粮，掉 15 理智完全无所谓。绿蘑菇（-50
+    理智会刷影怪）、红蘑菇（-20 血）仍按原阈值判为有害。
+    """
     e = FOODS.get(name)
     if e is None:
         return True  # 未知食物默认当安全（避免漏吃）
-    return e.get("health", 0) >= -5 and e.get("sanity", 0) >= -10
+    health = e.get("health", 0)
+    sanity = e.get("sanity", 0)
+    if health >= -5 and sanity >= -10:
+        return True
+    # 明显回血的食物，容忍轻度掉理智（blue_cap +20 血 / -15 智）
+    return health >= 5 and sanity >= -20
 
 
 def is_harmful_food(name: str) -> bool:
@@ -78,11 +92,17 @@ def is_harmful_food(name: str) -> bool:
 
     阈值放宽到 -5：烤绿蘑菇 health=-1 但回 15 理智，是"好东西"不算有害；
     怪物肉 -20 血、生肉 -20 血 -15 理智才是真有害。
+    蓝蘑菇 +20 血 / -15 智是回血食物，不算有害（与 is_safe_food 对齐）。
     """
     e = FOODS.get(name)
     if e is None:
         return False
-    return e.get("health", 0) < -5 or e.get("sanity", 0) < -10
+    health = e.get("health", 0)
+    sanity = e.get("sanity", 0)
+    if health < -5 or sanity < -10:
+        # 明显回血的食物不算有害，哪怕轻度掉理智
+        return not (health >= 5 and sanity >= -20)
+    return False
 
 
 def cook_to(name: str) -> str | None:

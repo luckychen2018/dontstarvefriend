@@ -23,6 +23,14 @@ FOOD_WORDS = (
     # 整片沙漠地图的食物源被 food_total/_visible_food 全部忽略，角色在
     # 仙人掌丛里活活饿死（L003 第1/2死、以及本轮 D3 活体角色的死循环）。
     "cactus",
+    # 森林生态的蘑菇：饥荒里蘑菇的 prefab 是 blue_cap/green_cap/red_cap
+    # （采集物以 _cap 结尾），**不是** "mushroom"。上面那个 "mushroom" 匹配
+    # 不到任何真机物品。缺 "_cap" 时，bag_food()/food_total() 对 blue_cap/
+    # green_cap/red_cap 全部判"不是食物"——而 drive.FOOD_PRODUCTS 里明明有
+    # 这三个名（第 40 次死亡 starvation：背包有 blue_cap 回血 +20，却反复
+    # cook_and_eat 报"背包里没有吃的"，活活饿死）。用 "_cap" 精确匹配三种
+    # 蘑菇，不误伤 backpack（backpack 无 "cap" 子串）。
+    "_cap",
 )
 
 JUNK = {"poop", "guano", "rot", "spoiled_food", "ash"}
