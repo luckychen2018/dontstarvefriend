@@ -656,10 +656,20 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
         # 撞上去再折返，切线方向也不会被"撞树误判成海"带偏。
         sea_center = _sea_center(w.sea_dirs)
         if sea_center is not None:
+            # 贴海岸了 → 沿海切线绕一整圈
             if ctx.coast_start is None:
                 ctx.coast_start = w.pos
                 ctx.coast_dist = 0.0
             ctx.coast_walk = sea_center - math.pi / 2
+        else:
+            # 不贴海岸、但 60 格内有海 → 主动朝海走，先找到海岸线。
+            # 这是"沿海画大圈"缺的那一环：以前只有 8 格近采样，站内陆时
+            # sea 恒为空、coast_walk 永不设置，沿海绕永远不启动——不是做不了，
+            # 是眼睛太近视看不见海在哪。现在远采样补上，朝海走、贴岸、绕圈
+            # 串成一条完整的链。
+            far_center = _sea_center(w.sea_far)
+            if far_center is not None:
+                ctx.coast_walk = far_center
         tx, tz = _heading(ctx, w, leg_dist)
         ok, detail = ctx.goto(tx, tz, timeout=12.0)
         if ok:
@@ -1251,7 +1261,17 @@ def ensure_light(ctx: Ctx) -> tuple[bool, str]:
     if spare > 0 and not daytime:
         ok, _ = ctx.act("equip", name="torch")
         if ok:
-            return True, "换上备用火把"
+            # 换完要验货：换上的这根如果也是残渣（燃料还是 <25%），那换是
+            # 无效的——继续留着会下一轮又判 low、又回来换，两根残渣火把
+            # 在手里和背包之间来回切，角色被钉在原地空转换火把（第 35 次
+            # 死亡：夜里 22 秒原地换了 30+ 次火把，既没走也没找吃，天亮
+            # 饱 36% 出去找食被猎犬带走）。换完燃料没涨就往下走，去生营火
+            # 或造新火把，别在这个分支上打转。
+            w2 = ctx.refresh(force=True) or w
+            new_fuel = w2.hand_fuel
+            if new_fuel is None or new_fuel >= 0.25:
+                return True, "换上备用火把"
+            # 备用也是残渣，无效换，落回下面造新火把/生营火。
 
     if w.count("cutgrass") >= 2 and w.count("twigs") >= 2:
         ok, _ = ctx.act("craft", name="torch")

@@ -691,11 +691,18 @@ local function sample_state()
     table.insert(parts, string.format('"time_scale":%s', num(safe(function() return G.TheSim:GetTimeScale() end, nil), 2)))
     table.insert(parts, "},")
 
-    -- 地形采样：周围 8 个方向哪几个是海。这是上层"沿海绕、探全图"的真实依据。
+    -- 地形采样（两档）：
+    --   sea（8 格）：贴没贴海岸——近处就有海，说明已经在海边，沿海绕。
+    --   sea_far（60 格）：海在哪个方向——离海几十格也能看见，主动朝海走。
+    -- 之前只有 8 格这一档：角色站内陆时 8 格内没海、sea 恒为空，沿海绕
+    -- 的代码永远不触发，于是"沿海画大圈"一直没跑起来——不是做不了，是
+    -- 眼睛太近视，看不见海在哪。补一档远采样，先把海岸线方向告诉上层。
     local sea = sample_sea(px, pz, 8.0)
+    local sea_far = sample_sea(px, pz, 60.0)
     table.insert(parts, string.format(
-        '"ground":{"sea":[%s]},',
-        (sea ~= nil and #sea > 0) and table.concat(sea, ",") or ""
+        '"ground":{"sea":[%s],"sea_far":[%s]},',
+        (sea ~= nil and #sea > 0) and table.concat(sea, ",") or "",
+        (sea_far ~= nil and #sea_far > 0) and table.concat(sea_far, ",") or ""
     ))
 
     -- 核心配方可造状态：上层第一次能真实知道"现在能造什么"，而不是靠

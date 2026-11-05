@@ -64,6 +64,17 @@ class World:
         except (TypeError, ValueError):
             return []
 
+    @property
+    def sea_far(self) -> list[int]:
+        """60 格内、哪个方向有海（角度）。sea 是"贴海岸"（8 格），这个是
+        "海在哪个方向"（远采样）——角色站内陆几十格外也能知道海岸线朝哪，
+        于是能主动朝海走，而不是等往返扫描慢慢推到海边。
+        """
+        try:
+            return [int(a) for a in self.ground.get("sea_far") or []]
+        except (TypeError, ValueError):
+            return []
+
     # ---------- 时间 ----------
 
     @property
@@ -294,7 +305,10 @@ class World:
         }
         # 会主动攻击玩家、但引擎没打 hostile 标签的（护巢/领地型）。高脚鸟
         # tallbird 就是典型——不识别就会被活活打死、既不躲也不反击。
-        AGGRESSIVE = {"tallbird"}
+        # frog（青蛙）同理：没 hostile 标签，但会主动跳咬靠近的玩家，
+        # 蛙雨时成群出现，不识别就是站着被一群青蛙磨死（第 32 次死亡
+        # L001 D2，hp 100%→73%→0，snap cause=frog，全程 threat=false）。
+        AGGRESSIVE = {"tallbird", "frog"}
 
         out = []
         for e in self.entities:
