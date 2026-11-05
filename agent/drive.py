@@ -218,10 +218,21 @@ class Drive:
         if _mode.MODE.phase == "gather" and not any(
                 o.skill in ("gather", "chop", "mine", "pickup", "collect")
                 for o in opts):
+            # ★ 技能要按物资类型选。真机 00:07 抓到"gather(flint) 超时"：
+            # flint / rocks 是地上的掉落物，只能 collect/pickup，发 gather
+            # 指令引擎根本不认（drive.py:729 的注释早就写过这件事）。
+            # 草和树枝才是采集物。选错技能 = 补货永远失败 = 形态卡到超时。
+            _by_skill = {
+                "cutgrass": ("gather", "product"),
+                "twigs": ("gather", "product"),
+                "flint": ("collect", "kind"),
+                "rocks": ("collect", "kind"),
+            }
             _core, _goals = _mode.CORE_GOALS, _mode.GATHER_GOALS
             _pick = min(_core, key=lambda q: (w.count(q) / max(1, _goals[q]), q))
+            _skill, _arg = _by_skill.get(_pick, ("gather", "product"))
             opts.append(Option(
-                "gather", {"product": _pick, "target": _goals[_pick]},
+                _skill, {_arg: _pick, "target": _goals[_pick]},
                 1.0, 0.15,
                 f"形态：在家补货 {_pick}（{w.count(_pick)}/{_goals[_pick]}）"))
         # 自强化 L0：经验表（refine 归纳、数据驱动）先过一遍——
