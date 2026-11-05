@@ -301,12 +301,27 @@ class Drive:
                     o.gain = min(o.gain, 0.12)
                     o.cost += 0.8
         elif _ph in ("approach", "coast"):
+            # ★★ 饥饿时巡线必须给觅食让路。真机 07:43 铁证：饱 0%、血
+            # 27%→21% 每秒掉 1%，_options() 明明已把 explore 压到 0.22
+            # （hunger<0.35 降权），但那段调整在**这里之前**算完，形态
+            # 提权 max(gain,1.25) 又把它顶回去，还把 gather 压到 0.30——
+            # explore 被选中后自己拒绝执行（饱<12% 拒走），hunt/gather/
+            # pickup 全被埋没，人站在原地掉血饿死。两套调整打架时，
+            # 保命必须赢。
+            _starving = w.hunger < 0.35
             for o in opts:
                 if o.skill == "explore":
-                    o.gain = max(o.gain, 1.25)
-                    o.cost = min(o.cost, 0.12)
-                elif o.skill in ("gather", "chop", "mine", "pickup", "collect"):
+                    if not _starving:
+                        o.gain = max(o.gain, 1.25)
+                        o.cost = min(o.cost, 0.12)
+                elif o.skill in ("chop", "mine"):
+                    # 木头石头不救人，任何时候都别打断巡线去砍挖
                     o.gain = min(o.gain, 0.30)
+                elif o.skill in ("gather", "pickup", "collect"):
+                    # 顺手采集照旧压着（路上 _harvest_passing 会捡）；
+                    # 饥饿时放开——采集食物就是保命动作
+                    if not _starving:
+                        o.gain = min(o.gain, 0.30)
         elif _ph == "settled":
             # 真机 00:20 误判"绕完一圈"后 explore 落到 fog 航点，出现
             # 98 格一段的大跳，人瞬间被拽进内陆。探路完成后主任务应该
@@ -457,7 +472,13 @@ class Drive:
                         # 饱食 19%→0% 活活饿死）。濒死时猎物得**贴脸**（<6 格）
                         # 才值得赌一枪，远了就老实去采已知食物点——那才是
                         # 稳定不跑的食物，不会浪费濒死的时间。
-                        if w.nearest_huntable(6.0) is not None:
+                        # 12 格而不是 6 格（真机 07:43 饿死复盘）：蝴蝶是
+                        # 沼泽边唯一稳定的食物源，翅膀 8 饱食、一碰就死，
+                        # 飞得慢完全追得上——但它们在花丛间 10~25 格游荡，
+                        # 6 格阈值等于永远够不着，人站在三只蝴蝶中间饿死。
+                        # 鸟（robin/crow）受惊即飞的老教训仍在：hunt 技能
+                        # 追丢一次只费一 tick，比站着饿死强。
+                        if w.nearest_huntable(12.0) is not None:
                             out.append(Option("hunt", {}, 0.82 + 0.50 * hd, 0.40,
                                               f"饱食 {w.hunger:.0%} 濒死，猎物就在跟前，打来吃"))
                         out.append(Option("gather", {"product": "berries", "target": 4},

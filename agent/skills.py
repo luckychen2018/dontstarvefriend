@@ -1396,11 +1396,12 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
         # 真机 00:23 hp33% / 饱40%，连刷 5 次"体力撑不住了"、人一步没动，
         # 而 drive 那边给出的意图偏偏是"附近没吃的，得走出去找"——
         # 拒绝条件和选它的条件互相打架，形成空转。
-        # 只有真快死了（<15%）或眼前有威胁（走过去会被咬死）才停步；
-        # 否则走动本身既是找食物，也是探路，别拦。
+        # ★★ 饥饿条款整个删掉（真机 07:43 饿死复盘）：DS 饱食按**时间**
+        # 掉，和走不走路无关——饱 0% 时站着掉血、走着也掉血，唯一生路是
+        # 走到食物跟前。拒绝走 = 原地等死，真机就是站在沼泽边 1%/秒 掉血
+        # 到死的。只留两条真的该停的：快被打死（<15%）、低血+眼前有威胁。
         _threats = w.threats() if hasattr(w, "threats") else []
-        if (w.hp < 0.15 or (w.hp < 0.35 and _threats)
-                or w.hunger < 0.12):
+        if w.hp < 0.15 or (w.hp < 0.35 and _threats):
             return False, (f"体力撑不住了（饱 {w.hunger:.0%} 血 {w.hp:.0%}），"
                            f"先停下处理再走")
         # ★★★ fog 路线优先（契约第 5 节）：fog 可用时**直接从航点走**，
@@ -2773,6 +2774,14 @@ def flee(ctx: Ctx, speed: float | None = None) -> tuple[bool, str]:
     safe = min(14.0 + gap * 1.2, 19.0)
     legs_cap = 2 if gap <= 0 else min(9, 3 + int(gap))   # 蜘蛛2段 hound7段 rook9段
     seg = 15.0 + gap                  # 段长也跟着速度差走
+    # ★ 比人慢/定点的威胁（触手速度 0、蜘蛛 3 < 人 6）不值得退 30 格：
+    # 真机 07:39 西角，explore 往西 40 格 → 触手 18 格内 → flee 2×15 拽回
+    # 东边 → explore 再往西……来回横跳把整条饥饿烧光，零推进。跑得赢它
+    # 就只退一小段（10 格足够脱离它的攻击圈），危险方位记忆
+    # （danger_legs）会让后面几段自己绕开，人贴着角就过去了。
+    if gap <= 0:
+        legs_cap = 1
+        seg = 10.0
 
     if getattr(ctx, "_fleeing", False):
         return True, "逃跑已在进行"
