@@ -37,6 +37,7 @@ import strategy
 RESTOCK_LOW = 6        # 跌破这个才启动补货（够造 2 把火把/1 堆营火的安全线）
 RESTOCK_HIGH = 20      # 一次补到这个量（1 组），补完立刻撒手
 RESTOCK_MAX_TICKS = 30 # 补不到就放弃（附近没资源），别死磕成新的空转
+RESTOCK_COOLDOWN_TICKS = 12  # 采不到放弃后，这 product 冷却几轮才允许重启补货
 
 
 @dataclass
@@ -112,18 +113,35 @@ class Drive:
         self.restock: str | None = None
         self.restock_ticks = 0
         self.restock_fails = 0
+        # 补货冷却：某产品因"这一带采不到"被放弃后，记录放弃的 tick，
+        # 冷却期内不再为它重启补货任务。否则 restock=None 的下一轮，
+        # grass 仍 < RESTOCK_LOW，_options 会立刻重启 cutgrass 补货，
+        # 又变回"采不到 → 放弃 → 立刻重启"的空转，修复等于没修。
+        self.restock_cooldown: dict[str, int] = {}
+        self._tick = 0
 
     def note_result(self, skill: str, ok: bool) -> None:
         self.streak = 0 if ok else self.streak + 1
         if self.restock is None:
             return
         if ok:
-            self.restock_fails = 0
+            # 只有补货任务本身的采集成功才重置"连续失败"计数。
+            # 旧版对任何成功都清零：_guard 连续 3 次采不到后强制切 explore，
+            # explore 走通了就 note_result("explore", True) 把 restock_fails
+            # 洗白——于是"采不到就放弃补货"永远触发不了，restock 一直锁着
+            # cutgrass，角色陷进 gather 超时 → explore 换向 → gather 超时的
+            # 碎片化空转（推进效率个位数、掉头率 20%+ 的直接来源）。
+            # 无关动作成功不该为补货任务"续命"。
+            if skill == "gather":
+                self.restock_fails = 0
         elif skill == "gather":
             self.restock_fails += 1
             if self.restock_fails >= 3:
                 # 这一带采不到（资源枯竭/被卡住）。别把补货任务变成新的
                 # 死循环，放手让 explore 换地方——它本来就是找资源的手段。
+                # 记下冷却：这 product 短时间内不再重启补货，避免
+                # "放弃 → 草仍 <LOW → 立刻重启 → 又失败"的空转。
+                self.restock_cooldown[self.restock] = self._tick + RESTOCK_COOLDOWN_TICKS
                 self.restock = None
                 self.restock_ticks = 0
                 self.restock_fails = 0
@@ -133,6 +151,7 @@ class Drive:
         # 记住当前世界：_guard 判断"能不能换方向"要用它。
         # 夜里没光的时候换方向等于送死，这个信息只有这里拿得到。
         self._w = w
+        self._tick += 1
         # 补货任务收尾：补到上限就撒手（去做下一件事），或超时放弃。
         # 放在 _options() 之前，保证这一轮就能看到"任务已结束"，
         # 不会多采一格、然后又因为别的动作分更高而半途折返。
@@ -454,14 +473,26 @@ class Drive:
                 # **完全不产生采集选项**，角色去干正事（沿海绕圈 / 推科技）。
                 # 这就是用户说的"满足一组就去做下一件事，消耗到一定程度再补"。
                 if self.restock is None:
+                    # 冷却期内不重启：这 product 刚因"采不到"被放弃过，
+                    # 立刻重启只会重蹈覆辙。让 explore 先走出这片秃地。
+                    def _cooling(product: str) -> bool:
+                        until = self.restock_cooldown.get(product)
+                        return until is not None and self._tick < until
+
                     # 两样都缺时先补更缺的那一样，避免"草 20 枝 0"的失衡
                     # （旧版草采满才轮到枝，夜里造不出火把死过好几次）。
                     if grass < RESTOCK_LOW and twigs < RESTOCK_LOW:
                         self.restock = "twigs" if twigs <= grass else "cutgrass"
-                    elif grass < RESTOCK_LOW:
+                    elif grass < RESTOCK_LOW and not _cooling("cutgrass"):
                         self.restock = "cutgrass"
-                    elif twigs < RESTOCK_LOW:
+                    elif twigs < RESTOCK_LOW and not _cooling("twigs"):
                         self.restock = "twigs"
+                    elif grass < RESTOCK_LOW or twigs < RESTOCK_LOW:
+                        # 两样都欠底仓但都在冷却（附近真没资源）→ 不锁补货，
+                        # 落到底下的 explore 兜底去换地方，等冷却过了再补。
+                        self.restock = None
+                    else:
+                        self.restock = None
                     if self.restock is not None:
                         self.restock_ticks = 0
                         self.restock_fails = 0
@@ -627,11 +658,20 @@ class Drive:
             out.append(Option("collect", {"kind": "flint", "target": 4}, flint_gain, 0.40,
                               f"常备底仓：燧石 {w.count('flint')}/4（镐子斧头都要它）"))
 
-        # ---- 白天把手上的火把收起来 ----
-        # 火把只烧 75 秒，白天举着纯属干烧：到黄昏就没得用了。
-        # 这条是"省着用"而不是"补缺口"，收益不高但代价几乎为零。
-        if w.phase == "day" and w.equipped == "torch":
-            out.append(Option("unequip", {}, 0.22, 0.05, "天亮了，火把收起来，别白烧"))
+        # ---- 天没黑就把手上的火把收起来（day + dusk）----
+        # 火把装备在手上就持续烧燃料（一根只烧 75 秒）。黄昏造出来时引擎
+        # 会自动装备，若不主动收，一整个下午/黄昏白烧掉大半根。
+        #
+        # ★ 旧版这条 gain 只有 0.22 / score 0.21，压不过 explore(0.62)、
+        # 补货(0.80)、捡燧石(0.75)——几乎永远选不上，正是用户看到的
+        # 「火把从来不会主动收起来」。收火把代价近乎为零、收益是省下一整根
+        # 燃料，给到 0.95 / cost 0.02（score 0.93）压过一切囤料与探索。
+        # 夜里没光那条 1.00 只在 is_night 触发，两者条件互斥不冲突。
+        # 范围用 not is_night：黄昏天也没黑，同样不需要光。
+        if not w.is_night and w.equipped == "torch":
+            fuel = f"（燃料剩 {w.hand_fuel:.0%}）" if w.hand_fuel is not None else ""
+            out.append(Option("unequip", {}, 0.95, 0.02,
+                              f"{w.phase} 天没黑，火把收进包别白烧{fuel}"))
 
         # ---- 生火堆：夜里既能照明又能烤东西，是"能生火"这个目标的落点 ----
         # 火把只烧 75 秒、只能照明；火堆能烧 270 秒、能烤、能取暖。

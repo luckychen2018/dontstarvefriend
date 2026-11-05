@@ -203,6 +203,30 @@ def recent_skills(n: int = 120) -> dict:
         return {}
 
 
+def recent_mod_cmds(n: int = 300) -> dict:
+    """从 mod 的指令日志统计最近真正发给游戏的命令，用来核对资源纪律。
+
+    「不满就一直带在身上」= 背包没满就不该出现 drop；
+    「天没黑不点火把」= day/dusk 时手上不该是 torch，且 unequip 应出现。
+    """
+    out = {"drop": 0, "unequip": 0, "equip": 0, "craft_torch": 0}
+    try:
+        lines = (MOD / "probe_log.txt").read_text(
+            encoding="utf-8", errors="replace").splitlines()[-n:]
+        for line in lines:
+            if "cmd=drop" in line:
+                out["drop"] += 1
+            elif "cmd=unequip" in line:
+                out["unequip"] += 1
+            elif "cmd=equip" in line:
+                out["equip"] += 1
+            elif "cmd=craft" in line and "torch" in line:
+                out["craft_torch"] += 1
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
 def world_memory() -> dict:
     """本地策略自己记的探图成果（注意：worldmap_state 跨世累积）。"""
     try:
@@ -256,7 +280,11 @@ def build() -> dict:
     mem = world_memory()
     health = kernel_health(log)
     skills = recent_skills()
+    cmds = recent_mod_cmds()
 
+    inv_len = len(p.get("inventory") or [])
+    slots = 20 if (p.get("equipped") == "backpack"
+                   or int(counts.get("backpack", 0) or 0) > 0) else 15
     prefabs = [str(e.get("prefab")) for e in ents]
     sea = ground.get("sea") or []
     sea_far = ground.get("sea_far") or []
@@ -304,6 +332,17 @@ def build() -> dict:
             "has_flowerhat": (p.get("equipped") == "flowerhat"
                               or counts.get("flowerhat", 0) > 0),
         },
+        "discipline": {
+            "phase": w.get("phase"),
+            "equipped": p.get("equipped"),
+            "hand_fuel": p.get("hand_fuel"),
+            "bag_used": inv_len,
+            "bag_slots": slots,
+            "is_full": inv_len >= slots,
+            "torch_lit_in_daytime": (w.get("phase") != "night"
+                                     and p.get("equipped") == "torch"),
+            "recent_cmds": cmds,
+        },
         "movement": mv,
         "world_memory": mem,
         "recent_skills": skills,
@@ -316,6 +355,17 @@ def hints(r: dict) -> list[str]:
     """规则化提示：只提示『哪里可疑』，改不改策略由 AI 判断。"""
     h = []
     mv, it, hp = r["movement"], r["intent"], r["player"]
+    d, c = (r.get("discipline") or {}), (r.get("discipline") or {}).get("recent_cmds") or {}
+    if d.get("torch_lit_in_daytime"):
+        h.append(f"{d.get('phase')} 天没黑却举着火把（燃料 "
+                 f"{d.get('hand_fuel')}）：白烧一根 75 秒。检查 drive 的"
+                 "unequip Option 是否压过探索/补货，以及 craft 造完火把后"
+                 "引擎自动装备有没有被立刻收回。")
+    if c.get("drop", 0) > 0 and not d.get("is_full"):
+        h.append(f"最近 300 条指令里有 {c['drop']} 次 drop，而当前背包还有 "
+                 f"{int(d.get('bag_slots', 15)) - int(d.get('bag_used', 0))} 格空位。"
+                 "若这些 drop 发生在满包时刻属正常；否则违反『不满就不丢』，"
+                 "检查 drop_junk 的 is_full 闸门。")
     if (mv.get("turn_rate") or 0) > 20:
         h.append(f"掉头率 {mv['turn_rate']}% > 20%：移动碎片化，检查 drive 的"
                  "补货滞回(RESTOCK_LOW/HIGH)与探索动量是否又被别的动作打断。")
@@ -362,6 +412,10 @@ def hints(r: dict) -> list[str]:
 def render_md(r: dict) -> str:
     mv, it, mem = r["movement"], r["intent"], r["world_memory"]
     hp = r["player"]
+    d = r.get("discipline") or {}
+    c = d.get("recent_cmds") or {}
+    fuel = (f"，燃料 {d['hand_fuel']:.0%}"
+            if d.get("hand_fuel") is not None else "")
     lines = [
         f"# 自检报告 · {r['stamp']}",
         "",
@@ -393,6 +447,16 @@ def render_md(r: dict) -> str:
         f"已戴花环：{'是' if it.get('has_flowerhat') else '否'}"
         + ("  ← 该造了" if (it.get("petals", 0) >= 12
                           and not it.get("has_flowerhat")) else ""),
+        "",
+        "## 资源纪律（不满就不丢 / 天没黑不点火把）",
+        f"- 背包 {d.get('bag_used')}/{d.get('bag_slots')} 格，"
+        f"满包：{'是' if d.get('is_full') else '否'}；"
+        f"手上是 {d.get('equipped') or '空'}{fuel}",
+        f"- {d.get('phase')} 天没黑却举着火把（白烧）："
+        f"{'是' if d.get('torch_lit_in_daytime') else '否'}",
+        f"- 最近 300 条 mod 指令：drop={c.get('drop')} "
+        f"unequip={c.get('unequip')} equip={c.get('equip')} "
+        f"造火把={c.get('craft_torch')}",
         "",
         "## 移动质量（当前这一世，最近 200 个坐标）",
         f"- 总路程 {mv['distance']} 格 / 净位移 {mv['net']} 格"

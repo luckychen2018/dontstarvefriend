@@ -187,7 +187,8 @@ def pickup_score(name: str, counts: dict, free_slots: int,
     """该不该顺手捡这一件：分数越高越该捡，负数=别捡。
 
     hungry / low_sanity 都是 0~1 的「缺口程度」（1 = 最急）。
-    用户要求：基础料囤到两组或背包快满就不捡、没达到就多捡；
+    用户定调：只要背包不满，东西可以一直带在身上，**不存在主动扔**；
+    「两组」只是停止「专门去采」的阈值，不是拒绝顺路捡、更不是丢。
     食物随饥饿加权；花瓣随理智缺口加权；捡多少不能写死。
     """
     if free_slots <= 0:
@@ -200,9 +201,12 @@ def pickup_score(name: str, counts: dict, free_slots: int,
     if tier <= 0 or target <= 0:
         return -1.0
     have = int(counts.get(name, 0))
-    if have >= target:
-        return -1.0          # 够了，不捡（用户：两组 / 满了就不捡）
-    shortage = 1.0 - have / max(target, 1)
+    # ★「够了」只是**不再专门去采**（gather/mine 的 target 由 drive 管），
+    # 不等于顺路看到也不捡、更不等于丢。用户明确：只要背包不满，东西可以
+    # 一直放在身上，不存在主动扔；只有满包才考虑丢最没用的。
+    # 所以够了仍给 tier 基础分（会顺手捡，但排在缺料后面），缺口加成归零。
+    # 背包紧时下面的「free<=2 且 tier<4 重罚」自然把低价值物筛掉。
+    shortage = max(0.0, 1.0 - have / max(target, 1))
     score = tier * 10.0 + shortage * 10.0
     if e.get("food"):
         score += hungry * 16.0

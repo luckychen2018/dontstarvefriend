@@ -426,7 +426,9 @@ def _torch_conflict(w: World) -> str | None:
     不干这趟活。所有需要"手持工具"的技能（chop/mine/hammer/fight）开工前
     都要过这一道闸。
     """
-    if w is not None and w.equipped == "torch" and not w.is_day:
+    # 只有真正的夜晚才需要护住手里的光。旧版用 `not is_day`（含 dusk），
+    # 黄昏天还没黑、光本来就无用，误举的火把反而会把砍树/挖矿全挡住。
+    if w is not None and w.equipped == "torch" and w.is_night:
         return "夜里举着火把，换工具会丢光"
     return None
 
@@ -916,11 +918,11 @@ def _pickup_nearby(ctx: Ctx, limit: int | None = 3, food: bool = True,
                        radius=10, wait=1.2)[0]:
                 return
 
-    # 背包紧了就不再捡杂料，把格子留给食物。
-    # 留 3 格余量（15 格时是 12，背上 20 格背包后自动放宽到 17）——
-    # 写死 12 会让新买的 5 格永远用不上。
-    if len(w.inventory) > w.bag_slots - 3:
-        return
+    # 不再因为「只剩 3 格」就整体放弃顺路捡。用户明确：只要背包不满，
+    # 东西都可以一直放在身上，不存在主动扔；只有满了才考虑丢没用的。
+    # 格子紧时由 pickup_score 的「free<=2 且 tier<4 重罚」把低价值物
+    # 筛掉，金子/食物/燧石这些高价值照样捡——那正是快满时最该捡的。
+    # 旧版在这里提前 return，把最后 3 格白白空着。
 
     # 掉落物距离阈值：饿时放宽到 22（seeds 常在 15~20 格外）；
     # explore 传了 heading 时放宽到 16，但**只捡前方扇区**，所以不会折返；
@@ -1068,17 +1070,20 @@ def unequip(ctx: Ctx) -> tuple[bool, str]:
 
 @skill
 def drop_junk(ctx: Ctx, keep_petals: int = 12) -> tuple[bool, str]:
-    """背包满了就清一格垃圾出来（判断全查策略知识层）。
+    """背包满了才清一格垃圾出来（判断全查策略知识层）。
 
-    只在"满了"的时候动手。丢一整堆（mod 的 drop 丢整 stack）。
-    keep_petals 保留只为兼容旧调用；花瓣是否有用由 strategy.is_junk
-    统一判断——攒着造花环时**绝不丢**。
+    用户定调：物品可以一直放在身上，**只要背包不满就不存在"扔"这回事**；
+    只有满了才考虑丢最没用的。所以这里是全项目唯一允许发 drop 的地方，
+    且第一道闸就是 is_full——"某种材料囤够了"从来不是丢的理由。
+
+    丢一整堆（mod 的 drop 丢整 stack）。keep_petals 保留只为兼容旧调用；
+    花瓣是否有用由 strategy.is_junk 统一判断——攒着造花环时**绝不丢**。
     """
     w = ctx.refresh()
     if not w:
         return False, "读不到状态"
     if not w.is_full:
-        return True, "背包还有空位，不用清"
+        return True, "背包还有空位，不用清（不满就一直带在身上）"
     counts = w.counts or {}
     has_hat = (w.equipped == "flowerhat" or counts.get("flowerhat", 0) > 0)
     # 越没用（tier 越低）越先丢
@@ -1445,6 +1450,14 @@ def craft(ctx: Ctx, name: str = "axe", count: int = 1) -> tuple[bool, str]:
             # 已经自动装备了就不用再 equip（再 equip 会在背包里找不到，白报错）。
             if want_equip and w2.equipped != name:
                 ctx.act("equip", name=name)
+            # ★ 火把例外：引擎 builder 造完可装备物品会**自动装备到手上**。
+            # 黄昏备的火把一造出来就举着开始烧（一根只烧 75 秒），等真正
+            # 天黑时燃料已经烧掉一大半甚至烧光——用户看到的「下午就把火把
+            # 点上了」正是这里。天没黑一律立刻收进背包，等 night 到了再由
+            # ensure_light 举起来。want_equip=False 只是"不主动装备"，
+            # 挡不住引擎的自动装备，必须显式 unequip。
+            if name == "torch" and not w2.is_night and w2.equipped == "torch":
+                ctx.act("unequip", wait=1.0)
             ctx.say(ctx.persona.line("craft", f"{name}。好了。"))
             ctx.memory.event("craft", f"造了 {name}", w2.day)
             return True, f"造了 {name}"
@@ -1468,8 +1481,18 @@ def ensure_light(ctx: Ctx) -> tuple[bool, str]:
     # 只有真正的夜晚（night）才需要光。用户点破"火把黄昏就点了"——
     # 黄昏该干活/赶路，而不是烧着一根火把等天黑。
     daytime = w.phase != "night"  # day 和 dusk 都不需要光
-    if daytime and w.equipped == "torch" and not low:
-        return True, "天没黑，火把先留着"
+    if daytime:
+        if w.equipped == "torch":
+            # ★ 旧版这里是 `return True, "天没黑，火把先留着"`——**根本没收**，
+            # 火把装备在手上就持续烧燃料，一整个下午/黄昏白烧掉一根。
+            # 用户原话：「你的火把从来不会主动收起来…下午有时候就点上了」。
+            # 必须真的发 unequip 把火把收回背包（fueled 组件在卸下时停止消耗）。
+            ok, detail = ctx.act("unequip", wait=1.0)
+            return (True, "天没黑，把火把收进包了，别白烧燃料") if ok \
+                else (False, f"火把没收起来（{detail}）")
+        # 天没黑就不需要光。备火把是 drive 黄昏那条 craft Option 的事，
+        # 这里绝不能往下走去"造火把/生营火"——那是白烧材料。
+        return True, "天没黑，不需要光"
 
     if w.equipped == "torch" and not low:
         return True, "手持火把"
