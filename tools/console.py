@@ -69,6 +69,39 @@ def retire_pid_file(path) -> None:
         pass
 
 
+def pid_start_time(pid: int) -> float | None:
+    """进程创建时间（epoch 秒）。拿不到返回 None。
+
+    用来识别 Windows **PID 复用**：内核被强杀后 logs/kernel.pid 里留着旧
+    pid，系统很快把同一个号发给别的进程（pythonw、node、甚至游戏本体）。
+    面板只看「这个 pid 活着」就会以为内核还在，点「开始」直接返回
+    "AI 已在运行（由外部启动）"——用户看到的就是点了没反应。
+    真内核写 pid 文件的瞬间进程才创建，所以创建时间不会晚于文件时间太多；
+    晚很多就说明这个号已经被别人占了，登记文件作废。
+    """
+    if pid <= 0:
+        return None
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return None
+    try:
+        created = ctypes.c_ulonglong()
+        exited = ctypes.c_ulonglong()
+        kern = ctypes.c_ulonglong()
+        user = ctypes.c_ulonglong()
+        ok = kernel32.GetProcessTimes(handle, ctypes.byref(created),
+                                      ctypes.byref(exited), ctypes.byref(kern),
+                                      ctypes.byref(user))
+        if not ok:
+            return None
+        # FILETIME：1601-01-01 起的 100 纳秒
+        return created.value / 1e7 - 11644473600.0
+    finally:
+        kernel32.CloseHandle(handle)
+
+
 def pid_alive(pid: int) -> bool:
     """进程还在不在。
 
@@ -146,6 +179,13 @@ class Console:
         # 内核重启中标志：杀进程是异步的（后台线程），期间再触发就跳过，
         # 否则死亡时 watchdog + 热更新一起触发，会并发杀/起多个内核。
         self._restarting = False
+        # 「停止」是异步的：taskkill 在后台线程跑，点下去的那一刻 self.proc
+        # 还活着。用户在几百毫秒内又点「开始」，start_agent 看到 proc 活着
+        # 就 return「AI 已经在跑了」，紧接着后台把进程杀掉——结果是想启动
+        # 却没启动，面板也不报错。这正是"点停止再点开始，没反应"的根因。
+        # 所以停止期间记两个标志：正在停(_stopping)、停完要启动(_pending_start)。
+        self._stopping = False
+        self._pending_start = False
         # 外部内核查询的缓存（tasklist 不便宜，refresh 0.7 秒一轮）
         self._ext_check_at = 0.0
         self._ext_alive = False
@@ -296,19 +336,29 @@ class Console:
                                    creationflags=_NO_WINDOW)
                     self._cleanup_pid_files(ext)
             self.proc = None
-        finally:
-            self._restarting = False
+        except Exception:  # noqa: BLE001
+            pass
+        # 注意：_restarting 不能在这里复位。杀完到 finish 拉起新内核之间有个
+        # 空窗（self.proc=None、pid 文件刚清），这时用户点「开始」会看到
+        # "没在跑"→ 再拉一个内核，而 finish 马上又拉一个 = 双内核抢 cmd.json。
+        # 复位交给 finish（主线程、新内核已经就位之后）。
 
         def finish() -> None:
             self.log_pos = 0
             self._spawn_kernel()
             if self.proc is not None:
                 self.log(f"内核已热重启（{self.agent_mode}，pid {self.proc.pid}）", "ok")
+            self._restarting = False
+            # 热重启期间用户按过「开始」：新内核已经在了，清掉挂起的意图，
+            # 别留到下一次停止时莫名多启动一次。
+            if self._pending_start:
+                self._pending_start = False
+                self.log("AI 已按你的要求重新接管", "ok")
 
         try:
             self.root.after(0, finish)
         except Exception:  # noqa: BLE001 - 面板已关，after 会抛
-            pass
+            self._restarting = False
 
     def _should_auto_restart(self) -> bool:
         """内核意外退出时，要不要自动拉起。三道闸防误拉/防死循环：
@@ -848,16 +898,44 @@ class Console:
             pid = int(path.read_text(encoding="utf-8").strip())
         except Exception:  # noqa: BLE001
             return None
-        return pid if pid_alive(pid) else None
+        if not pid_alive(pid):
+            return None
+        # PID 复用校验（见 pid_start_time 注释）。容差 30 秒足够宽——内核
+        # 写文件就在启动那一两秒内，而时钟/文件系统精度差异也吃不掉 30 秒。
+        started = pid_start_time(pid)
+        try:
+            stamp = path.stat().st_mtime
+        except OSError:
+            stamp = None
+        if started is not None and stamp is not None and started > stamp + 30:
+            retire_pid_file(path)
+            return None
+        return pid
 
     def start_agent(self) -> None:
         self.ai_stopped = False
+        # 停止/热重启还在后台跑时点「开始」：此刻 self.proc 还活着（或正被替换），
+        # 走下面的判断会得到"AI 已经在跑了"并直接返回，随后后台把进程杀掉——
+        # 想启动却被自己拦下，用户看到的就是「点开始没反应」。
+        # 正确做法是记下意图，等后台收尾时自动接着启动。
+        if self._stopping or self._restarting:
+            self._pending_start = True
+            self.lbl_plan.config(text="正在切换…", fg=DIM)
+            self.log("内核正在切换，稳下来之后立刻启动…", "info")
+            return
+        # 人手动的启动优先：清掉 watchdog 的限流计数，否则连续几次手动
+        # 停/开之后，_should_auto_restart 会以「60 秒内崩溃 3 次」为由拒绝，
+        # 面板上就变成了"点了没反应"。
+        self._auto_restart_count = 0
         if self.proc is not None and self.proc.poll() is None:
             self.log("AI 已经在跑了", "info")
             return
+        # 自己那个 Popen 已经退了：清掉，免得后面的 returncode 误判文案
+        if self.proc is not None and self.proc.poll() is not None:
+            self.proc = None
         ext = self._external_kernel()
         if ext is not None:
-            self.log(f"AI 已在运行（内核 PID {ext}，由外部启动），不会重复启动", "info")
+            self.log(f"AI 已在运行（内核 PID {ext}），不会重复启动", "info")
             return
 
         try:
@@ -865,6 +943,9 @@ class Console:
         except Exception:  # noqa: BLE001
             st = None
         if not st:
+            # 这条以前只是往日志里塞一行，面板主标签还停在「AI 已停止」，
+            # 看上去和"点了没反应"一模一样。把原因顶到标签上。
+            self.lbl_plan.config(text="未读到游戏状态", fg=WARN)
             self.log("还没读到游戏状态：先在游戏里进世界，确认 mod 已加载", "err")
             return
 
@@ -936,6 +1017,10 @@ class Console:
         """
         self.ai_stopped = True
         self._was_alive = False
+        # 停止期间禁止"已在运行"的短路判断，见 start_agent 注释。
+        self._stopping = True
+        # 用户按了停止就是要停，撤销之前排队的启动意图。
+        self._pending_start = False
         # 让游戏自己停手：取消排队动作 + 停住走位 + 让连挥让位。
         self.send("stop")
         self.lbl_plan.config(text="（已停止）", fg=DIM)
@@ -950,10 +1035,17 @@ class Console:
         killed = self._kill_kernels()
 
         def report() -> None:
+            self._stopping = False
             if killed:
                 self.log(f"AI 已停止（内核 {'/'.join(str(k) for k in killed)}）", "info")
             else:
                 self.log("AI 本来就没在跑，已让游戏取消当前动作", "info")
+            # 停→开 在几百毫秒内连续点的情况：这时候才真正安全启动，
+            # 早了会被上面正在死的旧进程挡住（见 start_agent 注释）。
+            if self._pending_start:
+                self._pending_start = False
+                self.log("旧内核已停稳，继续启动 AI", "info")
+                self.start_agent()
 
         try:
             self.root.after(0, report)
@@ -1017,6 +1109,16 @@ class Console:
             # 否则下次点停止还要先花一次 tasklist 去验尸。
             # 用写 0 而不是 unlink：删文件会触发安全删除钩子弹透明终端窗口。
             retire_pid_file(reg_dir / f"{pid}.pid")
+            # logs/kernel.pid 同样要清。它是"最后启动的那个内核"的登记，
+            # 停止后留着旧号码，Windows 一旦把该 PID 发给别的进程
+            # （游戏、node、下一个 pythonw 都有可能），_external_kernel 就会
+            # 误判"内核还在跑"，用户点「开始」直接被拦住，表现为点了没反应。
+            kp = ROOT / "logs" / "kernel.pid"
+            try:
+                if kp.read_text(encoding="utf-8").strip() == str(pid):
+                    retire_pid_file(kp)
+            except OSError:
+                pass
         # 自己那个 Popen 对象要收尾，否则 poll() 仍报"在跑"
         if self.proc is not None and self.proc.pid in done:
             try:
