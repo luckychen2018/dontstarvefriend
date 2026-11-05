@@ -50,6 +50,25 @@ PLAY_CFG = ROOT / "config" / "play.json"
 _NO_WINDOW = 0x08000000
 
 
+def retire_pid_file(path) -> None:
+    """把 pid 登记文件标记为失效（写 "0"），**绝不删除**。
+
+    这是「点停止 AI 就多一个透明黑框窗口」的根治。真机抓现行：
+    面板删 .pid 文件时，WorkBuddy 的安全删除钩子会启动一个
+    `node.exe safe-delete-bulk-guard.cjs` 控制台进程做校验，而它没带
+    CREATE_NO_WINDOW —— Win11 默认终端（Windows Terminal）就为它开一个
+    窗口；校验进程秒退，留下一个中间透明、只剩边框的空窗口。
+    每次点停止删一个 pid 文件 = 屏幕上多一摞。
+
+    写 "0" 不是删除，钩子完全不触发。读取端看到 pid<=0 直接跳过，
+    语义与"文件不存在"等价，而且不会误杀被 Windows 重用的 pid。
+    """
+    try:
+        path.write_text("0", encoding="utf-8")
+    except OSError:
+        pass
+
+
 def pid_alive(pid: int) -> bool:
     """进程还在不在。
 
@@ -248,7 +267,7 @@ class Console:
                   ROOT / "logs" / "kernels" / f"{pid}.pid"):
             try:
                 if p.exists() and p.read_text(encoding="utf-8").strip() == str(pid):
-                    p.unlink()
+                    retire_pid_file(p)
             except OSError:
                 pass
 
@@ -721,7 +740,7 @@ class Console:
             out = subprocess.run(
                 ["tasklist", "/FI", "IMAGENAME eq dontstarve_steam.exe", "/NH"],
                 capture_output=True, timeout=6,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                creationflags=_NO_WINDOW,
             ).stdout
             return b"dontstarve" in out.lower()
         except Exception:  # noqa: BLE001
@@ -898,7 +917,7 @@ class Console:
                 stdout=out,
                 stderr=subprocess.STDOUT,
                 env=env,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                creationflags=_NO_WINDOW,
             )
         except Exception as e:  # noqa: BLE001
             self.log(f"启动失败：{e}", "err")
@@ -961,10 +980,11 @@ class Console:
             try:
                 pid = int(f.read_text(encoding="utf-8").strip())
             except Exception:  # noqa: BLE001
-                try:
-                    f.unlink()
-                except Exception:  # noqa: BLE001
-                    pass
+                retire_pid_file(f)
+                continue
+            # 已标记失效（retire_pid_file 写 0）：跳过，别再尝试删除——
+            # 删除会触发安全删除钩子、弹一个透明终端窗口。
+            if pid <= 0:
                 continue
             # 太老的登记文件：内核早不可能是这个 pid（Windows 会重用 PID），
             # 拿它去 taskkill 可能误杀重用了这个 PID 的无关进程——直接清掉。
@@ -973,19 +993,13 @@ class Console:
             except OSError:
                 stale = True
             if stale:
-                try:
-                    f.unlink()
-                except Exception:  # noqa: BLE001
-                    pass
+                retire_pid_file(f)
                 continue
             if self._pid_alive(pid):
                 pids.append(pid)
             else:
-                # 崩溃/强杀留下的残牌，顺手清掉，免得下次又白查一遍
-                try:
-                    f.unlink()
-                except Exception:  # noqa: BLE001
-                    pass
+                # 崩溃/强杀留下的残牌，顺手标记失效，免得下次又白查一遍
+                retire_pid_file(f)
 
         done: list[int] = []
         for pid in sorted(set(pids)):
@@ -999,12 +1013,10 @@ class Console:
                 done.append(pid)
             except Exception:  # noqa: BLE001
                 pass
-            # taskkill /F 不会走内核的 finally，登记文件得这边清掉，
-            # 否则下次点停止还要先花一次 tasklist 去验尸
-            try:
-                (reg_dir / f"{pid}.pid").unlink()
-            except Exception:  # noqa: BLE001
-                pass
+            # taskkill /F 不会走内核的 finally，登记文件得这边标记失效，
+            # 否则下次点停止还要先花一次 tasklist 去验尸。
+            # 用写 0 而不是 unlink：删文件会触发安全删除钩子弹透明终端窗口。
+            retire_pid_file(reg_dir / f"{pid}.pid")
         # 自己那个 Popen 对象要收尾，否则 poll() 仍报"在跑"
         if self.proc is not None and self.proc.pid in done:
             try:

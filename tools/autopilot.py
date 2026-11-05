@@ -63,7 +63,9 @@ def _game_running() -> bool:
         out = subprocess.run(
             ["tasklist", "/FI", f"IMAGENAME eq {GAME_PROC}", "/NH"],
             capture_output=True, timeout=6,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            # 硬编码，别用 getattr：退回 0 时在 pythonw 下会弹一个
+            # Windows Terminal 空窗口（中间透明、只剩黑框）。
+            creationflags=0x08000000,
         ).stdout
         return b"dontstarve" in out.lower()
     except Exception:  # noqa: BLE001
