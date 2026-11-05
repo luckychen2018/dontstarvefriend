@@ -1454,6 +1454,13 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
         hop = dist(w.pos, (tx, tz))
         timeout = min(30.0, max(12.0, hop / 5.0 + 5.0))
         ok, detail = ctx.goto(tx, tz, timeout=timeout)
+        # 形态机要知道这一脚踩没踩实：连续"卡住"多半是贴岸太紧、
+        # 直线切过了海湾，让它临时把目标离岸距离放大，往内陆退一点。
+        if _mode.MODE.phase in ("approach", "coast"):
+            if ok:
+                _mode.MODE.note_ok()
+            else:
+                _mode.MODE.note_blocked()
         _trace_leg(w, (tx, tz), ok, detail, ctx)
         # ★ 路线状态推进：goto 失败不再转 45°，改成跳过该航点（route_i += 1）。
         # 即使这一段的方向是旧逻辑给的也要推进——否则退回兜底之后失败计数

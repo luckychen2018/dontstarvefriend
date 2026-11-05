@@ -78,6 +78,16 @@ def _ang_diff(a: float, b: float) -> float:
     return abs((a - b + math.pi) % (2 * math.pi) - math.pi)
 
 
+def _sea_span(sea_dirs) -> float:
+    """海方向覆盖的角跨度（0~360°）。>210° 说明陆地只占很窄一条，是岬角。"""
+    if not sea_dirs or len(sea_dirs) < 2:
+        return 0.0
+    a = sorted(math.radians(float(x)) % (2 * math.pi) for x in sea_dirs)
+    gaps = [(a[(i + 1) % len(a)] - a[i]) % (2 * math.pi)
+            for i in range(len(a))]
+    return math.degrees(2 * math.pi - max(gaps))
+
+
 def _limit_turn(old: float | None, new: float, cap: float) -> float:
     """把新方向拉到"离上一段不超过 cap"的范围里。"""
     if old is None:
@@ -109,6 +119,9 @@ class Mode:
         self.last_dist: float | None = None
         self.coast_legs = 0
         self._restored = False
+        # 连续 goto 失败次数：贴岸太紧、直线切过海湾时会被挡。失败越多，
+        # 目标离岸距离临时越大，人自然往内陆退一点，脱开之后归零。
+        self.blocked_legs = 0
 
     # ------------------------------------------------------------ 形态推进
     def update(self, w) -> None:
@@ -160,6 +173,7 @@ class Mode:
                     "dist": self.last_dist,
                     "lap": round(self.lap_dist, 1), "laps": self.laps,
                     "coast_legs": self.coast_legs,
+                    "blocked_legs": self.blocked_legs,
                     "fine": self.fine, "summary": self.summary(),
                     "gather_ticks": self.gather_ticks,
                     "heading": self.heading, "last_sea": self.last_sea,
@@ -208,6 +222,13 @@ class Mode:
         self.last_sea = sea
         self.last_dist = float(cn[1])
 
+    # ------------------------------------------------------------ 撞墙反馈
+    def note_ok(self) -> None:
+        self.blocked_legs = 0
+
+    def note_blocked(self) -> None:
+        self.blocked_legs = min(6, self.blocked_legs + 1)
+
     # ------------------------------------------------------------ 每段运动
     def step(self, w, leg: float) -> tuple[float, float] | None:
         """返回这一段该走到哪。返回 None = 当前形态不接管方向。"""
@@ -220,8 +241,12 @@ class Mode:
             # 否则 APPROACH 自己就能走出之字形，还没开始巡线就先翻两次。
             ang = _limit_turn(self.heading, ang, math.radians(30))
             self.heading = ang
-            return (w.pos[0] + math.cos(ang) * leg,
-                    w.pos[1] + math.sin(ang) * leg)
+            # ★ 最后一步必须按剩余距离收步：真机 00:09 从离岸 16 格一步
+            # 走满 14 格直接冲到 2 格，整段 COAST 都贴着海皮走、goto 连判
+            # "卡住"。目标 5 格，就该停在 5 格，不是冲过头再往回修。
+            step = min(leg, max(2.0, float(cn[1]) - self.target_dist()))
+            return (w.pos[0] + math.cos(ang) * step,
+                    w.pos[1] + math.sin(ang) * step)
         if self.phase != "coast":
             return None
         return self._coast_step(w, leg)
@@ -230,7 +255,12 @@ class Mode:
         px, pz = w.pos
         cn = w.coast_near
         side = self.side if self.side is not None else -1
-        target = self.target_dist()
+        # 连续撞墙时临时把目标距离放大，让修正向量把人往内陆推；
+        # 走通一段就归零，回到用户要的五步。
+        target = self.target_dist() + min(9.0, self.blocked_legs * 1.8)
+        # 直线 14 格会切过海湾（岸是弯的，弦会落进水里）。缩短到 10 格，
+        # 每段重新测一次离岸距离，曲线就跟得住。
+        leg = min(leg, 10.0)
 
         if cn is not None:
             sea = math.radians(cn[0])
@@ -243,6 +273,21 @@ class Mode:
             sea = self.last_sea if self.last_sea is not None else (
                 self.heading - side * math.pi / 2)
             dist = target
+
+        # ★ 岬角脱困：真机 00:09 站在一个三面环海的尖角上（sea 亮了
+        # 13/24 个方向，跨 210°+），切线往哪边都是水，连续 10 段 goto
+        # "卡住"、人在原地磨。此时沿切线继续走没有意义，应该朝**陆地
+        # 扇区的中线**走一段脱离尖角，再接着巡线。旋向锁不变，脱困后
+        # 仍按原方向绕——这不是翻旋向，是绕开一个凸角。
+        sea_dirs = getattr(w, "sea_dirs", None) or []
+        span = _sea_span(sea_dirs)
+        if span > 210:
+            land_dir = (sea + math.pi) % (2 * math.pi)
+            ang = _limit_turn(self.heading, land_dir, math.radians(45))
+            self.heading = ang
+            self.coast_legs += 1
+            self.lap_dist += leg
+            return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
 
         tangent = _coast_tangent(sea, side)
         err = (dist - target) / max(1.0, float(target))
