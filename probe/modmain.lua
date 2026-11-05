@@ -1935,4 +1935,12 @@ local function try_autoload()
     end
 end
 
+-- autoload 的关键触发点补丁：AddSimPostInit 在 TheSim 就绪、主菜单阶段触发。
+-- 之前只挂在 AddGamePostInit，而那个时机「已经进了世界」——try_autoload 里
+-- 的守卫会直接"已在世界里，跳过"，于是 autoload 从来没真正生效，游戏永远
+-- 停在主菜单等人点。这里补一个主菜单阶段的触发点，冷启动才能真正自动进世界。
+AddSimPostInit(function()
+    try_autoload()
+end)
+
 ----------------------------------------------------------------------------
