@@ -343,8 +343,31 @@ def build() -> dict:
     dropped.sort(key=lambda t: t[1])
     pigking = "pigking" in prefabs
 
+    # 迷雾进度：引擎的 explored 位图（mod 侧降采样写 fog.json）。
+    # 这是"图探到哪了"唯一的真话——之前只能靠轨迹覆盖的粗略估算。
+    foginfo = {"ok": False, "reason": "未读取", "summary": "迷雾图不可用"}
+    try:
+        from fog import Fog
+
+        fg = Fog(MOD)
+        if fg.load():
+            fs = fg.stats()
+            known = fs["land"] + fs["unknown"]
+            foginfo = {
+                "ok": fg.usable(time.time()),
+                "land_seen": fs["land"], "land_left": fs["unknown"],
+                "pct": round(fs["land"] / known * 100, 1) if known else 0.0,
+                "frontier": fs["frontier"], "reason": fg.reason,
+                "summary": fg.summary(),
+            }
+        else:
+            foginfo["reason"] = fg.reason
+    except Exception as exc:  # noqa: BLE001
+        foginfo["reason"] = str(exc)
+
     report = {
         "stamp": stamp,
+        "fog": foginfo,
         "screenshot": str(LATEST_PNG) if ok else None,
         "screenshot_error": None if ok else shot,
         "world": {
@@ -478,6 +501,7 @@ def hints(r: dict) -> list[str]:
 def render_md(r: dict) -> str:
     mv, it, mem = r["movement"], r["intent"], r["world_memory"]
     cir = r.get("circuit") or {}
+    fog = r.get("fog") or {}
     hp = r["player"]
     d = r.get("discipline") or {}
     c = d.get("recent_cmds") or {}
@@ -498,6 +522,11 @@ def render_md(r: dict) -> str:
         f"- 现在能造：{it['can_build'] or '（无）'}",
         "",
         "## 意图对照",
+        (f"- 迷雾进度：**{fog.get('pct')}%** 陆地已探"
+         f"（{fog.get('land_seen')} 已探 / {fog.get('land_left')} 未探），"
+         f"还剩 {fog.get('frontier')} 处边界可走"
+         if fog.get("ok") else
+         f"- 迷雾进度：不可用（{fog.get('reason')}）——探索退回旧的海岸线策略"),
         f"- 近处海 `sea`={it['coast_near']} / 远处海 `sea_far`={it['coast_far']}"
         f" → 看见海岸线：**{'是' if it['coast_seen'] else '否'}**；"
         f"地形采样 map_ok={it.get('map_ok')} ground_ok={it.get('ground_ok')}",

@@ -104,6 +104,9 @@ local player = nil
 -- 前置声明：execute_command 里要调用它，但定义在文件末尾附近
 local start_sampling = nil
 local sample_count = 0
+-- 地图迷雾探测（见 map_probe 注释）。只跑一次，结果落 mapapi.json。
+local map_probe = nil
+local mapapi_done = false
 
 ---------------------------------------------------------------------------
 -- 基础工具
@@ -603,6 +606,18 @@ local function sample_state()
     local pos = safe(function() return { player.Transform:GetWorldPosition() } end, nil)
     if pos ~= nil then px, py, pz = pos[1], pos[2], pos[3] end
 
+    -- 进世界后跑一次迷雾 API 探测（只读、只写一个 json）。
+    if not mapapi_done and map_probe ~= nil then
+        mapapi_done = true
+        safe(map_probe)
+    end
+    -- 之后周期性刷迷雾位图，供上层做"往未探明走"。
+    -- 12 次采样 ≈ 5 秒：这一遍要对 53×53 个格子逐个 GetTileAtPoint 判陆地/海，
+    -- 比采样本身重得多。5 秒的延迟可以接受——人 5 秒才走 30 格。
+    if fog_api ~= nil and (sample_count % 12 == 0) then
+        safe(map_fog)
+    end
+
     local hp = safe(function() return player.components.health.currenthealth end, nil)
     local hp_max = safe(function() return player.components.health.maxhealth end, nil)
     local hunger = safe(function() return player.components.hunger.current end, nil)
@@ -908,6 +923,194 @@ end
 
 local function player_pos()
     return safe(function() return { player.Transform:GetWorldPosition() } end, { 0, 0, 0 })
+end
+
+---------------------------------------------------------------------------
+-- 迷雾栅格：把引擎的"已探明"降采样成一张位图
+--
+-- 用户的原话："最本质的是看还有哪些未探明的地方，不该靠猜角度。"
+-- 所以探图的主循环要从"沿切线转多少度"换成"朝最近的未探明格子走"。
+-- 这需要一张真实的探索位图，cell=8 个 tile 一格：425×425 的世界
+-- 也就 53×53 = 2809 个字符，每两秒写一次毫无压力。
+-- 精确定位交给 Python：它拿 bits 做 BFS 找最近的未探点。
+---------------------------------------------------------------------------
+local FOG_CELL = 8
+local fog_api = nil          -- "field" / "func1" / "func2" / nil
+local FOG_PATH = EXCHANGE .. "fog.json"
+
+local function fog_value(map, tx, tz, w)
+    if map == nil then return nil end
+    if fog_api == "field" then
+        local e = safe(function() return map.explored end, nil)
+        if e == nil or w == nil then return nil end
+        return safe(function() return e[tx + tz * w] end, nil)
+    elseif fog_api == "func1" then
+        return safe(function() return map:IsExplored(tx + tz * (w or 0)) end, nil)
+    elseif fog_api == "func2" then
+        return safe(function() return map:IsExplored(tx, tz) end, nil)
+    end
+    return nil
+end
+
+local function map_fog()
+    local world = safe(function() return get_world() end, nil)
+    local map = nil
+    if world ~= nil then
+        map = safe(function() return world.Map end, nil)
+    end
+    if map == nil then return end
+    if fog_api == nil then return end
+    local size = safe(function() return { map:GetSize() } end, nil)
+    if size == nil or size[1] == nil then return end
+    local w, h = size[1], size[2]
+    local c = FOG_CELL
+    local gw = math.ceil(w / c)
+    local gh = math.ceil(h / c)
+    local ground = gv("GROUND")
+    local imp = (ground ~= nil) and ground.IMPASSABLE or nil
+    local bits = {}
+    for gz = 0, gh - 1 do
+        for gx = 0, gw - 1 do
+            local v = fog_value(map, gx * c, gz * c, w)
+            -- 每格都读一次地形：区分"陆地"和"海"是 frontier 导航的前提。
+            -- 不读的话，海岸外那片没探明的海也是 '0'，会被当成迷雾边界，
+            -- 人就一直朝海里撞（离线模拟：327 段里撞海 1173 次，另一块
+            -- 大陆永远走不到）。只读"是不是水"，不读资源/地形种类——
+            -- 这跟已有的海岸射线采样是同一层级的信息。
+            -- DS 的 TILE_SIZE = 4，GetTileAtPoint 收世界坐标。
+            local tile = safe(function()
+                return map:GetTileAtPoint(gx * c * 4 + 2, 0, gz * c * 4 + 2)
+            end, nil)
+            local is_sea = (imp ~= nil and tile == imp)
+            if v == true then
+                bits[#bits + 1] = is_sea and "2" or "1"     -- 已探：海 / 陆地
+            else
+                bits[#bits + 1] = is_sea and "3" or "0"     -- 未探：海 / 陆地
+            end
+        end
+    end
+    local p = player_pos()
+    local tc = safe(function() return { map:GetTileCoordsAtPoint(p[1], 0, p[3]) } end, nil)
+    write_file(FOG_PATH, string.format(
+        '{"ok":true,"cell":%d,"gw":%d,"gh":%d,"w":%d,"h":%d,"api":"%s",'
+        .. '"px":%s,"pz":%s,"ptx":%s,"ptz":%s,"bits":"%s"}',
+        c, gw, gh, w, h, tostring(fog_api),
+        num(p[1]), num(p[3]),
+        num(tc ~= nil and tc[1] or nil, 1), num(tc ~= nil and tc[2] or nil, 1),
+        table.concat(bits)))
+end
+
+---------------------------------------------------------------------------
+-- 地图迷雾探测：搞清楚单机版把"已探明"暴露成什么
+--
+-- 为什么要探：用户指出「绕图不该靠猜角度，该看哪些地方还没探明」。
+-- 这需要引擎的探索位图，而不是我们自己按视野半径估算的 explored 集合。
+-- 单机版 Map 是 C++ 类，Lua 里没有任何调用点提到 explored（全库 grep 为
+-- 空），所以 API 名字只能实测。候选（DST 用 IsExplored，单机版未知）：
+--   map.explored[idx]  /  map:IsExplored(idx)  /  map:IsExplored(x,z)
+--   map:IsVisibleAtPoint(x,y,z)  /  map:GetTile(x,z)
+-- 每一条都用 pcall 单独试，失败不影响其它条，结果写 mapapi.json。
+-- 只读，不改地图。
+---------------------------------------------------------------------------
+local function jval(v)
+    if v == nil then return "null" end
+    local t = type(v)
+    if t == "boolean" then return v and "true" or "false" end
+    if t == "number" then return num(v, 0) end
+    return str(tostring(v))
+end
+
+map_probe = function()
+    local world = safe(function() return get_world() end, nil)
+    local map = nil
+    if world ~= nil then
+        map = safe(function() return world.Map end, nil)
+    end
+    local parts = {}
+    local function put(k, v) table.insert(parts, string.format('"%s":%s', k, v)) end
+    put("map_ok", map ~= nil and "true" or "false")
+    if map == nil then
+        write_file(EXCHANGE .. "mapapi.json",
+                   "{" .. table.concat(parts, ",") .. "}")
+        return
+    end
+
+    local p = player_pos()
+    local px, pz = p[1], p[3]
+    put("px", num(px))
+    put("pz", num(pz))
+
+    local coords = safe(function() return { map:GetTileCoordsAtPoint(px, 0, pz) } end, nil)
+    put("tile_coords", coords ~= nil
+        and string.format("[%s,%s]", num(coords[1], 0), num(coords[2], 0)) or "null")
+    local size = safe(function() return { map:GetSize() } end, nil)
+    put("size", size ~= nil
+        and string.format("[%s,%s]", num(size[1], 0), num(size[2], 0)) or "null")
+    put("island", jval(safe(function() return map:GetIslandAtPoint(px, 0, pz) end, nil)))
+
+    put("type_explored", str(type(safe(function() return map.explored end, nil))))
+    put("type_IsExplored", str(type(safe(function() return map.IsExplored end, nil))))
+    put("type_IsVisibleAtPoint",
+        str(type(safe(function() return map.IsVisibleAtPoint end, nil))))
+    put("type_GetTile", str(type(safe(function() return map.GetTile end, nil))))
+
+    local tx = coords ~= nil and coords[1] or nil
+    local tz = coords ~= nil and coords[2] or nil
+    local w = size ~= nil and size[1] or nil
+    if tx ~= nil and tz ~= nil then
+        put("tile_here", jval(safe(function() return map:GetTile(tx, tz) end, nil)))
+        -- 判定用哪条 API 读"已探明"。判据是玩家脚下的格子必然已探明：
+        -- 哪种读法在脚下返回 true，就是它了。三种候选都要试，因为
+        -- 单机版 Map 是 C++ 类，Lua 里查不到调用点，只能实测。
+        local e = safe(function() return map.explored end, nil)
+        if type(e) == "table" and w ~= nil then
+            local here = safe(function() return e[tx + tz * w] end, nil)
+            put("explored_here", jval(here))
+            if here == true then fog_api = "field" end
+        end
+        if fog_api == nil and type(safe(function() return map.IsExplored end, nil)) == "function" then
+            local h1 = safe(function() return map:IsExplored(tx + tz * (w or 0)) end, nil)
+            put("IsExplored_idx_here", jval(h1))
+            if h1 == true then
+                fog_api = "func1"
+            else
+                local h2 = safe(function() return map:IsExplored(tx, tz) end, nil)
+                put("IsExplored_xy_here", jval(h2))
+                if h2 == true then fog_api = "func2" end
+            end
+        end
+        put("fog_api", str(fog_api or "none"))
+        -- 索引式（DST 是 idx = x + z*width）。玩家脚下的格子必然是已探明，
+        -- 拿到 true 就说明索引方式对上了。
+        if w ~= nil then
+            local idx = tx + tz * w
+            put("idx_guess", jval(idx))
+            put("explored_by_idx", jval(safe(function()
+                local e = map.explored
+                if e == nil then return nil end
+                return e[idx]
+            end, nil)))
+        end
+        put("IsExplored_num", jval(safe(function()
+            return map:IsExplored(0)
+        end, nil)))
+        put("IsExplored_xyz", jval(safe(function()
+            return map:IsExplored(px, 0, pz)
+        end, nil)))
+        put("IsVisibleAtPoint", jval(safe(function()
+            return map:IsVisibleAtPoint(px, 0, pz)
+        end, nil)))
+        -- 一个明显未探明的点（离玩家 150 格），用来对照"能分出 true/false"
+        put("explored_far", jval(safe(function()
+            local e = map.explored
+            if e == nil or w == nil then return nil end
+            local fx = tx + 40
+            return e[fx + tz * w]
+        end, nil)))
+    end
+
+    write_file(EXCHANGE .. "mapapi.json", "{" .. table.concat(parts, ",") .. "}")
+    log("地图迷雾探测完成，见 mapapi.json")
 end
 
 -- 按条件找最近的实体。注意：草、树枝这些采集物身上并没有 "pickable" 标签，

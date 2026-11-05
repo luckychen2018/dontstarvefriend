@@ -20,6 +20,7 @@ from pathlib import Path
 import knowledge
 import recipes
 import strategy
+from fog import TILE_SIZE, Fog
 from world import World, dist
 from worldmap import REVEAL, WorldMap
 
@@ -168,6 +169,18 @@ class Ctx:
         # 读回上次的探图成果（热重启不丢）。存档坏/没有就空手开始。
         self.map.load(WORLDMAP_STATE)
         self._map_save_at = 0.0
+        # ★ 引擎迷雾栅格（fog.json）。这是"看还有哪块黑"的唯一依据：
+        # 它来自 Map 的 explored 位图，不是我们按视野半径估算的 explored 集合。
+        # 拿不到（老 mod / 主菜单 / 游戏没跑）就是 None，探索自动退回旧策略。
+        self.fog = Fog(getattr(bridge, "root", None))
+        self._fog_load_at = 0.0
+        # 锁定的 frontier 目标（世界坐标）。同一个目标连走几段，不在相邻格
+        # 之间来回抖——这就是用户要的"一口气绕到底"。
+        self.fog_target: tuple[float, float] | None = None
+        self.fog_legs = 0
+        # 这块大陆的连通区域里已经没有未探边界了。这时再"探索"就是沿海岸
+        # 空转，应该去做别的（找资源/建家/补科技）。
+        self.fog_done = False
         self.utterances: list[str] = []
         self.stats = {"acts": 0, "ok": 0, "fail": 0}
         self._last_flee = 0.0
@@ -607,6 +620,29 @@ def _tune_coast(ctx: "Ctx", sea_center: float) -> None:
     ctx.coast_walk = (ctx.coast_walk + 0.35 * d) % (2 * math.pi)
 
 
+def _fog_step(ctx: Ctx, w: World, fog: Fog,
+              leg: float) -> tuple[float, float] | None:
+    """朝最近的一块"迷雾边界"走一段；没有边界了返回 None。
+
+    边界（frontier）= 未探明、但紧挨着已探明陆地的格子。只认这种格子，
+    深海里的未探格永远不会被选中。目标一旦锁定就连走几段，不在相邻格
+    之间来回抖——这是"一口气绕到底"和"走一段又回去"的分水岭。
+    """
+    px, pz = w.pos
+    # route_step 每段重算，但它是**确定性**的 BFS：位图没变、位置没变，
+    # 结果就不变。所以不需要"锁目标"也不会抖——锁反而会锁在一条被海
+    # 挡死的路上。位图 5 秒才刷新一次，这段时间里它走的就是同一条路。
+    hit = fog.route_step(px, pz)
+    if hit is None:
+        return None
+    wx, wz, _d = hit
+    ctx.fog_target = (wx, wz)
+    ctx.fog_legs += 1
+    ang = math.atan2(wz - pz, wx - px)
+    ctx.last_heading = ang
+    return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
+
+
 def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
     """挑方向：既要有新鲜度，也要有东西可捡。
 
@@ -664,6 +700,38 @@ def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
                     pz + math.sin(ctx.scan_dir) * leg)
         ang = math.atan2(hz - pz, hx - px)
         return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
+
+    # ★★★ 迷雾导航（最高优先级）：有引擎的探索位图，就不再"猜方向"。
+    #
+    # 用户的原话："你要沿着海岸线走，而不是瞎猜一个方向。最本质的是看
+    # 还有哪些未探明的地方。" 完全正确。而且贴着海岸走有个致命缺陷：
+    # 两块大陆之间常常只有一条窄窄的地峡相连，沿这块大陆的海岸绕一圈，
+    # 很可能从地峡口旁边擦过去——整块新大陆就再也看不见了。
+    #
+    # fog.json 每 2 秒刷一次（mod 把 Map 的 explored 降采样成 cell=8 位图）。
+    # 这里锁一个 frontier 连走几段把它吃掉，再换下一个：哪块黑补哪块，
+    # 连通的陆地一块都漏不了。
+    fog = ctx.fog
+    if fog is not None:
+        now = time.time()
+        if now - ctx._fog_load_at >= 2.0:
+            ctx._fog_load_at = now
+            fog.load()
+        if fog.usable(now):
+            step = _fog_step(ctx, w, fog, leg)
+            ctx.fog_done = step is None
+            if step is not None:
+                # 迷雾接管时，旧的三套方向状态（远征射线/割草机扫描/沿海
+                # 切线）全部作废。留着它们会在下一段和 frontier 抢方向，
+                # 又退化成"走一段拐一次"。
+                ctx.expedition = None
+                ctx.expedition_legs = 0
+                ctx.scan_dir = None
+                ctx.scan_legs = 0
+                ctx.coast_walk = None
+                ctx.coast_start = None
+                ctx.coast_dist = 0.0
+                return step
 
     # ★★ 远征射线：方向一旦锁定就直着走，不再每段重摇 12 方向。
     #
@@ -917,6 +985,11 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
         w = ctx.refresh()
         if not w:
             return False, "读不到状态"
+        # 迷雾图上已经没有未探边界了：这块大陆看光了。继续走旧切线就是
+        # 沿着海岸空转烧时间，如实报完，让上层去干别的。
+        if ctx.fog_done:
+            return (done > 0), ("这块大陆已经探完（迷雾图上没有边界了）"
+                                if done == 0 else "这一段走完，迷雾也见底了")
         if w.is_night and not w.fire():
             if w.equipped != "torch":
                 return False, "天黑了，不能继续乱走"
