@@ -204,8 +204,108 @@ __tree.components.workable.action = G.ACTIONS.CHOP
 __berry.components.workable.action = G.ACTIONS.DIG
 G.json = nil
 
+-- ---------------------------------------------------------------------------
+-- 地图桩：单机版 TheWorld.Map
+--
+-- 迷雾位图 v2 完全建立在 Map 之上（GetSize / GetTileAtPoint），不补这个桩
+-- fog.json 就永远写不出来，测的等于空气。
+--
+-- 坐标系按引擎源码：**世界坐标以地图中心为原点**
+--   map/forest_map.lua:380  x = (tile_x - width/2.0) * TILE_SCALE
+-- 所以 tile(0,0) 对应世界 (-w/2*4, -h/2*4)。桩必须照这个来，
+-- 否则 mock 里"玩家在中心"和"玩家在角落"看起来一样，居中 bug 测不出来。
+-- ---------------------------------------------------------------------------
+G.GROUND = {
+    IMPASSABLE = 1,     -- constants.lua:353，单机版的海/虚空
+    GRASS = 2,
+    DIRT = 3,
+    ROCK = 4,
+}
+
+__map_w, __map_h = 200, 200          -- 地图 tile 尺寸（GetSize 返回的就是这个）
+
+-- visited 位图（源 B 的假数据）。模拟"开局送的那圈视野"：
+-- 引擎在玩家出生时会点亮周围一片，自建位图（只看玩家走过哪）看不见它。
+-- 半径故意做得比自建揭示半径（8 tile）大，这样并集效果才验证得出来。
+__visited = {}
+local function __seed_visited()
+    __visited = {}
+    local cx, cz = __map_w / 2, __map_h / 2
+    for tz = 0, __map_h - 1 do
+        for tx = 0, __map_w - 1 do
+            local dx, dz = tx + 0.5 - cx, tz + 0.5 - cz
+            if dx * dx + dz * dz <= 20 * 20 then
+                __visited[tz * __map_w + tx] = true
+            end
+        end
+    end
+end
+__seed_visited()
+
+-- 陆地形状：以地图中心为圆心、半径 55 tile 的圆是陆地，圈外是海。
+-- 圆形岛对"海岸环线"最友好，也最容易断言（中心必陆、四角必海）。
+local function __is_land_tile(tx, tz)
+    local cx, cz = __map_w / 2, __map_h / 2
+    local dx, dz = tx + 0.5 - cx, tz + 0.5 - cz
+    return (dx * dx + dz * dz) <= 55 * 55
+end
+
+__map = {
+    -- ★ GetSize 返回**多个值**不是表：
+    --   mainfunctions.lua:606  w, h = ground.Map:GetSize()
+    GetSize = function(self) return __map_w, __map_h end,
+
+    GetTileAtPoint = function(self, x, y, z)
+        __tileatpoint_calls = (__tileatpoint_calls or 0) + 1
+        local tx = math.floor(x / 4 + __map_w / 2)
+        local tz = math.floor(z / 4 + __map_h / 2)
+        if __is_land_tile(tx, tz) then return G.GROUND.GRASS end
+        return G.GROUND.IMPASSABLE
+    end,
+
+    -- 同样返回多值（ambientsoundmixer.lua:259 / locomotor.lua:424 都是 x, y = ...）
+    GetTileCoordsAtPoint = function(self, x, y, z)
+        return math.floor(x / 4 + __map_w / 2), math.floor(z / 4 + __map_h / 2)
+    end,
+
+    GetTile = function(self, tx, tz)
+        if __is_land_tile(tx, tz) then return G.GROUND.GRASS end
+        return G.GROUND.IMPASSABLE
+    end,
+
+    -- 源 B：引擎的"这格访问过没"。
+    -- 桩只实现 (x, z) 两参签名——这正是要做的事：让 mod 的探测脚本
+    -- 靠"脚下必然已访问"判准去挑签名，其它签名必须自然落选。
+    TileVisited = function(self, x, z)
+        __tilevisited_calls = (__tilevisited_calls or 0) + 1
+        if z == nil then return nil end       -- 单参（索引）签名：不支持
+        local tx, tz = math.floor(x), math.floor(z)
+        if tx < 0 or tz < 0 or tx >= __map_w or tz >= __map_h then return nil end
+        return __visited[tz * __map_w + tx] == true
+    end,
+
+    GetNumVisitedTiles = function(self)
+        local n = 0
+        for _ in pairs(__visited) do n = n + 1 end
+        return n
+    end,
+
+    -- 交叉验证用：注意 IsWater 收的是 tile 枚举值**不是坐标**
+    -- （savegamepatcher.lua:137）。桩照这个语义实现，防止 mod 用错。
+    IsLand = function(self, tileid, z)
+        if z ~= nil then return nil end       -- 坐标签名不支持
+        return tileid ~= nil and tileid ~= G.GROUND.IMPASSABLE
+    end,
+    IsWater = function(self, tileid)
+        return tileid == G.GROUND.IMPASSABLE
+    end,
+
+    GetIslandAtPoint = function(self, x, y, z) return 1 end,
+}
+
 -- 模拟单机版：没有 TheWorld.state，世界信息挂在 clock / seasonmanager 上
 G.TheWorld = {
+    Map = __map,
     components = {
         clock = {
             GetNumCycles = function(self) return 3 end,

@@ -456,7 +456,7 @@ def _run_life(args, bridge: FileBridge, persona, life: int, lessons_path: Path) 
                                 or plan.args.get("kind") or ""),
                             bool(ok), str(detail), w.day, w.phase,
                             float(w.hunger), float(w.hp))
-                brain.note_result(plan.skill, ok)
+                brain.note_result(plan.skill, ok, plan.args)
                 if ok:
                     # 动作成功但状态没刷新，下一轮会用旧快照重做一遍
                     _sync_world(ctx, before_ts)

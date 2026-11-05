@@ -100,13 +100,73 @@ local function gv(name)
     return nil
 end
 
+-- ============================================================
+-- 引擎 bug：StartNextInstance 会因为严格模式 _G 直接抛错，换世界永远失败
+--
+-- mainfunctions.lua:872 里 StartNextInstance 第一件事就是读全局
+-- `LOADED_CHARACTER`：
+--
+--     function StartNextInstance(in_params, send_stats)
+--         ...
+--         if LOADED_CHARACTER then ...
+--
+-- 而 `LOADED_CHARACTER` 只在 gamelogic.lua:44 被赋过值（`= nil`），
+-- 那是**进过一次世界之后**才会执行的脚本。单机版又给 _G 装了严格模式：
+-- 读一个**从未声明**的全局会抛 "variable 'LOADED_CHARACTER' is not declared"，
+-- 而不是返回 nil。
+--
+-- 于是冷启动停在主菜单时（gamelogic 没跑过）调 StartNextInstance，必然抛错：
+--     autoload：StartNextInstance ok=false
+--       err=...mainfunctions.lua:872: variable 'LOADED_CHARACTER' is not declared
+-- 换世界的整条链（autoload / loadgame / newgame 死亡重试）在最需要它的
+-- 场景下 100% 失效——而那个场景恰好就是"AI 死光了、需要自动开下一局"。
+--
+-- 修法：调用 StartNextInstance 之前，用引擎自带的 `global(...)`
+-- （strict.lua 提供的官方声明 API，把名字塞进 `mt.__declared`）把这几个
+-- 全局先声明掉，再补一个 nil 值。引擎读到的就是它期望的 nil，不会抛错。
+--
+-- ★ 为什么不能只 `rawset(G, name, nil)`：Lua 里给 nil 赋值等于**删键**，
+--   `mt.__index` 仍会判定"未声明"并抛错。必须先声明（进 __declared），
+--   值才允许为 nil。这是 strict.lua 的设计。
+-- ★ 这不是作弊：只补声明 + nil，值域跟 gamelogic.lua:44 完全一致，
+--   不改变任何游戏状态，也不绕过任何判定。
+-- ============================================================
+local ENGINE_GLOBALS = { "LOADED_CHARACTER" }
+
+local function declare_engine_globals()
+    local g = gv("global")            -- strict.lua 导出的声明函数
+    if g ~= nil then
+        -- ★ 不能写 `pcall(g, unpack(ENGINE_GLOBALS))`：unpack 不在 mod 沙盒
+        -- 白名单里（只有 pcall/io/os/tonumber/rawget/next/select/pairs/ipairs），
+        -- 求值 unpack 那一行当场抛 "attempt to call a nil value (global
+        -- 'unpack')"，把整个 do_load 炸掉——真机表现就是日志停在"延迟检查"、
+        -- 永远看不到 "StartNextInstance ok="。逐个调才安全。
+        for _, n in ipairs(ENGINE_GLOBALS) do
+            pcall(g, n)
+        end
+        return
+    end
+    -- 老版本没有 global()：退回直接改 __declared 表。
+    -- ★ getmetatable 同样不在白名单，必须从 G 上取，直接写会抛
+    -- "variable 'getmetatable' is not declared"。
+    pcall(function()
+        local gm = G.getmetatable
+        if gm == nil then return end
+        local mt = gm(G)
+        if mt ~= nil and mt.__declared ~= nil then
+            for _, n in ipairs(ENGINE_GLOBALS) do mt.__declared[n] = true end
+        end
+    end)
+end
+
 local player = nil
 -- 前置声明：execute_command 里要调用它，但定义在文件末尾附近
 local start_sampling = nil
 local sample_count = 0
--- 地图迷雾探测（见 map_probe 注释）。只跑一次，结果落 mapapi.json。
-local map_probe = nil
-local mapapi_done = false
+-- 迷雾位图增量维护（真函数定义在文件后段"迷雾位图 v2"一节）。
+-- 这里先声明成 nil：sample_state 在它之前定义，靠这个 local 的 upvalue
+-- 拿到后面赋值的真函数。写成 local function 会解析成全局，运行期 nil。
+local fog_step = nil
 
 ---------------------------------------------------------------------------
 -- 基础工具
@@ -355,7 +415,14 @@ local function entity_detail(e)
     local c = e.components
 
     if c.pickable ~= nil then
-        d.pickable = (c.pickable.canbepicked == true)
+        -- ★ ready 必须 = canbepicked **且** caninteractwith（pickable.lua:295
+        --   的 Pick 判定就是这两个一起）。蘑菇类 prefab 在非采集时段
+        --   caninteractwith=false（缩在地里，open_time 到了才冒出来，
+        --   mushrooms.lua:82），只报 canbepicked 会把"看得见但采不到"的
+        --   蘑菇当成 ready=true，AI 白跑一趟——真机踩过：白天去采
+        --   green_mushroom，人站那儿半天，包里一个 green_cap 都没有。
+        d.pickable = (c.pickable.canbepicked == true
+                      and c.pickable.caninteractwith ~= false)
         local prod = c.pickable.product
         if type(prod) == "string" then d.product = prod end
         if c.pickable.cycles_left == 0 then d.barren = true end
@@ -606,16 +673,12 @@ local function sample_state()
     local pos = safe(function() return { player.Transform:GetWorldPosition() } end, nil)
     if pos ~= nil then px, py, pz = pos[1], pos[2], pos[3] end
 
-    -- 进世界后跑一次迷雾 API 探测（只读、只写一个 json）。
-    if not mapapi_done and map_probe ~= nil then
-        mapapi_done = true
-        safe(map_probe)
-    end
-    -- 之后周期性刷迷雾位图，供上层做"往未探明走"。
-    -- 12 次采样 ≈ 5 秒：这一遍要对 53×53 个格子逐个 GetTileAtPoint 判陆地/海，
-    -- 比采样本身重得多。5 秒的延迟可以接受——人 5 秒才走 30 格。
-    if fog_api ~= nil and (sample_count % 12 == 0) then
-        safe(map_fog)
+    -- 迷雾位图 v2：每采样 tick 增量维护（见"迷雾位图 v2"一节）。
+    -- 旧实现是 sample_count % 12 才全图重算一次，而且依赖不存在的
+    -- map:IsExplored，所以 fog.json 从未生成过。现在改成每 tick 只处理
+    -- 玩家揭示圈内的新 cell + 一圈待查地形队列，单 tick 开销有硬上限。
+    if fog_step ~= nil then
+        safe(fog_step, nil)
     end
 
     local hp = safe(function() return player.components.health.currenthealth end, nil)
@@ -925,94 +988,313 @@ local function player_pos()
     return safe(function() return { player.Transform:GetWorldPosition() } end, { 0, 0, 0 })
 end
 
----------------------------------------------------------------------------
--- 迷雾栅格：把引擎的"已探明"降采样成一张位图
+-----------------------------------------------------------------------------
+-- 迷雾位图 v2：自建已探位图 + 地形缓存
 --
--- 用户的原话："最本质的是看还有哪些未探明的地方，不该靠猜角度。"
--- 所以探图的主循环要从"沿切线转多少度"换成"朝最近的未探明格子走"。
--- 这需要一张真实的探索位图，cell=8 个 tile 一格：425×425 的世界
--- 也就 53×53 = 2809 个字符，每两秒写一次毫无压力。
--- 精确定位交给 Python：它拿 bits 做 BFS 找最近的未探点。
----------------------------------------------------------------------------
-local FOG_CELL = 8
-local fog_api = nil          -- "field" / "func1" / "func2" / nil
-local FOG_PATH = EXCHANGE .. "fog.json"
+-- 契约：docs/explore-contract.md 第 1、2、3 节。改接口先改契约，四方同步。
+--
+-- 【为什么必须重做】
+-- 旧实现靠 map.explored / map:IsExplored。单机版引擎二进制里**根本没有**
+-- 这两个符号（strings dontstarve_steam.exe | grep -i explor → 0 命中），
+-- 所以 fog_api 永远是 nil，map_fog 第一行就 return，fog.json 从未生成过。
+-- 上一整轮"迷雾导航"是死代码。
+--
+-- 【新方案：自己造位图】
+-- 引擎不告诉我们"哪块探明了"，但我们知道"玩家走过哪、站在哪看得见多远"。
+--   源 A（永远可用）：玩家世界坐标 + 揭示半径 FOG_REVEAL_TILES → 标已探
+--   源 B（探测成功才启用）：map:TileVisited(...) 扫掠补全
+-- rev = A ∪ B，谁先有证据谁标。只读玩家坐标和地形查询，不改任何游戏状态。
+--
+-- 【★ 硬保证：rev[i]=='1' ⟹ ter[i]~='2'】
+-- 不是靠约定，是靠数据结构：rev 唯一的置 '1' 路径在 fog_pump_terrain 和
+-- fog_claim 里，两处都要求 ter 已知才允许置位；ter 未知的格子只进查询队列，
+-- rev 保持 '0'。所以 Python 侧 A* 可以无条件信任"已探 = 有地形"。
+--
+-- 【★ 坐标系：地图以中心为原点】（v1 契约的 bug）
+-- 世界坐标 (0,0) 不是西南角，是地图中心。
+--   map/forest_map.lua:380  x = (tile_x - width/2.0) * TILE_SCALE
+--   map/forest_map.lua:510  tile_x = world_x/TILE_SCALE + map_width/2.0
+-- 旧公式漏了 -w/2.0，实测把玩家 (-177.89,177.89) 算成 cell(-6,5)——网格外。
+-- 正确：world → tile: tx = wx/TILE_SIZE + w/2.0
+--       cell  → world: wx = (gx*cell + cell/2 - w/2.0) * TILE_SIZE （cell 中心）
+-----------------------------------------------------------------------------
 
-local function fog_value(map, tx, tz, w)
-    if map == nil then return nil end
-    if fog_api == "field" then
-        local e = safe(function() return map.explored end, nil)
-        if e == nil or w == nil then return nil end
-        return safe(function() return e[tx + tz * w] end, nil)
-    elseif fog_api == "func1" then
-        return safe(function() return map:IsExplored(tx + tz * (w or 0)) end, nil)
-    elseif fog_api == "func2" then
-        return safe(function() return map:IsExplored(tx, tz) end, nil)
-    end
-    return nil
+-- DS 的 TILE_SCALE（data/scripts/constants.lua:5）。世界坐标 = tile × 4。
+local TILE_SIZE = 4
+
+local FOG_CELL = 8            -- 每 cell 的 tile 数
+local FOG_REVEAL_TILES = 8    -- 揭示半径（tile）= 32 世界单位
+local FOG_TERRAIN_BUDGET = 256 -- 单 tick 最多几次 GetTileAtPoint（护帧率）
+local FOG_SCAN_BUDGET = 256   -- 单 tick 最多几次 TileVisited 扫掠
+local FOG_TV_MAX_PASSES = 3   -- 全图最多扫几遍就停（防永久后台开销）
+local FOG_WRITE_EVERY = 5     -- 每几个采样 tick 写一次 fog.json（0.4s×5=2s）
+local FOG_MAX_CELLS = 40000   -- 网格上限，防异常 GetSize 把内存撑爆
+
+local FOG_PATH = EXCHANGE .. "fog.json"
+local MAPAPI_PATH = EXCHANGE .. "mapapi.json"
+
+-- 位图状态。世界切换（StartNextInstance）会重建 Lua 状态，这里自然重置。
+local fog_state = nil
+
+-- GetSize 返回的是**多个值**，不是表：
+--   mainfunctions.lua:606  save.map.width, save.map.height = ground.Map:GetSize()
+-- 旧代码写成 { map:GetSize() } 再取 [1]，那是碰巧也能跑，但语义是错的。
+-- 这里两种形态都兼容：多返回值优先，退回表。
+local function fog_map_size(map)
+    local w, h = nil, nil
+    pcall(function()
+        local a, b = map:GetSize()
+        if type(a) == "table" then
+            a, b = a[1], a[2]
+        end
+        a, b = tonumber(a), tonumber(b)
+        if a ~= nil and b ~= nil and a > 0 and b > 0 then
+            w, h = math.floor(a), math.floor(b)
+        end
+    end)
+    return w, h
 end
 
-local function map_fog()
-    local world = safe(function() return get_world() end, nil)
-    local map = nil
-    if world ~= nil then
-        map = safe(function() return world.Map end, nil)
-    end
-    if map == nil then return end
-    if fog_api == nil then return end
-    local size = safe(function() return { map:GetSize() } end, nil)
-    if size == nil or size[1] == nil then return end
-    local w, h = size[1], size[2]
+-- 世界坐标 → cell 下标（不取整，可能越界；调用方自己判）
+local function fog_gx_of(f, wx)
+    return math.floor((wx / TILE_SIZE + f.w / 2.0) / f.cell)
+end
+
+local function fog_gz_of(f, wz)
+    return math.floor((wz / TILE_SIZE + f.h / 2.0) / f.cell)
+end
+
+-- cell → 该 cell 中心的世界坐标。GetTileAtPoint 收世界坐标。
+-- ★ 越界的 cell（gw=ceil(w/cell) 导致的最后一列/行）会返回 nil——
+--   调用方必须把"越界"和"查不到"当成同一种处理：不标 rev。
+--   真机抓到过引擎对越界 tile 硬 assert 崩溃（MapComponentBase.cpp:311），
+--   GetTileAtPoint 虽然收世界坐标没有 assert，但保持一致的防御姿势。
+local function fog_world_of_cell(f, gx, gz)
+    local wx = (gx * f.cell + f.cell / 2 - f.w / 2.0) * TILE_SIZE
+    local wz = (gz * f.cell + f.cell / 2 - f.h / 2.0) * TILE_SIZE
+    return wx, wz
+end
+
+-- 这个 cell 的中心 tile 坐标是否落在地图内。越界 cell（ceil 取整多出来的
+-- 那圈）不能去查地形/visited——TileVisited 对越界是 C++ assert 直接杀进程。
+local function fog_cell_in_bounds(f, gx, gz)
+    local half = math.floor(f.cell / 2)
+    local tx = gx * f.cell + half
+    local tz = gz * f.cell + half
+    return tx >= 0 and tx < f.w and tz >= 0 and tz < f.h
+end
+
+-- 单点地形查询。返回 nil = 查不到（引擎没这 API / 抛错），调用方必须保留
+-- ter='2' 并把格子留在队列里——绝不能在查不到的情况下标 rev，那会破坏硬保证。
+local function fog_tile_at(map, wx, wz)
+    return safe(function() return map:GetTileAtPoint(wx, 0, wz) end, nil)
+end
+
+local function fog_alloc(map)
+    local w, h = fog_map_size(map)
+    if w == nil or h == nil then return nil end
     local c = FOG_CELL
     local gw = math.ceil(w / c)
     local gh = math.ceil(h / c)
+    if gw <= 0 or gh <= 0 or gw * gh > FOG_MAX_CELLS then return nil end
+
     local ground = gv("GROUND")
-    local imp = (ground ~= nil) and ground.IMPASSABLE or nil
-    local bits = {}
-    for gz = 0, gh - 1 do
-        for gx = 0, gw - 1 do
-            local v = fog_value(map, gx * c, gz * c, w)
-            -- 每格都读一次地形：区分"陆地"和"海"是 frontier 导航的前提。
-            -- 不读的话，海岸外那片没探明的海也是 '0'，会被当成迷雾边界，
-            -- 人就一直朝海里撞（离线模拟：327 段里撞海 1173 次，另一块
-            -- 大陆永远走不到）。只读"是不是水"，不读资源/地形种类——
-            -- 这跟已有的海岸射线采样是同一层级的信息。
-            -- DS 的 TILE_SIZE = 4，GetTileAtPoint 收世界坐标。
-            local tile = safe(function()
-                return map:GetTileAtPoint(gx * c * 4 + 2, 0, gz * c * 4 + 2)
-            end, nil)
-            local is_sea = (imp ~= nil and tile == imp)
-            if v == true then
-                bits[#bits + 1] = is_sea and "2" or "1"     -- 已探：海 / 陆地
-            else
-                bits[#bits + 1] = is_sea and "3" or "0"     -- 未探：海 / 陆地
+    -- GROUND.IMPASSABLE = 1（constants.lua:353）。GROUND 取不到时退回 1：
+    -- 常量是引擎公开的固定值，退回它比"把全图当陆地"安全得多。
+    local imp = (ground ~= nil and ground.IMPASSABLE ~= nil) and ground.IMPASSABLE or 1
+
+    local f = {
+        map = map,
+        w = w, h = h,
+        cell = c, gw = gw, gh = gh,
+        imp = imp,
+        rev = {}, ter = {},     -- 1 基数组，每个元素是单字符
+        queue = {}, queued = {}, -- 待查地形的 cell 索引（FIFO）
+        retry = {},             -- 每格地形查询失败次数（防永久空转）
+        dead = 0,               -- 放弃的格数（GetTileAtPoint 多次查不到）
+        rev_count = 0,
+        ticks = 0,
+        tv_cursor = 1, tv_passes = 0,
+        src = "self",
+        tv_call = nil,          -- 探测成功才赋成 function(gx,gz)->bool
+    }
+    local n = gw * gh
+    for i = 1, n do
+        f.rev[i] = "0"
+        f.ter[i] = "2"
+    end
+    return f
+end
+
+local function fog_index(f, gx, gz)
+    return gz * f.gw + gx + 1     -- 契约是 0 基 i = gz*gw+gx，Lua 数组 1 基
+end
+
+-- ★ 唯一的"标已探"入口。
+-- ter 已知 → 立刻置 rev='1'（硬保证成立：此刻 ter 一定不是 '2'）。
+-- ter 未知 → 只排队，rev 保持 '0'，等 fog_pump_terrain 查好地形再一起置位。
+local function fog_claim(f, i)
+    if f.rev[i] == "1" then return end
+    if f.ter[i] ~= "2" then
+        f.rev[i] = "1"
+        f.rev_count = f.rev_count + 1
+    elseif not f.queued[i] then
+        f.queued[i] = true
+        f.queue[#f.queue + 1] = i
+    end
+end
+
+-- 源 A：玩家揭示半径内的 cell 全部标已探。
+--
+-- 判定用"点到 cell 矩形的最短距离 <= 半径"，即揭示圆**碰到**的格子都算看见。
+-- 不用"圆心距离"：半径(32 世界单位)正好等于一个 cell 的边长，用圆心距离
+-- 会退化成"只有脚下那一格"，白丢相邻格；用矩形距离最坏也就 2×2。
+-- 仍然保守：宁可少标（后面补走一圈），不可多标（留下永远发现不了的洞）。
+local function fog_reveal(f, px, pz)
+    local r = FOG_REVEAL_TILES * TILE_SIZE
+    local gx0 = fog_gx_of(f, px - r)
+    local gx1 = fog_gx_of(f, px + r)
+    local gz0 = fog_gz_of(f, pz - r)
+    local gz1 = fog_gz_of(f, pz + r)
+    if gx0 < 0 then gx0 = 0 end
+    if gz0 < 0 then gz0 = 0 end
+    if gx1 > f.gw - 1 then gx1 = f.gw - 1 end
+    if gz1 > f.gh - 1 then gz1 = f.gh - 1 end
+
+    local r2 = r * r
+    local half_w = f.w / 2.0
+    local half_h = f.h / 2.0
+    for gz = gz0, gz1 do
+        local z0 = (gz * f.cell - half_h) * TILE_SIZE
+        local z1 = ((gz + 1) * f.cell - half_h) * TILE_SIZE
+        for gx = gx0, gx1 do
+            local x0 = (gx * f.cell - half_w) * TILE_SIZE
+            local x1 = ((gx + 1) * f.cell - half_w) * TILE_SIZE
+            -- 点到轴对齐矩形的距离
+            local dx = 0
+            if px < x0 then dx = x0 - px elseif px > x1 then dx = px - x1 end
+            local dz = 0
+            if pz < z0 then dz = z0 - pz elseif pz > z1 then dz = pz - z1 end
+            if dx * dx + dz * dz <= r2 then
+                fog_claim(f, fog_index(f, gx, gz))
             end
         end
     end
-    local p = player_pos()
-    local tc = safe(function() return { map:GetTileCoordsAtPoint(p[1], 0, p[3]) } end, nil)
-    write_file(FOG_PATH, string.format(
-        '{"ok":true,"cell":%d,"gw":%d,"gh":%d,"w":%d,"h":%d,"api":"%s",'
-        .. '"px":%s,"pz":%s,"ptx":%s,"ptz":%s,"bits":"%s"}',
-        c, gw, gh, w, h, tostring(fog_api),
-        num(p[1]), num(p[3]),
-        num(tc ~= nil and tc[1] or nil, 1), num(tc ~= nil and tc[2] or nil, 1),
-        table.concat(bits)))
 end
 
----------------------------------------------------------------------------
--- 地图迷雾探测：搞清楚单机版把"已探明"暴露成什么
+-- 地形查询队列：单 tick 最多 FOG_TERRAIN_BUDGET 次，超出的原序留到下个 tick。
+-- 查成功的格子：ter 落值 → 同一步里置 rev='1'（或补上之前排队时没置的）。
 --
--- 为什么要探：用户指出「绕图不该靠猜角度，该看哪些地方还没探明」。
--- 这需要引擎的探索位图，而不是我们自己按视野半径估算的 explored 集合。
--- 单机版 Map 是 C++ 类，Lua 里没有任何调用点提到 explored（全库 grep 为
--- 空），所以 API 名字只能实测。候选（DST 用 IsExplored，单机版未知）：
---   map.explored[idx]  /  map:IsExplored(idx)  /  map:IsExplored(x,z)
---   map:IsVisibleAtPoint(x,y,z)  /  map:GetTile(x,z)
--- 每一条都用 pcall 单独试，失败不影响其它条，结果写 mapapi.json。
--- 只读，不改地图。
----------------------------------------------------------------------------
-local function jval(v)
+-- ★ 查不到（nil）时不能无限重排：万一 GetTileAtPoint 在这个版本上不可用，
+-- 队列会永久空转，每 tick 白烧 256 次 pcall。所以每格记失败次数，
+-- 超过 FOG_TERRAIN_MAX_RETRY 就放弃——**ter 保持 '2'、rev 保持 '0'**，
+-- 硬保证（rev=='1' ⟹ ter!='2'）依然成立，只是那格永远算"未探明"。
+local FOG_TERRAIN_MAX_RETRY = 5
+
+local function fog_pump_terrain(f)
+    local q = f.queue
+    if #q == 0 then return 0 end
+    local rest = {}
+    local n = 0
+    for k = 1, #q do
+        local i = q[k]
+        if n >= FOG_TERRAIN_BUDGET then
+            rest[#rest + 1] = i              -- 预算用完：原样留到下个 tick
+        elseif f.ter[i] ~= "2" then
+            f.queued[i] = nil                -- 已经由别的路径查好了，出队
+            if f.rev[i] ~= "1" then
+                f.rev[i] = "1"
+                f.rev_count = f.rev_count + 1
+            end
+        else
+            local gx = (i - 1) % f.gw
+            local gz = math.floor((i - 1) / f.gw)
+            local wx, wz = fog_world_of_cell(f, gx, gz)
+            local tile = fog_tile_at(f.map, wx, wz)
+            n = n + 1
+            if tile == nil then
+                local tries = (f.retry[i] or 0) + 1
+                if tries <= FOG_TERRAIN_MAX_RETRY then
+                    f.retry[i] = tries
+                    rest[#rest + 1] = i      -- 查不到：留队重试，**不置 rev**
+                else
+                    f.queued[i] = nil        -- 多次查不到：放弃该格，ter 留在 '2'
+                    f.dead = (f.dead or 0) + 1
+                end
+            else
+                f.ter[i] = (tile == f.imp) and "1" or "0"
+                f.queued[i] = nil
+                f.rev[i] = "1"
+                f.rev_count = f.rev_count + 1
+            end
+        end
+    end
+    f.queue = rest
+    return n
+end
+
+-- 源 B：引擎 visited 位图的扫掠。只在探测成功（f.tv_call ~= nil）时跑。
+-- 目的不是"探图"，是补"玩家没走到但引擎说见过"的格子（开局送的视野）。
+-- 全图最多 FOG_TV_MAX_PASSES 遍就停：万一引擎对未访问格返回 false 而不是
+-- nil，扫掠虽然能收敛，但没必要让它变成永久的后台开销。
+--
+-- ★ 单位陷阱：TileVisited 收的是 **tile** 坐标（和 GetTileCoordsAtPoint
+-- 同一套），不是本文件网格的 cell 下标。这里必须做 cell → tile 换算，
+-- 取 cell 中心那一格作为代表。写错过一次：直接把 gx,gz 传下去，
+-- 结果扫到的全是地图左上角那一小片，看起来"能用"但数据是错的。
+local function fog_sweep_visited(f)
+    if f.tv_call == nil then return 0 end
+    local total = f.gw * f.gh
+    if f.tv_passes >= FOG_TV_MAX_PASSES then return 0 end
+    local n = 0
+    while n < FOG_SCAN_BUDGET and f.tv_passes < FOG_TV_MAX_PASSES do
+        local i = f.tv_cursor
+        f.tv_cursor = i + 1
+        if f.tv_cursor > total then
+            f.tv_cursor = 1
+            f.tv_passes = f.tv_passes + 1
+        end
+        if f.rev[i] ~= "1" then
+            local gx = (i - 1) % f.gw
+            local gz = math.floor((i - 1) / f.gw)
+            -- ★ 硬边界检查（真机抓到的崩溃：MapComponentBase.cpp:311
+            --   Assert failure '(0 <= x) && x < mTileGrid->Width()'）。
+            --   引擎对越界 tile 是 assert 直接杀进程，pcall 救不了
+            --   （assert 不是 Lua 错误，是 C++ 侧的硬断言）。
+            --   gw=ceil(w/cell) 时最后一列/行的中心 tile 可能 ≥ w，
+            --   比如 w=201 → gw=26，最后一列中心 tile x=204 ≥ 201 就爆。
+            if fog_cell_in_bounds(f, gx, gz) then
+                local tx = gx * f.cell + math.floor(f.cell / 2)
+                local tz = gz * f.cell + math.floor(f.cell / 2)
+                local ok, v = pcall(f.tv_call, tx, tz)
+                if ok and v == true then
+                    fog_claim(f, i)
+                end
+            end
+        end
+        n = n + 1
+    end
+    return n
+end
+
+-----------------------------------------------------------------------------
+-- 一次性 API 探测：单机版 Map 到底暴露了什么
+--
+-- 二进制里 grep -i explor → **0 命中**（这就是旧实现的死因）。
+-- 但 Map 方法簇里确实有 visited 相关符号（strings 连续区块）：
+--   GetTileMap IsLand IsShore IsBuildableWater IsWater IsTileGridValid
+--   GetClosestTileDist GetNumWalkableTiles GetNumVisitedTiles GetIslandAtPoint
+--   SetNavFromString GetNavStringEncode ... TileVisited ResetVisited VisitTile
+--   Replace Fill GetTileCoordsAtPoint GetTileAtPoint GetTile SetTile
+-- 这个区块里 GetTileAtPoint/GetTileCoordsAtPoint 是真机已验证在跑的方法，
+-- 所以它确实是 Map 类。但**单格** TileVisited 的签名官方脚本里查不到
+-- （stats.lua / overseer.lua 只用集总数 GetNumVisitedTiles()），只能实测。
+--
+-- 只读探测：**绝不调用 VisitTile / ResetVisited**（那是写操作，违反 docs/rules.md）。
+-- 判准：玩家脚下的格子必然已访问——哪种读法在那里返回 true，就是它。
+-----------------------------------------------------------------------------
+
+local function fog_jval(v)
     if v == nil then return "null" end
     local t = type(v)
     if t == "boolean" then return v and "true" or "false" end
@@ -1020,97 +1302,208 @@ local function jval(v)
     return str(tostring(v))
 end
 
-map_probe = function()
-    local world = safe(function() return get_world() end, nil)
-    local map = nil
-    if world ~= nil then
-        map = safe(function() return world.Map end, nil)
-    end
+-- 探测一段函数是否可调用且返回 true。cand 是 thunk（无参闭包）。
+local function fog_try_true(cand)
+    local ok, v = pcall(cand)
+    if ok and v == true then return true, v end
+    return false, (ok and v or nil)
+end
+
+local function fog_probe(f, px, pz)
+    local map = f.map
     local parts = {}
-    local function put(k, v) table.insert(parts, string.format('"%s":%s', k, v)) end
-    put("map_ok", map ~= nil and "true" or "false")
-    if map == nil then
-        write_file(EXCHANGE .. "mapapi.json",
-                   "{" .. table.concat(parts, ",") .. "}")
-        return
+    local function put(k, v) parts[#parts + 1] = string.format('"%s":%s', k, v) end
+
+    put("map_ok", "true")
+    put("px", num(px, 2))
+    put("pz", num(pz, 2))
+    put("size", string.format("[%d,%d]", f.w, f.h))
+    put("cell", string.format("%d", f.cell))
+    put("gw", string.format("%d", f.gw))
+    put("gh", string.format("%d", f.gh))
+
+    -- 玩家所在 tile（用于判准）。GetTileCoordsAtPoint 是真机已验证的调用。
+    local tx, tz = nil, nil
+    pcall(function()
+        local a, b = map:GetTileCoordsAtPoint(px, 0, pz)
+        tx, tz = tonumber(a), tonumber(b)
+    end)
+    if tx == nil or tz == nil then
+        -- 兜底：用本文件自己的换算（与引擎公式同一套）
+        tx = math.floor(px / TILE_SIZE + f.w / 2.0)
+        tz = math.floor(pz / TILE_SIZE + f.h / 2.0)
+    end
+    put("tile_coords", string.format("[%d,%d]", tx, tz))
+
+    -- 1) 方法存在性（用 type 判断，不调用）
+    local names = {
+        "GetTileMap", "IsLand", "IsShore", "IsBuildableWater", "IsWater",
+        "IsTileGridValid", "GetClosestTileDist", "GetNumWalkableTiles",
+        "GetNumVisitedTiles", "GetIslandAtPoint", "GetTileXYAtPoint",
+        "GetStringEncode", "GetTileCoordsAtPoint", "GetTileAtPoint",
+        "GetTile", "TileVisited", "ResetVisited", "VisitTile",
+        "explored", "IsExplored", "IsVisibleAtPoint",
+    }
+    local present, absent = {}, {}
+    for _, nm in ipairs(names) do
+        local t = type(safe(function() return map[nm] end, nil))
+        if t == "function" then
+            present[#present + 1] = string.format('"%s"', nm)
+        elseif t ~= "nil" then
+            present[#present + 1] = string.format('"%s:%s"', nm, t)
+        else
+            absent[#absent + 1] = string.format('"%s"', nm)
+        end
+    end
+    put("present", "[" .. table.concat(present, ",") .. "]")
+    put("absent", "[" .. table.concat(absent, ",") .. "]")
+
+    -- 2) GetNumVisitedTiles：>0 说明引擎真的在记 visited，这是源 B 的前提
+    local nvis = nil
+    pcall(function() nvis = tonumber(map:GetNumVisitedTiles()) end)
+    put("num_visited", fog_jval(nvis))
+
+    -- 3) 交叉验证地形 API。注意 IsWater 收的是 **tile 枚举值**不是坐标：
+    --    savegamepatcher.lua:137  local tile = Map:GetTileAtPoint(...) ; Map:IsWater(tile)
+    local tile_here = fog_tile_at(map, px, pz)
+    put("tile_at_point", fog_jval(tile_here))
+    local land_xy, land_tile = nil, nil
+    if tx ~= nil then
+        pcall(function() land_xy = map:IsLand(tx, tz) end)
+    end
+    if tile_here ~= nil then
+        pcall(function() land_tile = map:IsLand(tile_here) end)
+    end
+    put("IsLand_xy", fog_jval(land_xy))
+    put("IsLand_tileid", fog_jval(land_tile))
+    local water_tile = nil
+    if tile_here ~= nil then
+        pcall(function() water_tile = map:IsWater(tile_here) end)
+    end
+    put("IsWater_tileid", fog_jval(water_tile))
+
+    -- 4) TileVisited 签名实测。玩家脚下必然已访问，用它当判准。
+    local sigs = {
+        { "xy",   function() return map:TileVisited(tx, tz) end },
+        { "idx",  function() return map:TileVisited(tx + tz * f.w) end },
+        { "xyz",  function() return map:TileVisited(tx, 0, tz) end },
+    }
+    local v3 = gv("Vector3")
+    if v3 ~= nil then
+        sigs[#sigs + 1] = { "vec3", function()
+            return map:TileVisited(v3(px, 0, pz))
+        end }
+    end
+    local hit_sig, tv_results = nil, {}
+    for _, s in ipairs(sigs) do
+        local ok, v = fog_try_true(s[2])
+        tv_results[#tv_results + 1] = string.format('"%s":%s', s[1], fog_jval(v))
+        if ok and hit_sig == nil then hit_sig = s[1] end
+    end
+    put("tv_here", "{" .. table.concat(tv_results, ",") .. "}")
+
+    -- 5) 反例：一个大概率没访问过的格子，应当返回 false —— 用来区分
+    --    "返回 false" 和 "调用不支持"这两种情况。
+    local fx, fz = tx + 40, tz
+    local tv_far = nil
+    pcall(function()
+        if hit_sig == "xy" then
+            tv_far = map:TileVisited(fx, fz)
+        elseif hit_sig == "idx" then
+            tv_far = map:TileVisited(fx + fz * f.w)
+        elseif hit_sig == "xyz" then
+            tv_far = map:TileVisited(fx, 0, fz)
+        end
+    end)
+    put("tv_far", fog_jval(tv_far))
+
+    -- 6) 定论：决定 rev 用不用源 B。
+    -- ★ 回调收的是 **tile** 坐标（tx,tz），不是网格 cell 下标。
+    -- 签名定名就叫 tx/tz，避免调用方（fog_sweep_visited）再传错单位。
+    if hit_sig == "xy" then
+        f.tv_call = function(tx, tz) return map:TileVisited(tx, tz) end
+    elseif hit_sig == "idx" then
+        f.tv_call = function(tx, tz) return map:TileVisited(tx + tz * f.w) end
+    elseif hit_sig == "xyz" then
+        f.tv_call = function(tx, tz) return map:TileVisited(tx, 0, tz) end
+    end
+    f.src = (f.tv_call ~= nil) and "tilevisited+self" or "self"
+    put("tv_sig", str(hit_sig or "none"))
+    put("src", str(f.src))
+    put("ver", "2")
+
+    write_file(MAPAPI_PATH, "{" .. table.concat(parts, ",") .. "}")
+    log("迷雾 API 探测完成：TileVisited=%s src=%s（详见 mapapi.json）",
+        tostring(hit_sig or "不可用"), f.src)
+end
+
+-----------------------------------------------------------------------------
+-- 落盘：严格按契约第 2 节。rev/ter 等长，i = gz*gw+gx（0 基）
+-----------------------------------------------------------------------------
+
+local function fog_write(f, px, pz)
+    local ptx = px / TILE_SIZE + f.w / 2.0
+    local ptz = pz / TILE_SIZE + f.h / 2.0
+    local ox = (-f.w / 2.0) * TILE_SIZE    -- 网格原点(gx=0,gz=0)的世界坐标
+    local oz = (-f.h / 2.0) * TILE_SIZE
+    local body = string.format(
+        '{"ok":true,"ver":2,"src":%s,"cell":%d,"gw":%d,"gh":%d,"w":%d,"h":%d,'
+        .. '"ox":%s,"oz":%s,"px":%s,"pz":%s,"ptx":%s,"ptz":%s,'
+        .. '"nrev":%d,"dead":%d,"q":%d,'
+        .. '"rev":"%s","ter":"%s"}',
+        str(f.src), f.cell, f.gw, f.gh, f.w, f.h,
+        num(ox, 1), num(oz, 1), num(px, 2), num(pz, 2),
+        num(ptx, 1), num(ptz, 1),
+        f.rev_count, f.dead or 0, #f.queue,
+        table.concat(f.rev), table.concat(f.ter))
+    return write_file(FOG_PATH, body)
+end
+
+-----------------------------------------------------------------------------
+-- 每个采样 tick 的增量维护入口（sample_state 里调用）
+-----------------------------------------------------------------------------
+
+fog_step = function()
+    -- 未进世界：map 取不到就安静退出，**绝不写坏文件**
+    local world = safe(function() return get_world() end, nil)
+    if world == nil then return end
+    local map = safe(function() return world.Map end, nil)
+    if map == nil then return end
+    if player == nil or not player:IsValid() then return end
+
+    local f = fog_state
+    -- 换世界（新 Map 对象）或尺寸变了 → 位图必须重建。
+    -- 契约说"StartNextInstance 会重建 Lua 状态、位图自然重置"，那是最常见路径；
+    -- 但同一进程里换世界的路径不止一条，靠对象/尺寸比对兜住，避免拿旧图新图混算。
+    if f ~= nil then
+        local w2, h2 = fog_map_size(map)
+        if f.map ~= map or w2 ~= f.w or h2 ~= f.h then
+            f = nil
+            fog_state = nil
+        end
+    end
+    if f == nil then
+        f = fog_alloc(map)
+        if f == nil then return end        -- 尺寸取不到/异常：这一 tick 放弃
+        fog_state = f
+        local p0 = player_pos()
+        fog_probe(f, p0[1], p0[3])         -- 一次性探测，结果落 mapapi.json
     end
 
+    f.ticks = f.ticks + 1
     local p = player_pos()
     local px, pz = p[1], p[3]
-    put("px", num(px))
-    put("pz", num(pz))
 
-    local coords = safe(function() return { map:GetTileCoordsAtPoint(px, 0, pz) } end, nil)
-    put("tile_coords", coords ~= nil
-        and string.format("[%s,%s]", num(coords[1], 0), num(coords[2], 0)) or "null")
-    local size = safe(function() return { map:GetSize() } end, nil)
-    put("size", size ~= nil
-        and string.format("[%s,%s]", num(size[1], 0), num(size[2], 0)) or "null")
-    put("island", jval(safe(function() return map:GetIslandAtPoint(px, 0, pz) end, nil)))
+    -- 顺序有讲究：先"标已探"（这一步只排队/或对已知地形置位），
+    -- 再统一跑地形队列把 ter 落下来。rev 永远不会先于 ter 出现。
+    fog_reveal(f, px, pz)
+    fog_sweep_visited(f)
+    fog_pump_terrain(f)
 
-    put("type_explored", str(type(safe(function() return map.explored end, nil))))
-    put("type_IsExplored", str(type(safe(function() return map.IsExplored end, nil))))
-    put("type_IsVisibleAtPoint",
-        str(type(safe(function() return map.IsVisibleAtPoint end, nil))))
-    put("type_GetTile", str(type(safe(function() return map.GetTile end, nil))))
-
-    local tx = coords ~= nil and coords[1] or nil
-    local tz = coords ~= nil and coords[2] or nil
-    local w = size ~= nil and size[1] or nil
-    if tx ~= nil and tz ~= nil then
-        put("tile_here", jval(safe(function() return map:GetTile(tx, tz) end, nil)))
-        -- 判定用哪条 API 读"已探明"。判据是玩家脚下的格子必然已探明：
-        -- 哪种读法在脚下返回 true，就是它了。三种候选都要试，因为
-        -- 单机版 Map 是 C++ 类，Lua 里查不到调用点，只能实测。
-        local e = safe(function() return map.explored end, nil)
-        if type(e) == "table" and w ~= nil then
-            local here = safe(function() return e[tx + tz * w] end, nil)
-            put("explored_here", jval(here))
-            if here == true then fog_api = "field" end
-        end
-        if fog_api == nil and type(safe(function() return map.IsExplored end, nil)) == "function" then
-            local h1 = safe(function() return map:IsExplored(tx + tz * (w or 0)) end, nil)
-            put("IsExplored_idx_here", jval(h1))
-            if h1 == true then
-                fog_api = "func1"
-            else
-                local h2 = safe(function() return map:IsExplored(tx, tz) end, nil)
-                put("IsExplored_xy_here", jval(h2))
-                if h2 == true then fog_api = "func2" end
-            end
-        end
-        put("fog_api", str(fog_api or "none"))
-        -- 索引式（DST 是 idx = x + z*width）。玩家脚下的格子必然是已探明，
-        -- 拿到 true 就说明索引方式对上了。
-        if w ~= nil then
-            local idx = tx + tz * w
-            put("idx_guess", jval(idx))
-            put("explored_by_idx", jval(safe(function()
-                local e = map.explored
-                if e == nil then return nil end
-                return e[idx]
-            end, nil)))
-        end
-        put("IsExplored_num", jval(safe(function()
-            return map:IsExplored(0)
-        end, nil)))
-        put("IsExplored_xyz", jval(safe(function()
-            return map:IsExplored(px, 0, pz)
-        end, nil)))
-        put("IsVisibleAtPoint", jval(safe(function()
-            return map:IsVisibleAtPoint(px, 0, pz)
-        end, nil)))
-        -- 一个明显未探明的点（离玩家 150 格），用来对照"能分出 true/false"
-        put("explored_far", jval(safe(function()
-            local e = map.explored
-            if e == nil or w == nil then return nil end
-            local fx = tx + 40
-            return e[fx + tz * w]
-        end, nil)))
+    -- 第一次立刻出文件，之后每 FOG_WRITE_EVERY 个 tick 一次。
+    if f.ticks == 1 or (f.ticks % FOG_WRITE_EVERY) == 0 then
+        fog_write(f, px, pz)
     end
-
-    write_file(EXCHANGE .. "mapapi.json", "{" .. table.concat(parts, ",") .. "}")
-    log("地图迷雾探测完成，见 mapapi.json")
 end
 
 -- 按条件找最近的实体。注意：草、树枝这些采集物身上并没有 "pickable" 标签，
@@ -1917,6 +2310,7 @@ local function execute_command(c)
         if slot == nil then
             return false, "读不到当前存档槽"
         end
+        declare_engine_globals()
         -- DeleteSlot 是异步的：回调在新世界生成时触发。这里只负责"发起"，
         -- 成功与否由 Python 侧等新世界（boot 变化）来判定。
         safe(function()
@@ -1948,6 +2342,7 @@ local function execute_command(c)
         if cur ~= nil and tonumber(cur) == target then
             return true, "已在目标槽 " .. tostring(target) .. " 的世界里"
         end
+        declare_engine_globals()
         safe(function()
             StartNextInstance({ reset_action = RESET_ACTION.LOAD_SLOT, save_slot = target })
         end, nil)
@@ -2213,6 +2608,10 @@ function try_autoload(delay)   -- 给上面的前向声明赋值，别再写成 
             return
         end
         _autoload_tried = true
+        -- ★ 必须先补声明：冷启动停在主菜单时 gamelogic.lua 还没跑过，
+        -- `LOADED_CHARACTER` 未声明，StartNextInstance 第一行就会抛
+        -- "variable 'LOADED_CHARACTER' is not declared"（见 declare_engine_globals）。
+        declare_engine_globals()
         -- 不能让 safe() 把错误吞掉：主菜单阶段调用时机若不对，引擎会直接
         -- 抛错，之前只写"已触发"根本看不出到底成没成。
         local oki, erri = pcall(function()
@@ -2227,13 +2626,40 @@ function try_autoload(delay)   -- 给上面的前向声明赋值，别再写成 
         end
     end
 
-    -- 优先用 TheSim 的时钟；主菜单那个 world stub 的 DoTaskInTime 不可靠。
-    local sim = gv("TheSim")
-    if sim ~= nil and sim.DoTaskInTime ~= nil then
-        -- 顶层触发时游戏还在启动，给 12 秒让前端/存档索引就绪；
-        -- 主菜单 screen 构造完再触发的那次用 3 秒就够。
-        safe(function() sim:DoTaskInTime(delay or 12.0, do_load) end, nil)
-    else
+    -- ★ 调度方式（这里踩过一次真机坑，别再改回去）：
+    -- `DoTaskInTime` **只存在于 EntityScript**（entityscript.lua:835），
+    -- TheSim 上根本没有这个方法。旧写法 `sim:DoTaskInTime(...)` 被 safe()
+    -- 吞成 nil，于是 do_load **一次都没执行过**——autoload 从来没生效，
+    -- 游戏永远停在主菜单。这是"自动进世界"失败的第二个独立原因。
+    --
+    -- 现在按可用性依次尝试：
+    --   1. 已经有实体（主菜单 stub world）→ 用它的 DoTaskInTime 延时；
+    --   2. 否则用 TheSim 的线程延时（TheSim:DoTaskInTime 不存在，
+    --      但 TheSim:RunOnMainThread / DoTaskInTime 的替代是 scheduler）；
+    --   3. 都没有就**立刻执行**——冷启动时存档索引基本已就绪，
+    --      失败还有 mainscreen 构造那次兜底。
+    local scheduled = false
+    local world = safe(function() return get_world() end, nil)
+    if world ~= nil and world.DoTaskInTime ~= nil then
+        scheduled = safe(function()
+            world:DoTaskInTime(delay or 12.0, do_load)
+            return true
+        end, false) == true
+    end
+    if not scheduled then
+        -- Scheduler 是单机版真正的时间轮（scheduler.lua）。
+        local sched = gv("Scheduler")
+        local sim = gv("TheSim")
+        if sched ~= nil and sim ~= nil then
+            scheduled = safe(function()
+                local s = sched()
+                s:ExecuteInTime(delay or 12.0, do_load)
+                return true
+            end, false) == true
+        end
+    end
+    if not scheduled then
+        -- 实在排不上就立刻试一次；失败也不要紧，主菜单构造时还会再来。
         safe(do_load, nil)
     end
 end

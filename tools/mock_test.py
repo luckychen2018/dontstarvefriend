@@ -327,6 +327,93 @@ def main() -> int:
     print(f"    newgame -> DeleteSlot x{ng.deleteslot_calls} save_options={ng.deleteslot_save_options} "
           f"StartNextInstance({sp.reset_action if sp else '?'},{sp.save_slot if sp else '?'})")
 
+    section("8. 迷雾位图 v2（fog.json）")
+    # 这一段守着上一轮最严重的失败：fog_api 依赖单机版不存在的 map:IsExplored，
+    # 于是 fog.json 从未生成过，整条迷雾导航是死代码、没人发现。
+    # 现在必须真的落盘，且硬保证 rev=='1' ⟹ ter!='2' 不能被破坏。
+    fog_file = EXPERIMENTS / "fog.json"
+    mapapi_file = EXPERIMENTS / "mapapi.json"
+    if not fog_file.exists():
+        failures.append("fog.json 没有生成（迷雾位图又变成死代码了）")
+    else:
+        try:
+            fd = json.loads(fog_file.read_text(encoding="utf-8"))
+            rev, ter = fd.get("rev") or "", fd.get("ter") or ""
+            gw, gh = int(fd.get("gw") or 0), int(fd.get("gh") or 0)
+            print(f"  fog.json {len(rev)}B rev / {len(ter)}B ter  gw={gw} gh={gh} "
+                  f"cell={fd.get('cell')} w={fd.get('w')} h={fd.get('h')} src={fd.get('src')}")
+            print(f"  rev[:100] = {rev[:100]}")
+            print(f"  ter[:100] = {ter[:100]}")
+
+            if fd.get("ver") != 2:
+                failures.append(f"fog.json ver 应为 2，实际 {fd.get('ver')}")
+            if fd.get("ok") is not True:
+                failures.append("fog.json ok 应为 true")
+            if fd.get("cell") != 8:
+                failures.append(f"cell 应为 8，实际 {fd.get('cell')}")
+            # w/h 必须写出来：Python 侧靠它做"地图以中心为原点"的换算，
+            # 不给就等于把居中 bug 又还给上层。
+            if not fd.get("w") or not fd.get("h"):
+                failures.append(f"fog.json 缺 w/h（坐标居中换算的必要输入）：{fd.get('w')},{fd.get('h')}")
+            if gw <= 0 or gh <= 0:
+                failures.append(f"gw/gh 非法：{gw}×{gh}")
+            if len(rev) != gw * gh:
+                failures.append(f"rev 长度 {len(rev)} != gw*gh {gw * gh}")
+            if len(ter) != gw * gh:
+                failures.append(f"ter 长度 {len(ter)} != gw*gh {gw * gh}")
+            if set(rev) - {"0", "1"}:
+                failures.append(f"rev 含非法字符：{sorted(set(rev) - {'0', '1'})}")
+            if set(ter) - {"0", "1", "2"}:
+                failures.append(f"ter 含非法字符：{sorted(set(ter) - {'0', '1', '2'})}")
+
+            # ★ 硬保证：已探 ⟹ 有地形
+            bad = [i for i in range(min(len(rev), len(ter))) if rev[i] == "1" and ter[i] == "2"]
+            print(f"  已探 {rev.count('1')} 格，地形已知 {len(ter) - ter.count('2')} 格，"
+                  f"违反硬保证 {len(bad)} 格")
+            if bad:
+                failures.append(f"违反硬保证 rev=='1' ⟹ ter!='2'：{len(bad)} 格，"
+                                f"首个 idx={bad[0]}")
+
+            # 位图不能是空的：一格格都没标等于没工作
+            if rev.count("1") == 0:
+                failures.append("rev 里一个 '1' 都没有（位图没被维护）")
+
+            # 玩家脚下必然已探明
+            if gw > 0 and gh > 0:
+                ci = (gh // 2) * gw + gw // 2
+                if ci < len(rev) and rev[ci] != "1":
+                    failures.append(f"玩家所在 cell（中心 {ci}）没有被标为已探明")
+                if ci < len(ter) and ter[ci] == "2":
+                    failures.append(f"玩家所在 cell（中心 {ci}）地形未知")
+        except json.JSONDecodeError as e:
+            failures.append(f"fog.json 不是合法 JSON: {e}")
+
+    # mapapi.json：探测结论必须留档，用来解释 src 到底是"引擎给的"还是"自建"
+    if not mapapi_file.exists():
+        failures.append("mapapi.json 没有生成（探测结论没有留档）")
+    else:
+        try:
+            md = json.loads(mapapi_file.read_text(encoding="utf-8"))
+            print(f"  探测：TileVisited={md.get('tv_sig')} 签名，"
+                  f"GetNumVisitedTiles={md.get('num_visited')}，src={md.get('src')}")
+            print(f"    tv_here={md.get('tv_here')} tv_far={md.get('tv_far')}")
+            if md.get("map_ok") is not True:
+                failures.append("mapapi.json 报告 map 不可用")
+            # 这个 mock 里 TileVisited(x,z) 是可用的，探测应当认出来；
+            # 若探测逻辑坏了（比如判准写错），这里会红。
+            if md.get("tv_sig") != "xy":
+                failures.append(f"TileVisited 签名探测错了：{md.get('tv_sig')}（应为 xy）")
+            if "IsExplored" not in (md.get("absent") or []):
+                failures.append("mapapi.json 应记录 IsExplored 不存在（这是旧实现的死因）")
+        except json.JSONDecodeError as e:
+            failures.append(f"mapapi.json 不是合法 JSON: {e}")
+
+    # 合规：绝不能调 VisitTile / ResetVisited（写操作，违反 docs/rules.md）
+    src_txt = (ROOT / "probe" / "modmain.lua").read_text(encoding="utf-8")
+    for banned in ("ResetVisited(", "VisitTile("):
+        if banned in src_txt:
+            failures.append(f"modmain.lua 出现写操作 {banned}——违反规则边界（只读）")
+
     section("结果")
     if failures:
         for f in failures:

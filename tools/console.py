@@ -406,14 +406,16 @@ class Console:
         return 0, 0, self.root.winfo_screenwidth(), self.root.winfo_screenheight()
 
     def _default_geometry(self) -> str:
-        """默认停在主屏最右侧，上下拉满。
+        """默认停在主屏最右侧，高度留出余量。
 
-        宽度保持窄条（游戏开最大化时只占右边一条），高度吃满可用区域——
-        日志区是唯一会伸展的控件，窗口一高，它就自己变高，不用另外配权重。
+        宽度保持窄条（游戏开最大化时只占右边一条）。高度不再吃满整个
+        工作区——用户实测：拉满时底部按钮被任务栏盖住（控件实际渲染
+        高度比工作区高出一截，pack 布局的内容总高 > 窗口高时 Tk 会把
+        窗口撑回去）。留出 90px 余量，宁可短一点，也别让底部被裁掉。
         """
         w = 372
         left, top, right, bottom = self._work_area()
-        h = max(420, bottom - top)
+        h = max(420, (bottom - top) - 90)
         x = max(left, right - w)      # 贴右边
         return f"{w}x{h}+{x}+{top}"
 

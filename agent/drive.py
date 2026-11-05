@@ -34,10 +34,23 @@ import strategy
 # 等消耗到下限再补一次**。两档阈值形成滞回，中间区间不产生采集选项，
 # 滚去干正事（探索 / 科技）。补货任务一旦启动就锁定高收益直到达标，
 # 只有保命（黄昏生火）和"一本材料齐了"这种更高级别的事能打断。
+# ★ 补货阈值查策略知识层，不在这里另写一份"该囤多少"的清单。
+#   ITEM_VALUE 里每样东西的 target 就是一组(20)或命门料的建议库存；
+#   低阈值取"够过夜的安全线"（火把×2 + 营火 = 草6枝3），与知识库
+#   items.md「一组=20」对齐。改知识库就能调，不用碰决策层。
 RESTOCK_LOW = 6        # 跌破这个才启动补货（够造 2 把火把/1 堆营火的安全线）
 RESTOCK_HIGH = 20      # 一次补到这个量（1 组），补完立刻撒手
 RESTOCK_MAX_TICKS = 30 # 补不到就放弃（附近没资源），别死磕成新的空转
 RESTOCK_COOLDOWN_TICKS = 12  # 采不到放弃后，这 product 冷却几轮才允许重启补货
+
+
+def _stock_high(product: str) -> int:
+    """该把这东西补到多少（查策略知识库 ITEM_VALUE）。
+
+    知识库里没有的（比如新加的产物）退回一组 20，别写死。
+    """
+    t = strategy.stock_target(product)
+    return t if t > 0 else RESTOCK_HIGH
 
 
 @dataclass
@@ -93,6 +106,9 @@ class Drive:
         # 本局已经试过的配方。台账是跨局的，但只有在"内核"里才会写；
         # 离线模拟/写入失败时它就靠这个兜底，否则同一个实验会被反复触发。
         self.tried: set[str] = set()
+        # 本世已造的草陷阱数。craft 技能判的是"背包里有没有 trap"，
+        # 而陷阱放下地/被兔子触发后 count 归零——没有这个计数会无限重造。
+        self._traps_built = 0
         # 科技等级 / 家有没有建。都是"看过就知道"的事实：
         # 每轮从视野里的实体刷新，没看见就保持上一次的判断。
         # 用不上持久化——进程重启后重新看一遍就是对的，反而更不容易错。
@@ -126,8 +142,12 @@ class Drive:
         self.explore_streak = 0
         self.last_skill = ""
 
-    def note_result(self, skill: str, ok: bool) -> None:
+    def note_result(self, skill: str, ok: bool, args: dict | None = None) -> None:
         self.streak = 0 if ok else self.streak + 1
+        # 草陷阱计数：craft(trap) 成功一次 +1，本世上限 2。
+        # "已经有 trap" 也算造过（说明之前那几个还在世上某处）。
+        if skill == "craft" and ok and (args or {}).get("name") == "trap":
+            self._traps_built += 1
         # 探索惯性：探图连续成功就累加（上限在 _options 里截），
         # 任何别的动作（采集/造物/吃喝）成功都会把它清零——那不是打断，
         # 那是"这一次真有事要做"。真正要防的是"每走两段就回来一下"。
@@ -171,7 +191,7 @@ class Drive:
         # 不会多采一格、然后又因为别的动作分更高而半途折返。
         if self.restock is not None:
             self.restock_ticks += 1
-            if (w.count(self.restock) >= RESTOCK_HIGH
+            if (w.count(self.restock) >= _stock_high(self.restock)
                     or self.restock_ticks > RESTOCK_MAX_TICKS):
                 self.restock = None
                 self.restock_ticks = 0
@@ -426,8 +446,12 @@ class Drive:
             out.append(Option("gather", {"product": "petals", "target": 12},
                               sanity_gain, 0.35,
                               f"理智 {w.sanity:.0%}，采花攒够 12 片造花环"))
-            # 附近有绿蘑菇就挖：烤熟吃回 15 理智，是比花瓣更值的好东西
-            if any(str(e.get("product")) == "green_cap" for e in w.entities):
+            # 附近有绿蘑菇就挖：烤熟吃回 15 理智，是比花瓣更值的好东西。
+            # ★ 但只有**绿蘑菇的 open_time（黄昏）** 才能采——白天它缩在地下，
+            #   引擎直接拒绝 Pick。这里查策略知识层，别发注定失败的意图
+            #   （用户 21:26 真机："白天去采蘑菇，没冒出来"）。
+            if (strategy.can_harvest_now("green_cap", w.phase)
+                    and any(str(e.get("product")) == "green_cap" for e in w.entities)):
                 out.append(Option("gather", {"product": "green_cap", "target": 3},
                                   sanity_gain + 0.05, 0.40,
                                   f"理智 {w.sanity:.0%}，挖绿蘑菇（烤熟回理智）"))
@@ -515,10 +539,11 @@ class Drive:
                     # 黄昏让位给保命（0.86~0.90）；白天 0.80/1.22=0.656 压过
                     # collect flint(0.536) / mine(0.523) / explore(0.477)，
                     # 只有"一本材料齐了"的 tech_up(0.952) 能打断——合理。
+                    high = _stock_high(self.restock)
                     out.append(Option("gather",
-                                      {"product": self.restock, "target": RESTOCK_HIGH},
+                                      {"product": self.restock, "target": high},
                                       0.70 if dusk else 0.80, 0.22,
-                                      f"补货任务：{self.restock} {cur}→{RESTOCK_HIGH}"
+                                      f"补货任务：{self.restock} {cur}→{high}"
                                       "（一次补够，中途不东张西望）"))
 
         # ---- 世界交互：能激活的先激活，能锤的锤掉 ----
@@ -705,8 +730,11 @@ class Drive:
                                   0.88 if w.is_dusk else 0.80, 0.28,
                                   "天黑生火堆：烧 270 秒，比火把稳，还能烤东西"))
             else:
+                # ★ 哪些东西"烤了有增益"查 strategy.cook_to()，别在这里硬编码
+                #   食物名清单——知识库 FOODS 里有 cooked 映射的都算，新增食物
+                #   （仙人掌肉等）自动生效，不用改决策层。
                 raw_food_n = sum(q for n, q in (w.counts or {}).items()
-                                 if "cooked" not in n and n in ("berries", "carrot", "meat", "morsel", "seeds"))
+                                 if q > 0 and strategy.cook_to(n) is not None)
                 if raw_food_n >= 2:
                     out.append(Option("craft", {"name": "campfire"}, 0.30, 0.30,
                                       "生个火堆：能烤东西，也省火把"))
@@ -716,7 +744,7 @@ class Drive:
         # 触发，于是夜里生了一堆火、手里有生食却站着不烤——等饿了才想起来，
         # 火早灭了。用户抓到"放下火堆不烤食物"就是这里断的链。
         # 烤食纯赚（饱食 +33%、还回理智），火已经在烧，不烤就是浪费这堆火。
-        if w.fire() and any("cooked" not in x for x in w.bag_food()):
+        if w.fire() and any(strategy.cook_to(x) is not None for x in w.bag_food()):
             out.append(Option("cook", {}, 0.30, 0.10, "火在烧，把生食烤了"))
 
         # ---- 物品用途：攒够材料就该把它变成装备 ----
@@ -729,10 +757,40 @@ class Drive:
             out.append(Option("craft", {"name": "flowerhat"}, 0.78, 0.18,
                               f"花瓣 {w.count('petals')}/12，造花环戴上持续回理智"))
 
+        # ★ 通用"攒够材料 → 造对应装备"：查 strategy.craft_from()，
+        #   别只认花环一个。知识库里 cutgrass→strawhat（草帽）、
+        #   twigs→trap（草陷阱）以前是孤儿条目，决策层从没查过。
+        #   只有在本世没造过、材料达到知识库 target、且该装备不在身上时才推。
+        for mat in ("petals", "cutgrass", "twigs"):
+            item_name = strategy.craft_from(mat)
+            if not item_name or mat == "petals" or item_name in self.tried:
+                continue          # 花环上面单独处理；陷阱有自己的分支
+            need = strategy.stock_target(mat)
+            if need <= 0 or w.count(mat) < need:
+                continue
+            if w.count(item_name) > 0 or w.equipped == item_name:
+                continue
+            out.append(Option("craft", {"name": item_name}, 0.40, 0.30,
+                              f"{mat} 攒够 {need}，造 {item_name}（知识库用途）"))
+
         # ---- 能力储备：斧头。它不是状态，是"以后能做的事"的门票 ----
         if (w.count("axe") == 0 and w.equipped != "axe"
                 and w.count("twigs") >= 1 and w.count("flint") >= 1):
             out.append(Option("craft", {"name": "axe"}, 0.35, 0.20, "没有斧头，砍不了树也打不了架"))
+
+        # ---- 草陷阱：兔子的正确抓法（用户教训：追兔子是白费劲）----
+        # 兔子跑得快追不上，草陷阱（6草2枝、无需科技）放兔子洞旁等它自己进。
+        # 食物储备少 + 材料够 + 本世没造过几个时才造，排在生存压力之后。
+        # 见 knowledge/strategy/creatures.md。
+        # ★ 陷阱名查 strategy.trap_for("rabbit")，不硬编码；本世最多造 2 个
+        #   （craft 技能看 count("trap")，陷阱放下地 count 归零会无限重造）。
+        trap_name = strategy.trap_for("rabbit")
+        rabbit_seen = any(str(e.get("prefab")) == "rabbit" for e in w.entities)
+        if (trap_name and rabbit_seen and self._traps_built < 2
+                and w.food_total < 6
+                and w.count("cutgrass") >= 6 and w.count("twigs") >= 2):
+            out.append(Option("craft", {"name": trap_name}, 0.52, 0.20,
+                              "食物少，造草陷阱抓兔子（追是追不上的）"))
 
         # ---- 好奇心：做没做过的事 ----
         # 这不是"探索"的同义词：探索是走没走过的路，这是**做没做过的事**。
@@ -843,6 +901,22 @@ class Drive:
             # mine(0.52)死死压着，于是角色靠"反复试 mine 失败"假装干活，
             # 地图永远是视野那一小块，燧石/金子永远找不到。
             # 缺料时把探索抬到备料档，并且降时间成本（探索不花材料）。
+            #
+            # ★ 黄昏收尾（knowledge/survival.md）：黄昏只有 120 秒，只够在
+            #   附近收尾，不该再发 6 段远征。知识库写明了，决策层以前从没
+            #   查过——真机黄昏照样派 legs=6 的探索，跑出去天就黑了，
+            #   材料没备齐直接 darkness（21:26 那次死亡）。
+            if strategy.should_head_home(w.phase):
+                explore_gain = min(explore_gain, 0.35)
+                explore_cost = max(explore_cost, 0.55)
+            # ★ 火把 75 秒 vs 夜 60 秒（strategy.torch_outlasts_night()）：
+            #   一根火把刚好撑一夜，所以夜里"续光"优先级必须高于一切探索。
+            #   这个数字以前只写在注释里，现在查知识层。
+            if w.is_night and not strategy.torch_outlasts_night():
+                explore_gain = min(explore_gain, 0.25)
+            # ★ 时段剩余时间（strategy.phase_seconds）：黄昏/夜里的探索
+            #   段数按剩余秒数缩，别把 6 段（~90 秒）塞进 60 秒的夜里。
+            phase_budget = strategy.phase_seconds(w.phase)
             if self.tech_rank == 0:
                 if w.count("flint") < 2 and not w.dropped("flint"):
                     explore_gain = max(explore_gain, 0.62)
@@ -863,12 +937,27 @@ class Drive:
             # 安全线以上时，探图不再是"没事干的溢出行为"，而是当前主任务。
             # 以前 explore 的分数上限是 0.45/(1.45)=0.31，随便一个 gather
             # （≈0.5）就能把它挤掉——于是永远走两段就回来采一格草。
+            #
+            # ★★ 用户 2026-11-05 晚的死亡教训（D0 夜里黑暗致死）：
+            #   「先收集，草、树枝、燧石，然后开始顺着海岸线探索。」
+            #   资源没备齐就出门，天一黑既没草生火也没枝做火把，直接死。
+            #   所以 stocked 现在是**硬门槛**而不是加分项：草/枝/燧石不够时
+            #   探索显著降权——宁可先在出生点附近把资源刮干净再出发，
+            #   也不要空着手走进第一个黑夜。
             stocked = (w.count("cutgrass") >= RESTOCK_LOW
                        and w.count("twigs") >= max(2, RESTOCK_LOW // 2)
                        and w.food_total >= 3)
             if stocked:
                 explore_gain = max(explore_gain, 0.74)
                 explore_cost = 0.28
+            else:
+                # 缺口越大降得越狠。燧石单独算：镐子/斧头的命门，2 个起步。
+                missing = (max(0, RESTOCK_LOW - w.count("cutgrass"))
+                           + max(0, RESTOCK_LOW // 2 - w.count("twigs")))
+                if w.count("flint") < 2:
+                    missing += 4          # 没燧石 = 工具链断，最重
+                explore_gain = min(explore_gain, max(0.18, 0.40 - 0.04 * missing))
+                explore_cost = 0.55
             # 探索惯性：已经在走，就再给一点。断了自然清零（见 note_result）。
             # 这不是死锁——保命(0.86+)、饿死线、天黑无光都还在它上面。
             if self.explore_streak:
@@ -884,8 +973,12 @@ class Drive:
             # 连续失败的空转保险：同一个 explore 连试两次都没进展，别再顶。
             if self.streak >= 2:
                 explore_gain *= 0.6
-            out.append(Option("explore", {"legs": 6}, explore_gain, explore_cost,
-                              "去把地图推开（顺便找燧石/金矿）"))
+            # ★ 段数按当前时段剩余时间缩（strategy.phase_seconds）：
+            #   一段约 15 秒，夜里只有 60 秒 → 最多 3 段，别把人扔在
+            #   天黑后的野地里。白天 300 秒 → 6 段不打折。
+            legs = 6 if phase_budget >= 240.0 else max(2, int(phase_budget / 20.0))
+            out.append(Option("explore", {"legs": legs}, explore_gain, explore_cost,
+                              f"去把地图推开（{w.phase} 限 {legs} 段，顺便找燧石/金矿）"))
 
         # ---- 低血避险：血掉到一半以下，缩回安全区、优先吃回血食物 ----
         # 血量缺口 pd 在此之前没有任何选项使用它——血 39% 还在砍树、找吃、

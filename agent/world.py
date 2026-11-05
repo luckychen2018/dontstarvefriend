@@ -265,16 +265,34 @@ class World:
     def harmful_food(self) -> set[str]:
         """背包里"吃了会掉血 / 掉大量理智"的食物名。
 
-        吃之前就该看到，别等吃下去血掉了才在日志里发现。阈值和 strategy
-        的 is_harmful_food 一致：health < 0 或 sanity < -10。
+        ★ 判据统一走策略知识层 strategy.is_harmful_food()，别在这里另写一份
+          阈值——注释里那句"阈值和 strategy 一致"以前是句空话：这里写死
+          `health<0 or sanity<-10`，而 strategy.py 早就放宽到 -5/-10 且给
+          回血食物开了豁免（blue_cap +20血/-15智 不该被判有害）。两处打架时
+          真机会拿着"有害"名单把回血食物排除掉（第 40 次死亡 starvation 的
+          同类根因）。food_stats 是 mod 采上来的真实数值，优先用它，缺失才
+          按名字查知识库。
         """
+        import strategy
         out: set[str] = set()
         for name, st in self.food_stats.items():
             try:
-                if float(st.get("health") or 0) < 0 or float(st.get("sanity") or 0) < -10:
+                if (float(st.get("health") or 0) < -5
+                        or float(st.get("sanity") or 0) < -10):
+                    # 明显回血的食物容忍轻度掉理智（与 strategy.is_harmful_food 对齐）
+                    if float(st.get("health") or 0) >= 5 \
+                            and float(st.get("sanity") or 0) >= -20:
+                        continue
                     out.add(str(name))
-            except (TypeError, ValueError):
                 continue
+            except (TypeError, ValueError):
+                pass
+            if strategy.is_harmful_food(str(name)):
+                out.add(str(name))
+        # food_stats 没覆盖到的背包食物也要判（老 mod / 新物品）
+        for name in self.inventory:
+            if name not in self.food_stats and strategy.is_harmful_food(name):
+                out.add(name)
         return out
 
     # ---------- 可造物（mod 实测，取代离线 JSON 猜测） ----------
@@ -343,15 +361,14 @@ class World:
         却会主动追打路过的玩家。这种漏在下面的 AGGRESSIVE 名单里补。
         """
         import knowledge
+        import strategy
 
         # 知识库抽不到的物种走这条兜底。但"保守起见当威胁"在鸟身上是错的：
         # robin/crow/butterfly 是工厂函数（MakeSmallBird 等）生成的，
         # 静态抽取抓不到它们，结果 AI 整局都在被知更鸟追着跑。
-        # 这张表只放"确实不会主动攻击"的常见野生动物，宁可少放。
-        HARMLESS = {
-            "robin", "crow", "butterfly", "rabbit", "bird",
-            "fireflies", "mole", "puffin", "seagull", "wobster",
-        }
+        # ★ 白名单查策略知识层 strategy.is_passive()，别在这里另写一份
+        #   HARMLESS——以前那份和 huntables 的清单分叉，rabbit 一边被追、
+        #   一边又出现在威胁表里，两处知识互相打架。
         # 会主动攻击玩家、但引擎没打 hostile 标签的（护巢/领地型）。高脚鸟
         # tallbird 就是典型——不识别就会被活活打死、既不躲也不反击。
         # frog（青蛙）同理：没 hostile 标签，但会主动跳咬靠近的玩家，
@@ -382,7 +399,7 @@ class World:
             if info is not None:
                 if "hostile" not in (info.get("tags") or []) and name not in AGGRESSIVE:
                     continue
-            elif name in HARMLESS:
+            elif strategy.is_passive(name):
                 continue
             out.append(e)
         return out
@@ -390,19 +407,18 @@ class World:
     def huntables(self, radius: float = 14.0) -> list[dict]:
         """附近可以猎来吃的动物（无害、能打、打死掉肉）。
 
-        robin/crow/rabbit 掉 morsel（肉）。这是这地图最可靠的肉来源——
-        没有它，AI 饿死在知更鸟旁边也不会动手（attack 只打 hostile）。
-        判据与 threats() 正好互补：有 attack cap 且在无害白名单里。
+        ★ 白名单**必须查策略知识层** strategy.is_huntable()，别在这里另写
+          一份清单。用户 2026-11-05 的教训：兔子跑得快追不上，正确抓法是
+          草陷阱；知识库 creatures.md 写了"绝不追兔子"，但这里曾经硬编码
+          把 rabbit 列进 HARMLESS，于是决策层照样追。两处清单打架时，
+          知识库永远是唯一真源。
         """
-        HARMLESS = {
-            "robin", "crow", "rabbit", "bird", "mole", "puffin", "seagull",
-            "wobster", "butterfly",
-        }
+        import strategy
         out = []
         for e in self.entities:
             if "attack" not in (e.get("caps") or []):
                 continue
-            if str(e.get("prefab")) not in HARMLESS:
+            if not strategy.is_huntable(str(e.get("prefab"))):
                 continue
             if float(e.get("dist") or 99) > radius:
                 continue
@@ -466,11 +482,27 @@ class World:
         return None
 
     def pickables(self, product: str | None = None) -> list[dict]:
+        """视野里现在真能采的植物。
+
+        ★ 两道闸，缺一不可：
+          1. `ready`（mod 上报的 canbepicked && caninteractwith）——
+             非采集时段的蘑菇缩在地下，引擎拒绝 Pick（真机 21:26 白天
+             采 green_mushroom 白跑一趟）。
+          2. **时段闸 strategy.can_harvest_now()** —— 知识库 creatures.md
+             写明"绿蘑菇=黄昏、蓝蘑菇=夜晚"，即使 mod 是旧版（ready 只报
+             canbepicked）也不该把白天的绿蘑菇当目标。两道闸是双保险：
+             知识层是唯一真源，mod 的 ready 是引擎实况。
+        """
+        import strategy
+        phase = self.phase
         out = []
         for e in self.entities:
             if "pick" not in (e.get("caps") or []):
                 continue
             if e.get("ready") is False:
+                continue
+            name = str(e.get("prefab") or e.get("product") or "")
+            if not strategy.can_harvest_now(name, phase):
                 continue
             if product is not None and e.get("product") != product:
                 continue

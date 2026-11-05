@@ -261,3 +261,113 @@ def is_junk(name: str, counts: dict, has_flowerhat: bool = False) -> bool:
 def health_food() -> list[str]:
     """能回血的食物，供"血低"决策用。"""
     return [n for n, e in FOODS.items() if e.get("health", 0) > 0]
+
+
+# ===========================================================================
+# 生物交互知识（knowledge/strategy/creatures.md）
+#
+# 用户 2026-11-05 的两次真机教训：
+#   1. 白天去采绿蘑菇 —— 蘑菇只在自己的 open_time 冒出地面，其它时段
+#      Pick 被引擎拒绝（caninteractwith=false）。知识库写了"绿=黄昏"，
+#      但 gather 从来没查过，白跑一趟还饿了一天。
+#   2. 追兔子 —— 兔子跑得快追不上，白费探索路线。正确抓法是草陷阱。
+#      知识库写了"绝不追兔子"，但 huntables 白名单里照样列着 rabbit。
+# 根子都是同一条：**知识写进了 md，决策层没查**。下面这组接口把 md
+# 变成可查询的数据，任何"能不能采/该不该追/什么时候能采"都必须走这里。
+# ===========================================================================
+
+# 蘑菇/时段性采集物：prefab(或产物) -> 只有在这些 phase 才采得到
+# 依据 prefabs/mushrooms.lua:285-289 的 open_time。
+TIME_GATED: dict[str, set[str]] = {
+    "red_mushroom":   {"day"},
+    "red_cap":        {"day"},
+    "green_mushroom": {"dusk"},
+    "green_cap":      {"dusk"},
+    "blue_mushroom":  {"night"},
+    "blue_cap":       {"night"},
+}
+
+
+def harvest_phase(name: str) -> set[str] | None:
+    """这东西只在哪些时段采得到？None = 不受时段限制。
+
+    传 prefab 名或产物名都行（mod 的 entity 用 prefab、gather 用 product）。
+    """
+    return TIME_GATED.get(name)
+
+
+def can_harvest_now(name: str, phase: str) -> bool:
+    """现在这个 phase 能不能采它。phase ∈ day/dusk/night。
+
+    ★ 决策层每个"去采 X"的意图发出前都必须先过这一道闸——
+      不然又会出现"白天去采绿蘑菇"（真机 21:26 那次）。
+    """
+    phases = harvest_phase(name)
+    return phases is None or phase in phases
+
+
+# 可猎动物（无害、能打、打死掉肉）。rabbit 明确排除：跑得快追不上，
+# 正确抓法是草陷阱（CRAFT_FROM: twigs -> trap）。
+# 依据 knowledge/strategy/creatures.md + survival.md 的战斗表。
+HUNTABLE: set[str] = {
+    "robin", "crow", "bird", "mole", "puffin", "seagull",
+    "wobster", "butterfly",
+}
+
+
+def is_huntable(prefab: str) -> bool:
+    """这个值不值得追着打？False = 别追（追不上/不划算）。"""
+    return prefab in HUNTABLE
+
+
+# 不会主动攻击玩家的野生动物（威胁识别的兜底白名单）。
+# 与 HUNTABLE 刻意分开：mole/butterfly 可猎，rabbit 不可猎但都不攻击人；
+# fireflies 不攻击人也不可猎。以前 world.threats() 里另写了一份 HARMLESS，
+# 和这里分叉——现在统一收归知识层。
+PASSIVE: set[str] = {
+    "robin", "crow", "butterfly", "rabbit", "bird",
+    "fireflies", "mole", "puffin", "seagull", "wobster",
+}
+
+
+def is_passive(prefab: str) -> bool:
+    """这生物不会主动攻击人（知识库抽不到物种时的兜底判据）。"""
+    return prefab in PASSIVE
+
+
+def trap_for(prefab: str) -> str | None:
+    """该用什么陷阱抓它（而不是追）。None = 没有对应陷阱。
+
+    目前只有兔子：trap（草陷阱，6草2枝、无需科技）。
+    """
+    return {"rabbit": "trap"}.get(prefab)
+
+
+# ===========================================================================
+# 生存时序硬数字（knowledge/survival.md）
+# 之前散在 drive.py 的注释里，决策层从没查过——黄昏该收尾、夜里必须
+# 有光、火把 75 秒撑不过整夜，这些是硬约束不是经验值。
+# ===========================================================================
+PHASE_SECONDS: dict[str, float] = {
+    "day": 300.0, "dusk": 120.0, "night": 60.0,
+}
+DAY_SECONDS = 480.0
+HUNGER_PER_DAY = 75.0
+TORCH_SECONDS = 75.0
+CAMPFIRE_SECONDS = 270.0
+CAMPFIRE_BASE_SECONDS = 135.0
+
+
+def phase_seconds(phase: str) -> float:
+    """这个时段总共多少秒（用于"还够不够跑一趟"的判断）。"""
+    return PHASE_SECONDS.get(phase, 0.0)
+
+
+def torch_outlasts_night() -> bool:
+    """一根火把够不够撑一整夜。False → 过夜必须营火/备两根。"""
+    return TORCH_SECONDS >= PHASE_SECONDS["night"]
+
+
+def should_head_home(phase: str) -> bool:
+    """该收尾别跑远了吗？黄昏 120 秒只够在附近收尾。"""
+    return phase == "dusk"

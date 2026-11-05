@@ -57,6 +57,40 @@ EXPEDITION_LEN = 36
 # **同方向**推进（不是掉头）。掉头会让路径与原路重合 100%，横移则是新地带。
 EXPEDITION_SHIFT = REVEAL * 2
 
+# ================= fog 路线消费参数（契约第 5 节）=================
+#
+# 决策粒度的分水岭：以前每 14 格重新挑一次方向，fog/远征/沿海/割草机/
+# 12 向打分 六套子系统在段与段之间互相踩踏，相邻两段能差 180°——真机
+# 最近 400 段实测总路程 6563 格、净位移 555 格，走 92% 是回头路。
+# 现在 `fog.plan_route()` 一次吐出一整串航点，这里顺着吃，不再每段重来。
+
+# 每走这么多段，就强制重新看一次位图（契约第 5 节）。位图 2 秒刷一次，
+# 5 段约 20 秒，正好跟得上；又不会退化成"每段重规划"的锯齿老路。
+ROUTE_REPLAN_LEGS = 5
+
+# 位图这么久没更新过就别再死守旧路线：可能卡住了、也可能换了世界。
+ROUTE_MAX_PLAN_AGE = 90.0
+
+# 连续这么多个航点 goto 失败就重新规划（契约第 5 节）。
+ROUTE_FAIL_LIMIT = 2
+
+# 到航点多近算"已经站在上面"（世界单位）。goto 默认 arrive=2.0，给点余量。
+ROUTE_ARRIVE = 3.0
+
+# ★ 死锁保护：`plan_route()` 的 None 是**两种意思共用一个返回值**——
+# 既可能是"真的没边界了"，也可能是"这一轮没算出来"（位图没跟上、候选
+# 被过滤空、历史上那个"目标就是脚下"的 bug）。把后一种当成探完，角色
+# 当场僵住再也不动。所以：连续 ROUTE_NONE_STREAK 次拿到 None **且位置
+# 没动**（两条同时成立）就判死锁，清空路线、退回旧逻辑兜底。
+ROUTE_NONE_STREAK = 3
+ROUTE_STILL = 6.0          # "位置没动"的判定半径（一段约 14 格）
+# 位置一直动、但 fog 连着这么多轮都给不出路线：也该让旧逻辑试一次，
+# 否则"位图永远落后玩家"会把探索锁死在一条空路线上。
+ROUTE_MOVED_WINDOWS = 2
+
+# 死锁冷却：退回旧逻辑走这么多段（保证人一定在动），再回来问 fog。
+ROUTE_FALLBACK_LEGS = 5
+
 # 放置型建筑：造完**不进背包**，而是在附近生成一个场景实体。
 # 此前 craft 只把 campfire/firepit 当建筑（判"火点着了没"），其余全用
 # `count(name) > 0` 判定——而一本、二本、锅、冰箱、箱子、农田永远是
@@ -125,6 +159,11 @@ class Ctx:
         # 只在第一次见到海时按当时的朝向定一次，之后绝不翻转——否则切线
         # 会差 180°，人沿着海岸走一段就被拽回去重走一遍。
         self.coast_side = -1
+        # ★ 旋向一旦定下就锁存，直到 Ctx 重建（新的一世/新世界）。
+        #   用户 22:50 真机：coast_walk 被 fog 路线反复清空，每次重建
+        #   _tune_coast 都按 last_heading 重选 side → 59 段翻转 14 次，
+        #   "一会顺时针一会逆时针，自己给自己来回瞎走"。
+        self.coast_side_locked = False
         # 刚逃离的危险方位。逃开不等于安全：探索挑方向时如果又朝那边走，
         # 就是"跑一段、被追上、再跑一段"——血就是这么一格一格磨掉的。
         # 用"还剩几段路"计数而不是时间戳，离线模拟里时钟不走。
@@ -181,6 +220,31 @@ class Ctx:
         # 这块大陆的连通区域里已经没有未探边界了。这时再"探索"就是沿海岸
         # 空转，应该去做别的（找资源/建家/补科技）。
         self.fog_done = False
+        # ★★ 航点路线（契约第 5 节）。fog.plan_route() 一次给一整串航点，
+        # 这里顺着吃，不再每段重新决策——"走一段拐个弯"的根源。
+        # route = [(wx, wz, 剩余cell数), ...]；route_i = 下一个要去的航点下标。
+        self.route: list[tuple[float, float, int]] | None = None
+        self.route_i = 0
+        # 当前大方向（最近一个走通的航点的方位角）。重新规划时喂回给
+        # plan_route(bearing=...)，让"不回头"有跨规划的连续性——否则每次
+        # 重规划都是全新的一票，环线在缺口处还是会掉头。
+        self.sweep_bearing: float | None = None
+        # 连续航点 goto 失败计数。达到 ROUTE_FAIL_LIMIT 就整条路线作废重规划。
+        self.route_blocked = 0
+        # 上次规划的时刻与当时的段计数（每 5 段强制重规划用）。
+        self._route_plan_at = 0.0
+        self._route_plan_legs = 0
+        # 死锁保护的三个计数：连续 None 次数、判 None 时玩家站的位置、
+        # 以及"退回旧逻辑"的剩余段数（冷却）。
+        self._route_none = 0
+        self._route_none_pos: tuple[float, float] | None = None
+        self._route_none_moved = 0
+        self._route_fallback_legs = 0
+        # fog_done 置位时位图的 mtime。位图又刷新过就允许重新问一次——
+        # 否则"探完"是永久的，新揭开的地再也不会被看。
+        self._fog_done_at = 0.0
+        # 本次 explore() 决策内已走的段数（跨决策累加用得上，也方便测试）。
+        self.route_legs = 0
         self.utterances: list[str] = []
         self.stats = {"acts": 0, "ok": 0, "fail": 0}
         self._last_flee = 0.0
@@ -371,8 +435,18 @@ def gather(ctx: Ctx, product: str = "cutgrass", target: int = 6,
     真机上走一段要十几秒（goto 超时 9 秒 + 沿途捡东西），
     二十四次循环就能把一个决策卡五分钟——表现出来就是"AI 站着不动"。
     而扩大半径只是让游戏多查几个实体，几十毫秒就有结果。
+
+    ★ 时段闸（knowledge/strategy/creatures.md）：蘑菇只在自己的 open_time
+      冒出地面，白天采绿蘑菇/夜里采红蘑菇引擎一律拒绝。用户 21:26 真机
+      抓到的就是"白天去采 green_mushroom，人站那儿半天一个没采到"。
+      所以在最开头就判：**这个时段根本采不到，直接如实返回**，别去查地图、
+      别走过去、别把那片标成耗尽——它不是秃了，是还没冒出来。
     """
     w = ctx.refresh()
+    if w is not None and not strategy.can_harvest_now(product, w.phase):
+        phases = strategy.harvest_phase(product) or set()
+        return False, (f"{product} 只在 {'/'.join(sorted(phases))} 采得到，"
+                       f"现在是 {w.phase}（还没冒出地面）")
     if w and w.count(product) >= target:
         # "已够"秒返回这条路径以前不 reflex：花瓣采够 6 朵后 gather 每次
         # 都秒返回 True，kernel 下一轮又因理智还低再产出 gather(petals)，
@@ -592,24 +666,35 @@ def _coast_tangent(sea_center: float, side: int) -> float:
 def _tune_coast(ctx: "Ctx", sea_center: float) -> None:
     """按"海始终在同一侧"更新沿海切线。
 
-    ★ 关键：切线 = 海中心 **±90°**，符号由 ctx.coast_side 固定，只在第一次
-    见到海时按当前朝向定一次，之后绝不翻转。旧版写死 -90°（只支持逆时针、
-    海在右侧），角色一旦顺时针绕（海在左），切线就差了整整 180°——每段都
-    被拽向反方向、撞墙、再拽，于是"走到某处又沿原路回来"。
+    ★ 关键：切线 = 海中心 **±90°**，符号由 ctx.coast_side 固定，**一世只定
+    一次**，之后绝不翻转。旧版写死 -90°（只支持逆时针、海在右侧），角色
+    一旦顺时针绕（海在左），切线就差整整 180°——每段都被拽向反方向、
+    撞墙、再拽，于是"走到某处又沿原路回来"。
     真机铁证：方向 112° 稳定走了 6 段后撞墙，下一段直接变成 285°，
     173° 反向，把刚走过的 90 格重走了一遍。
+
+    ★★ 用户 2026-11-05 22:50 抓到的更隐蔽版本：「一会顺时针一会逆时针，
+    自己给自己来回瞎走」。真机最近 59 段里旋向翻转 **14 次**
+    （--+--+-- 交替）。根因：`_tune_coast` 在 `coast_walk is None` 时
+    **重新**按 `last_heading` 选 `coast_side`，而 fog 路线接管时
+    `coast_walk` 被反复清空（skills.py:1372），每次重建都重选一次旋向；
+    fog 的 `sweep_bearing` 每次重规划都在变，于是 -1/+1 来回翻。
+    修法：`coast_side` 一旦确定就锁存（`coast_side_locked`），
+    只在**新的一世/新世界**（Ctx 重建）才允许重定。
 
     另外拒绝噪声：sea 是 8 格瞬时采样，某次可能只看到身后的内陆湖，
     _sea_center 算出的切线凭空跳 180°。夹角 >120° 一律丢掉，
     剩下的限幅每段最多 60°。
     """
     if ctx.coast_walk is None:
-        minus = _coast_tangent(sea_center, -1)
-        plus = _coast_tangent(sea_center, +1)
-        if ctx.last_heading is not None:
-            # 上一段朝哪边，就选那条更顺的切线——等于"保持原来的绕行旋向"。
-            ctx.coast_side = (-1 if _angle_diff(minus, ctx.last_heading)
-                              <= _angle_diff(plus, ctx.last_heading) else 1)
+        if not getattr(ctx, "coast_side_locked", False):
+            minus = _coast_tangent(sea_center, -1)
+            plus = _coast_tangent(sea_center, +1)
+            if ctx.last_heading is not None:
+                # 上一段朝哪边，就选那条更顺的切线——等于"保持原来的绕行旋向"。
+                ctx.coast_side = (-1 if _angle_diff(minus, ctx.last_heading)
+                                  <= _angle_diff(plus, ctx.last_heading) else 1)
+            ctx.coast_side_locked = True
         ctx.coast_walk = _coast_tangent(sea_center, ctx.coast_side)
         return
     tangent = _coast_tangent(sea_center, ctx.coast_side)
@@ -620,30 +705,296 @@ def _tune_coast(ctx: "Ctx", sea_center: float) -> None:
     ctx.coast_walk = (ctx.coast_walk + 0.35 * d) % (2 * math.pi)
 
 
-def _fog_step(ctx: Ctx, w: World, fog: Fog,
-              leg: float) -> tuple[float, float] | None:
-    """朝最近的一块"迷雾边界"走一段；没有边界了返回 None。
+def _route_streak_none(ctx: Ctx, pos: tuple[float, float]) -> bool:
+    """记一次「规划不出路线」。返回 True = 判定为死锁（该退回旧逻辑）。
 
-    边界（frontier）= 未探明、但紧挨着已探明陆地的格子。只认这种格子，
-    深海里的未探格永远不会被选中。目标一旦锁定就连走几段，不在相邻格
-    之间来回抖——这是"一口气绕到底"和"走一段又回去"的分水岭。
+    ★ 判据必须是**两个条件同时成立**：连续拿到 None **且**玩家位置没动。
+    只看 None 会把"这一轮没算出来"（位图滞后 / 候选被过滤空 / 历史上那个
+    "目标就是脚下"的 bug）误判成"探完了"，角色当场僵住——真机上这是致命的。
+    反过来，"位置在动"说明还有别的逻辑推着人走，这时**不误伤**：只累计
+    一个更宽松的计数（`_route_none_moved`），连着 2 个窗口都没动才收网。
+    """
+    prev = ctx._route_none_pos
+    if prev is None or dist(pos, prev) >= ROUTE_STILL:
+        # 位置变了（或者刚开始计数）：重开一个静止窗口。
+        if prev is not None:
+            # 这一轮"人动过"——不是死锁，但连续 2 轮如此就该怀疑 fog 一直
+            # 给不出路线（比如位图永远落后玩家），把机会让给旧逻辑试试。
+            ctx._route_none_moved += 1
+            if ctx._route_none_moved < ROUTE_MOVED_WINDOWS:
+                ctx._route_none_pos = pos
+                ctx._route_none = 1
+                return False
+        ctx._route_none_moved = 0
+        ctx._route_none_pos = pos
+        ctx._route_none = 1
+        return False
+    ctx._route_none += 1
+    if ctx._route_none < ROUTE_NONE_STREAK:
+        return False
+    # 死锁确认：清空路线 + 冷却若干段，让 coast/expedition 兜底接管，
+    # 人一定能动起来，别僵在原地。
+    ctx.route = None
+    ctx.route_i = 0
+    ctx._route_none = 0
+    ctx._route_none_moved = 0
+    ctx._route_none_pos = None
+    ctx._route_fallback_legs = ROUTE_FALLBACK_LEGS
+    ctx.fog_done = False
+    return True
+
+
+def _route_tick(ctx: Ctx) -> None:
+    """每段开头推进一次"冷却倒计时"。
+
+    ★ 这个递减**不能**写在 `_route_step()` 里：`_route_ready()` 在冷却期
+    直接返回 False，`_route_step()` 压根不会被调用，计数永远停在原值——
+    fog 就再也回不来了，角色永远走旧逻辑。
+    """
+    if ctx._route_fallback_legs > 0:
+        ctx._route_fallback_legs -= 1
+
+
+def _route_ready(ctx: Ctx) -> bool:
+    """fog 位图此刻可用吗。可用 = 路线接管方向，旧的三套子系统全部让位。
+
+    2 秒节流读盘（契约第 5 节沿用原有节奏）。
+
+    ★ 只有**真有文件路径**的 Fog 才去 `load()`：`Fog.from_arrays()` 造的
+    注入式 Fog（离线测试、合成地图）`path is None`，对它调 `load()` 会把
+    ok 直接刷成 False——路线当场失效，测试会静默退化成"没启用 fog"。
+    """
+    fog = ctx.fog
+    if fog is None:
+        return False
+    if ctx._route_fallback_legs > 0:
+        return False          # 刚判过死锁，冷却期内完全交给旧逻辑
+    now = time.time()
+    if getattr(fog, "path", None) is not None:
+        if now - ctx._fog_load_at >= 2.0:
+            ctx._fog_load_at = now
+            fog.load()
+    return fog.usable(now)
+
+
+def _route_next(ctx: Ctx, pos: tuple[float, float]) -> tuple[float, float] | None:
+    """取路线上**下一个还没到的**航点；路线耗尽返回 None。
+
+    跳过已经站在上面的航点：上一段 goto 可能一步跨过好几个航点（航点间距
+    约 3 cell ≈ 96 世界单位，一段只走 14 格），不跳过去的话每段都会先
+    "回头去够"那个已经过掉的点——一次隐形折返，正是要消灭的锯齿。
+    """
+    route = ctx.route
+    if not route:
+        return None
+    while ctx.route_i < len(route):
+        wx, wz = route[ctx.route_i][0], route[ctx.route_i][1]
+        if dist((wx, wz), pos) <= ROUTE_ARRIVE:
+            ctx.route_i += 1        # 已经在这了，直接算走完
+            continue
+        return (wx, wz)
+    return None
+
+
+def _route_replan(ctx: Ctx, w: World, fog: Fog) -> bool:
+    """重新规划一条航点路线。成功返回 True。
+
+    只在三种情况被调用（契约第 5 节）：路线耗尽 / 连续 2 个航点失败 / 每 5 段。
+    规划失败（None）**不在这里**转成 fog_done——None 的语义有歧义，交给
+    `_route_streak_none()` 的死锁保护去裁决，避免一次偶发的 None 就把探索关掉。
     """
     px, pz = w.pos
-    # route_step 每段重算，但它是**确定性**的 BFS：位图没变、位置没变，
-    # 结果就不变。所以不需要"锁目标"也不会抖——锁反而会锁在一条被海
-    # 挡死的路上。位图 5 秒才刷新一次，这段时间里它走的就是同一条路。
-    hit = fog.route_step(px, pz)
-    if hit is None:
-        return None
-    wx, wz, _d = hit
-    ctx.fog_target = (wx, wz)
-    ctx.fog_legs += 1
-    ang = math.atan2(wz - pz, wx - px)
+    # ★ 过期方向不可信（真机 leg1/4/7 三次冲回同一航点的教训）：
+    #   非 route 段（gather/flee 等别的技能）移动过人之后，旧 bearing 指向
+    #   的方向已经没有意义，必须清掉让规划器自由选前沿。
+    if getattr(ctx, "_route_bearing_stale", False):
+        ctx.sweep_bearing = None
+        ctx._route_bearing_stale = False
+    # ★ 旋向锁：把一世只定一次的 coast_side 传给规划器，让它"顺时针就一直
+    #   顺时针、逆时针就一直逆时针"。用户 22:50 抓到的「一会顺时针一会逆
+    #   时针，自己给自己来回瞎走」就是这里没传，规划器每次重规划都可能
+    #   挑到另一侧更近的前沿，走出来的轨迹旋向翻转 14 次 / 59 段。
+    #   没发现海时（还没定旋向）传 None，让内陆远征自由推进。
+    turn_side = (ctx.coast_side if getattr(ctx, "coast_side_locked", False)
+                 else None)
+    route = fog.plan_route(px, pz, bearing=ctx.sweep_bearing,
+                           turn_side=turn_side)
+    ctx._route_plan_at = time.time()
+    ctx._route_plan_legs = 0
+    ctx.route_blocked = 0
+    if not route:
+        return False
+    ctx.route = list(route)
+    ctx.route_i = 0
+    return True
+
+
+def _route_step(ctx: Ctx, w: World, fog: Fog,
+                leg: float = 14.0) -> tuple[float, float] | None:
+    """沿路线走一段。返回下一个航点；不归 fog 管时返回 None（交回旧逻辑）。
+
+    ★ 这里是"不回头"的实现核心：航点由 `plan_route()` 一次性排好，本函数
+    只做「取下一个 → 判定该不该重规划」，绝不在段与段之间重新投票选方向。
+
+    `leg` 只为签名兼容保留：目标点就是航点本身，不走固定步长。
+    """
+    nxt = _route_next(ctx, w.pos)
+    need_plan = nxt is None
+    # 判据 ②：连续 2 个航点 goto 失败
+    if ctx.route_blocked >= ROUTE_FAIL_LIMIT:
+        need_plan = True
+    # 判据 ③：每 5 段强制重规划（位图 2 秒一刷，5 段约 20 秒，跟得上）
+    if not need_plan and ctx._route_plan_legs >= ROUTE_REPLAN_LEGS:
+        need_plan = True
+    # 判据 ④：位图太久没更新，别拿一张旧图走到黑
+    if (not need_plan and ctx._route_plan_at > 0.0
+            and time.time() - ctx._route_plan_at > ROUTE_MAX_PLAN_AGE):
+        need_plan = True
+
+    if need_plan:
+        if not _route_replan(ctx, w, fog):
+            # 规划不出路线。None 有歧义，分三路：
+            #   * 位置一直没动、又连着 N 次 None → 死锁，解冻退回旧逻辑；
+            #   * 位图**这一轮刷过**（mtime 变了）→ 真的可能探完了，
+            #     置 fog_done 让上层去干别的；
+            #   * 位图没刷过（还是上一轮那张图）→ 只可能是"没算出来"，
+            #     **不许**置 fog_done，交给旧逻辑走一段再看。
+            #
+            # ★ 为什么必须分出第三路（真机踩出来的死循环）：
+            #   旧写法只要 `plan_route()` 返回 None 就 `fog_done = True`，
+            #   而 `explore()` 一看到 fog_done 就**整轮早退**——于是
+            #   `_route_streak_none()` 的计数器根本累积不到 3 次，
+            #   解冻条件 `连续 3 次 None` 永远达不成。真机表现：
+            #   fog_done 在 True/False 之间来回抖，探索探一小块就收手。
+            #   判决：**"探完"必须有独立证据（位图刷新过），不能靠一次
+            #   偶发的 None**。没有新位图 = 没有新证据 = 不许下结论。
+            if _route_streak_none(ctx, w.pos):
+                return None            # 已解冻：交给调用方的旧逻辑兜底
+            mtime = float(getattr(fog, "mtime", 0.0) or 0.0)
+            if mtime != ctx._fog_done_at and mtime > 0.0:
+                # 位图确实换了一张新的，还找不到边界 → 可以相信"探完了"。
+                ctx.fog_done = True
+                ctx._fog_done_at = mtime
+            return None                # 无论哪种 None，都让旧逻辑兜底走一段
+        # 规划成功：fog 明显还活着，清掉一切"探完/死锁"痕迹。
+        ctx.fog_done = False
+        ctx._route_none = 0
+        ctx._route_none_pos = None
+        nxt = _route_next(ctx, w.pos)
+        if nxt is None:
+            # 刚规划的路线全是"脚下已到"的点：不该发生，保守当探完。
+            if _route_streak_none(ctx, w.pos):
+                return None
+            ctx.fog_done = True
+            ctx._fog_done_at = float(getattr(fog, "mtime", 0.0) or 0.0)
+            return None
+
+    px, pz = w.pos
+    ang = math.atan2(nxt[1] - pz, nxt[0] - px)
+    # ★ 低通滤波：bearing 是"大方向"，不是"上一段的瞬时朝向"。
+    #   单段 14 格的朝向带大量噪声（绕障碍、goto 落点误差），直接拿它当
+    #   下次规划的 bearing，会让规划器每段都在 ±30° 内左右挑目标，
+    #   累积成"一会顺时针一会逆时针"（真机 59 段翻转 14 次）。
+    #   用 0.25 的系数平滑，跨规划保持一个稳定的绕行大方向。
+    prev = ctx.sweep_bearing
+    if prev is not None:
+        d = (ang - prev + math.pi) % (2 * math.pi) - math.pi
+        ang = (prev + 0.25 * d) % (2 * math.pi)
+    ctx.sweep_bearing = ang
     ctx.last_heading = ang
-    return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
+    ctx.fog_target = nxt
+    ctx.fog_legs += 1
+    # ★ 一段 = 走到**这个航点本身**，不是"朝它走 14 格"。
+    # 若只走 14 格却让 route_i 前进一格，路线会被吃掉得比实际位移快得多
+    # （航点间距 3 cell ≈ 96 世界单位），人还没走到就被换成下一个更远的点，
+    # 方向永远是"到几百格外的弦"——在弯曲海岸上等于抄近路进海/进内陆。
+    # 所以直接把航点当目标，走通/失败都由 `_route_advance()` 吃一个航点。
+    return (nxt[0], nxt[1])
 
 
-def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
+def _route_advance(ctx: Ctx, ok: bool, heading: float,
+                   on_route: bool = False) -> None:
+    """一段走完后的路线状态推进（成功/失败各一套）。
+
+    ★ goto 失败**不再转 45°**（那是"撞墙→转45°→再撞"锯齿折返的来源），
+    而是跳过该航点：`route_i += 1`。航点是 BFS 在已探陆地上排出来的，
+    走不过去说明这一小段被位图滞后/障碍骗了，换下一个点继续，别跟它较劲。
+
+    `on_route=True` 表示这一段的走向确实来自航点路线。只有这种段才计入
+    "每 5 段重规划"的段数——否则旧兜底走的路也会把 cadence 用掉，
+    一回到 fog 就立刻重规划，等于没有 cadence。
+    """
+    if ctx.route is not None and ctx.route_i < len(ctx.route):
+        ctx.route_i += 1              # 吃掉/跳过这个航点
+    ctx.route_legs += 1
+    if on_route:
+        ctx._route_plan_legs += 1
+    if ok:
+        ctx.route_blocked = 0
+        # ★ sweep_bearing 由 _route_step 里那道低通滤波统一维护（那里才
+        #   拿得到"跨规划的大方向"）。这里**不许**再用单段 heading 覆盖，
+        #   否则滤波等于白做，旋向又会跟着噪声左右摆。
+        #   heading 仍记进 last_heading，供旧兜底逻辑用。
+        ctx.last_heading = heading
+    else:
+        ctx.route_blocked += 1
+        # ★ 失败段不许更新 bearing——但**旧位置的记忆要作废**：
+        #   真机抓到的掉头都发生在 gather/explore 切换处：gather 把人带到
+        #   别处（比如往南 30 格失败），explore 重启时 sweep_bearing 还是
+        #   gather 之前的旧方向，于是规划器从新位置选"方向最顺"的目标，
+        #   恰好冲回几段前的旧航点（leg1/4/7 三次冲向 (244,-140)）。
+        #   修法：非 route 段（gather 等别的技能插过足）之后第一次回到
+        #   route，bearing 不再信任——清掉，让规划器用"无偏好"模式选
+        #   真正的前沿，而不是被过期方向拽回老地方。
+        ctx._route_bearing_stale = True
+
+
+def _fog_done_revive(ctx: Ctx, w: World) -> bool:
+    """fog_done 期间的解冻检查。
+
+    返回 True  = 仍然按"探完"处理，调用方该收工；
+    返回 False = 判定为误判/死锁，已清掉 fog_done，继续探索。
+
+    为什么要这一层：`explore()` 的 `ctx.fog_done` 闸门一旦置位就会一直
+    早退，再也不会去问位图——真机上就是"人站着不动，日志说这大陆探完了"。
+
+    ★ 解冻触发（任一即可，缺一不可地覆盖两类误判）：
+      1. **位图刷新过**（mtime 变了）→ 可能长出新边界，允许重新问一次。
+      2. **连续 3 次 None + 玩家位置没动** → 一定是误判/死锁，清掉 fog_done
+         退回旧逻辑。位置在动就说明被别的逻辑推着走，不是僵死，**不误伤**。
+    """
+    fog = ctx.fog
+    if fog is None or not fog.usable(time.time()):
+        return True                 # 位图都没了，就别折腾，维持"探完"
+    # 触发 1：位图**换过一张**（mtime 变了）→ 可能长出新边界，重新问一次。
+    # ★ 用"不相等"而不是"更大"：mtime 可能被人为设成固定值（离线测试的
+    # `from_arrays(..., mtime=1e18)`），用 `>` 会永久挡住解冻。
+    mtime = float(getattr(fog, "mtime", 0.0) or 0.0)
+    if mtime != ctx._fog_done_at:
+        ctx.fog_done = False
+        ctx._fog_done_at = mtime
+        return False
+    # 触发 2：人没动、又连着拿到 None → 判死锁，解冻。
+    if _route_streak_none(ctx, w.pos):
+        return False
+    return True
+
+
+def _fog_step(ctx: Ctx, w: World, fog: Fog,
+              leg: float) -> tuple[float, float] | None:
+    """朝路线上的下一个航点走一段；没有可走路线时返回 None。
+
+    旧版这里每段调一次 `route_step()`（每段只回一步、每段重新算），相邻
+    两次的目标可能差 180°。现在改成消费 `plan_route()` 一次给出的**整条
+    航点序列**，只有路线耗尽 / 连续 2 次失败 / 每 5 段才重新规划。
+
+    保留旧函数名：`_heading()` 与离线测试都在调它。
+    """
+    return _route_step(ctx, w, fog, leg)
+
+
+def _heading(ctx: Ctx, w: World, leg: float,
+             use_fog: bool = True) -> tuple[float, float]:
     """挑方向：既要有新鲜度，也要有东西可捡。
 
     两条经验都是用血换的：
@@ -652,6 +1003,9 @@ def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
          平手时如果按索引取第一个，它就永远朝正东走成一条直线——
          模拟里它就这样一路走到坐标 (504,-98) 然后饿死。
          所以平手要随机，而且离出发点太远必须往回走。
+
+    `use_fog=False`：调用方（`explore()` / `_legacy_heading()`）已经自己试过
+    fog 路线了，这里就别再试一次——否则同一段里 `route_i` 会被推进两次。
     """
     px, pz = w.pos
     if ctx.home is None:
@@ -708,30 +1062,32 @@ def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
     # 两块大陆之间常常只有一条窄窄的地峡相连，沿这块大陆的海岸绕一圈，
     # 很可能从地峡口旁边擦过去——整块新大陆就再也看不见了。
     #
-    # fog.json 每 2 秒刷一次（mod 把 Map 的 explored 降采样成 cell=8 位图）。
-    # 这里锁一个 frontier 连走几段把它吃掉，再换下一个：哪块黑补哪块，
-    # 连通的陆地一块都漏不了。
-    fog = ctx.fog
-    if fog is not None:
-        now = time.time()
-        if now - ctx._fog_load_at >= 2.0:
-            ctx._fog_load_at = now
-            fog.load()
-        if fog.usable(now):
-            step = _fog_step(ctx, w, fog, leg)
-            ctx.fog_done = step is None
+    # ★ 现在走的是**航点路线**（契约第 5 节）：`plan_route()` 一次给出
+    # 一整串航点，本函数只取下一个，不再每段重新投票选方向。fog 可用时
+    # 下面的远征射线 / 沿海切线 / 割草机扫描**全部不参与**——那三套互相
+    # 打架正是"走一段拐个弯"的来源。fog 不可用时会自然落到下面，保持原样兜底。
+    if use_fog:
+        _route_tick(ctx)
+        if _route_ready(ctx):
+            step = _route_step(ctx, w, ctx.fog, leg)
             if step is not None:
-                # 迷雾接管时，旧的三套方向状态（远征射线/割草机扫描/沿海
-                # 切线）全部作废。留着它们会在下一段和 frontier 抢方向，
-                # 又退化成"走一段拐一次"。
+                # 迷雾接管时，旧的三套方向状态全部作废。留着它们会在下一段
+                # 和航点抢方向，又退化成"走一段拐一次"。
                 ctx.expedition = None
                 ctx.expedition_legs = 0
                 ctx.scan_dir = None
                 ctx.scan_legs = 0
+                ctx.scan_shift = None
+                ctx.scan_shift_remain = 0.0
                 ctx.coast_walk = None
                 ctx.coast_start = None
                 ctx.coast_dist = 0.0
                 return step
+        # step is None 有两种解释：真探完了（fog_done）或刚判死锁要退回旧逻辑。
+        # 后者必须放行到下面的兜底分支，不许 return——否则人还是不动。
+        if ctx.fog_done:
+            return (px + math.cos(ctx.last_heading or 0.0) * leg,
+                    pz + math.sin(ctx.last_heading or 0.0) * leg)
 
     # ★★ 远征射线：方向一旦锁定就直着走，不再每段重摇 12 方向。
     #
@@ -962,6 +1318,13 @@ def _trace_leg(w: World, target: tuple[float, float], ok: bool,
             "exp": None if ctx.expedition is None else round(math.degrees(ctx.expedition) % 360, 1),
             "sea": list(w.sea_dirs)[:8],
             "cn": w.coast_near,
+            # ★ 航点连续性（契约 §6 真机验收第 3 条）。`route_i` 应当逐段 +1；
+            # 反复归零/跳变就说明还在"每 14 格重规划"。`tools/explore_check.py`
+            # 的 route_metrics() 专门吃这两个字段，缺了它会降级成"无数据"。
+            "route_i": ctx.route_i if ctx.route is not None else None,
+            "route_len": len(ctx.route) if ctx.route is not None else None,
+            "sweep": (None if ctx.sweep_bearing is None
+                      else round(math.degrees(ctx.sweep_bearing) % 360, 1)),
         }
         with f.open("a", encoding="utf-8") as fh:
             fh.write(_json.dumps(rec, ensure_ascii=False) + "\n")
@@ -987,9 +1350,18 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
             return False, "读不到状态"
         # 迷雾图上已经没有未探边界了：这块大陆看光了。继续走旧切线就是
         # 沿着海岸空转烧时间，如实报完，让上层去干别的。
+        #
+        # ★ 但 `fog_done` 不能是死闸：`plan_route()` 的 None 混着"真探完"
+        # 和"这一轮没算出来"两种意思。`_fog_done_revive()` 继续数「连续
+        # 几次 None + 人有没有动」，人原地不动就解冻、退回旧逻辑，免得
+        # 角色僵死在那儿（真机上那是致命的）。
+        # ★ 解冻后必须**继续走**（不是 return），否则解冻只是白清标记，
+        # 下一段又立刻回到这里被同一个闸拦住，fog 永远回不来。
         if ctx.fog_done:
-            return (done > 0), ("这块大陆已经探完（迷雾图上没有边界了）"
-                                if done == 0 else "这一段走完，迷雾也见底了")
+            if _fog_done_revive(ctx, w):
+                return (done > 0), ("这块大陆已经探完（迷雾图上没有边界了）"
+                                    if done == 0 else "这一段走完，迷雾也见底了")
+            reason = "迷雾判了探完但人在原地，已解冻退回兜底"
         if w.is_night and not w.fire():
             if w.equipped != "torch":
                 return False, "天黑了，不能继续乱走"
@@ -1011,93 +1383,53 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
         if w.hp < 0.35 or w.hunger < 0.12:
             return False, (f"体力撑不住了（饱 {w.hunger:.0%} 血 {w.hp:.0%}），"
                            f"先停下处理再走")
-        # 主动看海：mod 采到了周围地形，海在哪个方向是算出来的，不是撞出来的。
-        # 周围 8 格内有海 → 直接贴海岸绕，切线方向 = 海中心方向 - 90°（逆时针、
-        # 海在右侧）。这取代了旧版"撞到海才沿海绕"——提前看到海岸线就不会
-        # 撞上去再折返，切线方向也不会被"撞树误判成海"带偏。
-        sea_center = _sea_center(w.sea_dirs)
-        approach = None
-        if sea_center is not None and _sea_span(w.sea_dirs) > 210:
-            # ★ 三面环海 = 岬角/小岛。真机 sea 一次亮 9~14 个方向，角色
-            # 站在伸进海里的尖角，切线往哪边都是水，于是在 80×60 的小湾里
-            # 反复打转（总路程 122 格 / 净位移 46 格）。这种地形必须**先退回
-            # 主陆**，再继续沿岸绕，否则永远绕不出一整圈。
-            inland = (sea_center + math.pi) % (2 * math.pi)
-            ctx.sea_seen = True
-            ctx.coast_walk = inland
-            approach = (int(math.degrees(inland) % 360), 40)
-        elif sea_center is not None:
-            ctx.sea_seen = True
-            # 贴岸 → 沿海切线绕一整圈。**切线必须保持稳定**：海岸是曲折的，
-            # 每段都用 sea_center-90° 重算会左右摆，走成"顺着海岸又折返"。
-            # 只有出现明显拐角（>60°）才更新切线，否则沿用上一段的方向。
-            if ctx.coast_start is None:
-                ctx.coast_start = w.pos
+        # ★★★ fog 路线优先（契约第 5 节）：fog 可用时**直接从航点走**，
+        # 下面整套「看海 → 沿海切线 → 远征射线 → 割草机」统统不参与——
+        # 这三套互相抢方向就是"走一段拐个弯"的根源。fog 不可用时原样落到
+        # `_legacy_heading()`，一行没删，作为兜底。
+        tx = tz = None
+        on_route = False
+        # ★ 冷却倒计时必须在 `_route_ready()` **之前**推进：冷却期里
+        # `_route_ready()` 会短路返回 False，`_route_step()` 根本进不去，
+        # 计数就会永远停住，fog 再也回不来（角色永远走旧逻辑）。
+        _route_tick(ctx)
+        if _route_ready(ctx):
+            step = _route_step(ctx, w, ctx.fog, leg_dist)
+            if step is not None:
+                tx, tz = step
+                on_route = True
+                # 迷雾接管：旧的三套方向状态全部作废，别在下一段跟航点抢方向。
+                ctx.expedition = None
+                ctx.expedition_legs = 0
+                ctx.scan_dir = None
+                ctx.scan_legs = 0
+                ctx.scan_shift = None
+                ctx.scan_shift_remain = 0.0
+                ctx.coast_walk = None
+                ctx.coast_start = None
                 ctx.coast_dist = 0.0
-            _tune_coast(ctx, sea_center)
-            # 硬规则：切线正前方就是海 → 往内陆侧转 45°，别撞上去。
-            # 转向要跟旋向一致（side=-1 逆时针往 -45°，+1 往 +45°），
-            # 否则顺时针绕时"躲海"会和绕行方向打架，一步一摆。
-            if any(_angle_diff(math.radians(a), ctx.coast_walk) < 0.5
-                   for a in w.sea_dirs):
-                ctx.coast_walk = (ctx.coast_walk + ctx.coast_side * math.pi / 4) % (2 * math.pi)
-        else:
-            # 不贴岸：用射线扫描给出的**精确方向 + 距离**直线朝最近的海走。
-            # 旧版只有 8 方向圆环采样，站内陆时 sea_far 恒空 → coast_walk
-            # 永远 None → _heading 里那段沿海切线打分从来没执行过。现在
-            # coast_near 直接给出"哪个方向、多远有海"，目标明确就直线推进，
-            # 不能交给 12 方向打分（freshness/novelty 会把人拉回内陆）。
-            cn = w.coast_near
-            if cn is not None:
+                # 位图就是"看得见地形"，按见过海算：别再去跑远征射线找海。
                 ctx.sea_seen = True
-                # ★ 海岸线走的是**切线**，不是"朝海的方向"。
-                # 这两行旧版写的是 `ctx.coast_walk = radians(cn[0])`，把"海在
-                # 正东 8 格"直接当成"就该往正东走"——于是人一头扎进海里，
-                # goto 失败 → 转 45° → 又走回来，在岸边来回摆。上面
-                # sea_center 分支是 `sea_center - 90°`，这里漏了这 90°。
-                # 真机现场：coast_near={dir:0,dist:8}，sea=[0,15,300,345]；
-                # sea_dirs 一旦瞬时为空（4 个方向是 8 格内采样，很容易丢），
-                # 就掉进这个分支把切线污染成"朝海"——这就是"走一段又回去"。
-                sea_center_cn = math.radians(cn[0])
-                first_sight = ctx.coast_walk is None
-                if first_sight:
-                    # 绕圈起点必须记在**真正贴岸**的位置。以前只要"看见海"
-                    # 就记，而海岸射线能看到 48 格外，于是起点记在离岸几十格
-                    # 的内陆，绕完一圈回到岸边时 dist 还有 40+ 格，闭合判定
-                    # 永远不触发——同一圈绕了 2 遍（真机 1255 格路程 / 净位移
-                    # 14 格 / 覆盖只有 197×137）。
-                    if ctx.coast_start is None and cn[1] <= 12:
-                        ctx.coast_start = w.pos
-                        ctx.coast_dist = 0.0
-                _tune_coast(ctx, sea_center_cn)
-                if cn[1] > 12 and first_sight:
-                    # 只有"还没开始绕圈"才值得直线走向海。一旦已经在沿岸绕，
-                    # 每段都朝"最近的海"扑一次 = 每段都可能掉头——
-                    # 真机上 cn 的方向在 0/195/240/75 之间反复跳，
-                    # 因为人站在海湾里，前后都有海。
-                    approach = cn
-                # （曾在这里加过"离岸 >24 格就朝海走一段回岸边"。真机证明
-                # 这是个锯齿制造机：cn 的距离在 16~32 格之间抖动，一旦越过
-                # 24 就插一段朝海走（方向 15°），下一段又回切线（285°），
-                # 于是每两段就掉一次头——比绕飘本身更糟。离岸远时按切线走
-                # 本来就是合理的"大致沿海岸"运动，闭合判定靠 40 格容差兜住。）
-            else:
-                far_center = _sea_center(w.sea_far)
-                if far_center is not None:
-                    ctx.sea_seen = True
-                    # 同理：远处有海 ≠ 朝海走，沿岸走的是它的切线。
-                    _tune_coast(ctx, far_center)
-        if approach is not None:
-            a = math.radians(approach[0])
-            # 停在离海约 6 格处，别一脚踩进 IMPASSABLE
-            step = min(leg_dist, max(6.0, approach[1] - 6.0))
-            tx, tz = (w.pos[0] + math.cos(a) * step,
-                      w.pos[1] + math.sin(a) * step)
-            ctx.last_heading = a
-        else:
-            tx, tz = _heading(ctx, w, leg_dist)
-        ok, detail = ctx.goto(tx, tz, timeout=12.0)
+            elif ctx.fog_done:
+                return (done > 0), ("这块大陆已经探完（迷雾图上没有边界了）"
+                                    if done == 0 else "这一段走完，迷雾也见底了")
+            # else：刚判了死锁、路线已清空、fog_done 已清掉 → 落到下面用旧
+            # 逻辑把人带走，**绝不许原地不动**。这是真机安全的最后一道闸。
+        if tx is None:
+            tx, tz = _legacy_heading(ctx, w, leg_dist)
+        # ★ 超时按距离算，不能写死 12 秒。航点间距 `WAYPOINT_STRIDE=3 cell`
+        # ≈ 96 世界单位，而走路约 6 格/秒 → 96 格要 16 秒。写死 12 秒会让
+        # **每个**航点都"走不到（超时）"→ 被当成失败跳过 → 路线白规划，
+        # 还会把死锁保护刷成误判。上限 30 秒兜住异常大的间距。
+        hop = dist(w.pos, (tx, tz))
+        timeout = min(30.0, max(12.0, hop / 5.0 + 5.0))
+        ok, detail = ctx.goto(tx, tz, timeout=timeout)
         _trace_leg(w, (tx, tz), ok, detail, ctx)
+        # ★ 路线状态推进：goto 失败不再转 45°，改成跳过该航点（route_i += 1）。
+        # 即使这一段的方向是旧逻辑给的也要推进——否则退回兜底之后失败计数
+        # 永远归零，死锁判不出来。
+        heading = math.atan2(tz - w.pos[1], tx - w.pos[0])
+        _route_advance(ctx, ok, heading, on_route=on_route)
         if ok:
             done += 1
             # 走通了就清掉"即时"障碍记忆（blocked）。海岸方向已经由
@@ -1120,7 +1452,7 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
             reason = detail
             px, pz = w.pos
             ctx.trail.append(w.pos)
-            ang = math.atan2(tz - pz, tx - px)
+            ang = heading
             ctx.blocked.append(ang)
             ctx.blocked = ctx.blocked[-6:]
             # 撞墙 ≈ 海。记进持久地图，_heading 会据此：朝海方向扣分、
@@ -1142,36 +1474,128 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
                 ctx.coast_walk = (ctx.coast_walk + ctx.coast_side * math.pi / 4) % (2 * math.pi)
             # 远征撞墙：这条射线走到头了。别原地再撞——把射线转 45° 换条
             # 路继续（不是掉头），下一段从新方向接着推。
-            if ctx.expedition is not None:
+            # ★ fog 路线在管方向时（route 非空）不许动它：那个"转 45°"正是
+            # 锯齿的来源，现在归 `_route_advance()` 用"跳过航点"代替。
+            if ctx.expedition is not None and ctx.route is None:
                 ctx.expedition = (ctx.expedition - math.pi / 4) % (2 * math.pi)
                 ctx.expedition_legs = 0
             # 撞海打断了往返扫描的扫描轴：沿海绕结束后重新选方向，而不是
             # 还朝老方向（很可能又指向海）扫。
-            ctx.scan_dir = None
-            ctx.scan_legs = 0
-            ctx.scan_shift = None
+            if ctx.route is None:
+                ctx.scan_dir = None
+                ctx.scan_legs = 0
+                ctx.scan_shift = None
         # 路过就伸手。真人不会空手走过一丛浆果、一块燧石。
         # 把**本段前进方向**传下去：顺手函数只处理前方扇区内的目标，
         # 于是可以放心把半径从 4/6 格放宽到 10/16 格而不产生折返。
         # 旧版 6 格 + limit=2 让 94 次 explore 几乎零捡拾，一路的
         # flint/rocks/log/食物全漏——一本也因此永远凑不齐材料。
-        px, pz = w.pos
-        heading = math.atan2(tz - pz, tx - px)
+        #
+        # ★ limit=1（契约第 5 节）：它们已经限制在 ±34° 前方扇区内，
+        # 不会造成折返；也避免"发现浆果/缺草"把正在走的路线打断。
         hungry = w.hunger < 0.5
-        # ★ 远征/贴岸绕圈时"顺手"要收得更紧：这是"走路"不是"采集作业"。
-        # 以前 limit=2 + 半径 16，一段 14 格的路会被两侧各 14 格的采集
-        # 拽着横着走，看起来就是用户说的"深入某地采草、然后回去"。
-        # 远征只带走位正前方、限量 1 件的便宜货，其余留给专门的采集任务。
-        marching = ctx.expedition is not None or ctx.coast_walk is not None
-        _harvest_passing(ctx, limit=1 if marching else 2, heading=heading)
-        # limit=None：捡多少交给策略知识层按稀有度/缺口/背包余量算，
-        # 不再写死"只捡四个"（用户明确反对这个常数）。
-        _pickup_nearby(ctx, limit=2 if marching else None,
+        marching = (ctx.route is not None or ctx.expedition is not None
+                    or ctx.coast_walk is not None)
+        _harvest_passing(ctx, limit=1, heading=heading)
+        _pickup_nearby(ctx, limit=1 if marching else None,
                        food=hungry, heading=heading)
     w = ctx.refresh()
     if done == 0:
         return False, f"一段也没走通（{reason or '未知'}）"
     return True, f"走了 {done}/{legs} 段，现在 {w.brief() if w else '?'}"
+
+
+def _legacy_heading(ctx: Ctx, w: World, leg_dist: float) -> tuple[float, float]:
+    """没有 fog 路线时的老路径：看海 → 沿海切线 / 远征射线 / 割草机。
+
+    整段逻辑从旧 `explore()` 原样搬出来，**一行没改**——它是 fog 不可用时
+    唯一的兜底，删了就没方向了。返回这一段的落脚点 (tx, tz)。
+    """
+    # 主动看海：mod 采到了周围地形，海在哪个方向是算出来的，不是撞出来的。
+    # 周围 8 格内有海 → 直接贴海岸绕，切线方向 = 海中心方向 - 90°（逆时针、
+    # 海在右侧）。这取代了旧版"撞到海才沿海绕"——提前看到海岸线就不会
+    # 撞上去再折返，切线方向也不会被"撞树误判成海"带偏。
+    sea_center = _sea_center(w.sea_dirs)
+    approach = None
+    if sea_center is not None and _sea_span(w.sea_dirs) > 210:
+        # ★ 三面环海 = 岬角/小岛。真机 sea 一次亮 9~14 个方向，角色
+        # 站在伸进海里的尖角，切线往哪边都是水，于是在 80×60 的小湾里
+        # 反复打转（总路程 122 格 / 净位移 46 格）。这种地形必须**先退回
+        # 主陆**，再继续沿岸绕，否则永远绕不出一整圈。
+        inland = (sea_center + math.pi) % (2 * math.pi)
+        ctx.sea_seen = True
+        ctx.coast_walk = inland
+        approach = (int(math.degrees(inland) % 360), 40)
+    elif sea_center is not None:
+        ctx.sea_seen = True
+        # 贴岸 → 沿海切线绕一整圈。**切线必须保持稳定**：海岸是曲折的，
+        # 每段都用 sea_center-90° 重算会左右摆，走成"顺着海岸又折返"。
+        # 只有出现明显拐角（>60°）才更新切线，否则沿用上一段的方向。
+        if ctx.coast_start is None:
+            ctx.coast_start = w.pos
+            ctx.coast_dist = 0.0
+        _tune_coast(ctx, sea_center)
+        # 硬规则：切线正前方就是海 → 往内陆侧转 45°，别撞上去。
+        # 转向要跟旋向一致（side=-1 逆时针往 -45°，+1 往 +45°），
+        # 否则顺时针绕时"躲海"会和绕行方向打架，一步一摆。
+        if any(_angle_diff(math.radians(a), ctx.coast_walk) < 0.5
+               for a in w.sea_dirs):
+            ctx.coast_walk = (ctx.coast_walk + ctx.coast_side * math.pi / 4) % (2 * math.pi)
+    else:
+        # 不贴岸：用射线扫描给出的**精确方向 + 距离**直线朝最近的海走。
+        # 旧版只有 8 方向圆环采样，站内陆时 sea_far 恒空 → coast_walk
+        # 永远 None → _heading 里那段沿海切线打分从来没执行过。现在
+        # coast_near 直接给出"哪个方向、多远有海"，目标明确就直线推进，
+        # 不能交给 12 方向打分（freshness/novelty 会把人拉回内陆）。
+        cn = w.coast_near
+        if cn is not None:
+            ctx.sea_seen = True
+            # ★ 海岸线走的是**切线**，不是"朝海的方向"。
+            # 这两行旧版写的是 `ctx.coast_walk = radians(cn[0])`，把"海在
+            # 正东 8 格"直接当成"就该往正东走"——于是人一头扎进海里，
+            # goto 失败 → 转 45° → 又走回来，在岸边来回摆。上面
+            # sea_center 分支是 `sea_center - 90°`，这里漏了这 90°。
+            # 真机现场：coast_near={dir:0,dist:8}，sea=[0,15,300,345]；
+            # sea_dirs 一旦瞬时为空（4 个方向是 8 格内采样，很容易丢），
+            # 就掉进这个分支把切线污染成"朝海"——这就是"走一段又回去"。
+            sea_center_cn = math.radians(cn[0])
+            first_sight = ctx.coast_walk is None
+            if first_sight:
+                # 绕圈起点必须记在**真正贴岸**的位置。以前只要"看见海"
+                # 就记，而海岸射线能看到 48 格外，于是起点记在离岸几十格
+                # 的内陆，绕完一圈回到岸边时 dist 还有 40+ 格，闭合判定
+                # 永远不触发——同一圈绕了 2 遍（真机 1255 格路程 / 净位移
+                # 14 格 / 覆盖只有 197×137）。
+                if ctx.coast_start is None and cn[1] <= 12:
+                    ctx.coast_start = w.pos
+                    ctx.coast_dist = 0.0
+            _tune_coast(ctx, sea_center_cn)
+            if cn[1] > 12 and first_sight:
+                # 只有"还没开始绕圈"才值得直线走向海。一旦已经在沿岸绕，
+                # 每段都朝"最近的海"扑一次 = 每段都可能掉头——
+                # 真机上 cn 的方向在 0/195/240/75 之间反复跳，
+                # 因为人站在海湾里，前后都有海。
+                approach = cn
+            # （曾在这里加过"离岸 >24 格就朝海走一段回岸边"。真机证明
+            # 这是个锯齿制造机：cn 的距离在 16~32 格之间抖动，一旦越过
+            # 24 就插一段朝海走（方向 15°），下一段又回切线（285°），
+            # 于是每两段就掉一次头——比绕飘本身更糟。离岸远时按切线走
+            # 本来就是合理的"大致沿海岸"运动，闭合判定靠 40 格容差兜住。）
+        else:
+            far_center = _sea_center(w.sea_far)
+            if far_center is not None:
+                ctx.sea_seen = True
+                # 同理：远处有海 ≠ 朝海走，沿岸走的是它的切线。
+                _tune_coast(ctx, far_center)
+    if approach is not None:
+        a = math.radians(approach[0])
+        # 停在离海约 6 格处，别一脚踩进 IMPASSABLE
+        step = min(leg_dist, max(6.0, approach[1] - 6.0))
+        ctx.last_heading = a
+        return (w.pos[0] + math.cos(a) * step, w.pos[1] + math.sin(a) * step)
+    # 走 _heading：注意 `use_fog=False`——explore() 已经试过 fog 了，
+    # 再让它选一次会重复消费路线状态（同一段里 route_i 被推进两次）。
+    return _heading(ctx, w, leg_dist, use_fog=False)
 
 
 def _ahead(w: World, e: dict, heading: float | None,
@@ -1981,7 +2405,10 @@ def cook(ctx: Ctx) -> tuple[bool, str]:
     w = ctx.refresh()
     if not w:
         return False, "读不到状态"
-    raw = [x for x in w.bag_food() if "cooked" not in x]
+    # ★ "哪些生食能烤"查策略知识层（FOODS 里有 cooked 映射的才算），
+    #   不再用 `"cooked" not in x` 猜——seeds/petals 没有熟食版本，
+    #   发 cook 指令纯属白费动作。
+    raw = [x for x in w.bag_food() if strategy.cook_to(x) is not None]
     if not raw:
         return False, "没有生食可烤"
 
@@ -2042,7 +2469,8 @@ def cook_and_eat(ctx: Ctx, until: float = 0.9, keep: int = 1) -> tuple[bool, str
         return False, "背包里没有吃的"
 
     fire = w.fire()
-    raw = [x for x in w.bag_food() if "cooked" not in x]
+    # ★ 同样查 strategy.cook_to()：只有知识库里真有熟食映射的才烤。
+    raw = [x for x in w.bag_food() if strategy.cook_to(x) is not None]
     # 有生食却没有火：先自己生一个。真机里烤过的浆果饱食 +33% 还回理智，
     # 生吃等于把到手的资源折价。
     if not fire and raw and w.count("log") >= 2 and w.count("cutgrass") >= 3:
