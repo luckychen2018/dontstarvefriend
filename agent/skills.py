@@ -37,6 +37,14 @@ WORLDMAP_STATE = ROOT / "logs" / "worldmap_state.json"
 # 并切 coastal，折返逻辑自动让位。
 SCAN_LEN = 10
 
+# 远征长度（段数）：没见过海时，强制沿同一方向连续走这么多段再考虑换向。
+# 起因：worldmap_state.json 是**跨世累积**的（真机已有 14064 个已探格子），
+# 新一开局周围全被标成"已探"，freshness 恒为 0，于是 _heading 每段都走
+# "掉头 + 横移"分支——自检报告实测 64 次 explore 只在 160×114 的小块里
+# 打转，965 格路程只推进 33 格（效率 3.4%）。没见过海时探图记忆不可信，
+# 就别问"探过没"，一路走出去撞到海岸自然切沿海绕。
+EXPEDITION_LEN = 12
+
 # 放置型建筑：造完**不进背包**，而是在附近生成一个场景实体。
 # 此前 craft 只把 campfire/firepit 当建筑（判"火点着了没"），其余全用
 # `count(name) > 0` 判定——而一本、二本、锅、冰箱、箱子、农田永远是
@@ -542,6 +550,9 @@ def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
     # 连续撞墙太多次 = 困在海岸边角/死角，四面八方都是海。别再按 novelty
     # 打分往边角里钻，直接回撤内陆，走出去再重新探（或重新沿海绕）。
     if ctx.stuck_streak >= 3:
+        # 先把上一段的朝向存下来，下面 ctx.scan_dir 会被清空。
+        prev_dir = ctx.scan_dir if ctx.scan_dir is not None else (
+            ctx.last_heading if ctx.last_heading is not None else 0.0)
         if coastal:
             ctx.coast_walk = None
             ctx.coast_start = None
@@ -552,20 +563,17 @@ def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
         # ——真机第 2 世一路往北推了 247 格，就在这儿被拖回开局点附近，
         # 前面探的全白费（"走两步回撤一步"的元凶之一）。
         ctx.stuck_streak = 0
-        # 还没见过海的探索期：撞墙就换个"最没探过"的方向接着走，
-        # **不要朝 home 撤**——home 是开局位置，走两百格再往回撤等于
-        # 把刚探过的路重走一遍。回撤只在内陆全扫完/沿海卡死角时才需要。
+        # 还没见过海的探索期：撞墙就**固定顺时针转 45°**接着走，不要朝
+        # home 撤（home 是开局点，走两百格再回撤等于把探过的路重走一遍）。
+        # 也不用 freshness 挑"最空"方向——跨世累积的地图里 freshness 全是 0，
+        # 挑出来永远是同一个 0°（正东），于是反复撞同一堵墙、原地打转。
+        # 固定角度换方向才有系统性，转满一圈总能找到出口。
         if not ctx.sea_seen:
-            best_a, best_f = ctx.scan_dir or 0.0, -1.0
-            for i in range(8):
-                a = i * math.pi / 4
-                f = ctx.map.freshness(px, pz, a)
-                if f > best_f:
-                    best_a, best_f = a, f
-            ctx.scan_dir = best_a
+            ctx.scan_dir = (prev_dir + math.pi / 4) % (2 * math.pi)
             ctx.scan_legs = 0
-            ctx.last_heading = best_a
-            return (px + math.cos(best_a) * leg, pz + math.sin(best_a) * leg)
+            ctx.last_heading = ctx.scan_dir
+            return (px + math.cos(ctx.scan_dir) * leg,
+                    pz + math.sin(ctx.scan_dir) * leg)
         ang = math.atan2(hz - pz, hx - px)
         return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
 
@@ -592,12 +600,14 @@ def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
             return (px + math.cos(ctx.scan_shift) * step,
                     pz + math.sin(ctx.scan_shift) * step)
         # 扫描阶段：前方还有空白、且这一列没扫满，就继续扫。
-        # ★ 没见过海时**不折返**（上限放到无穷）：内陆割草机来回扫只会
-        # 反复走已经探过的草原，永远走不到别的 biome。一路走出去，撞到海
-        # 自然切沿海绕（撞墙会记 blocked → coastal → 绕圈遍历所有生态）。
+        # ★ 远征模式（没见过海）：**无视 freshness**。跨世累积的世界地图
+        # 让 freshness 恒为 0，每段都掉头横移，原地打转；强制同向走满
+        # EXPEDITION_LEN 段再谈折返。scan_limit 也放到无穷，一路走到海岸。
+        expedition = (not ctx.sea_seen) and (ctx.scan_legs < EXPEDITION_LEN)
         scan_limit = SCAN_LEN if ctx.sea_seen else 10 ** 9
         ctx.scan_legs += 1
-        if ctx.map.freshness(px, pz, ctx.scan_dir) > 0.1 and ctx.scan_legs < scan_limit:
+        if ((expedition or ctx.map.freshness(px, pz, ctx.scan_dir) > 0.1)
+                and ctx.scan_legs < scan_limit):
             ctx.last_heading = ctx.scan_dir
             return (px + math.cos(ctx.scan_dir) * leg,
                     pz + math.sin(ctx.scan_dir) * leg)

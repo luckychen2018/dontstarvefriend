@@ -1,0 +1,422 @@
+"""10 分钟自我校准的观测端（二元性：只观察，不控制）。
+
+AI（分析体）每 10 分钟跑一次本工具，拿到：
+  - logs/selfcheck/latest.png   当前屏幕截图（含右上角小地图迷雾）
+  - logs/selfcheck/latest.md    人/AI 可读的校准报告
+  - logs/selfcheck/latest.json  机器可读指标
+  - logs/selfcheck/trend.jsonl  每次一行，看指标随时间的变化
+
+对照的目标由用户锁定：**① 围着海绕一圈；② 找到猪王建家**。
+小人的控制始终由本地 drive 策略做，本工具一行控制代码都不碰。
+
+用法: python tools/selfcheck.py
+"""
+from __future__ import annotations
+
+import ctypes
+import json
+import math
+import re
+import struct
+import sys
+import time
+import zlib
+from ctypes import wintypes
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "agent"))
+try:
+    from bridge import GAME_MOD_DIR
+    MOD = Path(GAME_MOD_DIR)
+except Exception:  # noqa: BLE001 - 自检工具不能因为 import 失败就废掉
+    MOD = Path(r"C:/Program Files (x86)/Steam/steamapps/common/dont_starve/mods/aiprobe")
+
+OUT = ROOT / "logs" / "selfcheck"
+OUT.mkdir(parents=True, exist_ok=True)
+LATEST_PNG = OUT / "latest.png"
+LATEST_MD = OUT / "latest.md"
+LATEST_JSON = OUT / "latest.json"
+TREND = OUT / "trend.jsonl"
+
+# 截图缩到屏幕的一半，PNG 通常 1~2MB；固定文件名覆盖，不堆积大文件。
+SCALE = 2
+
+
+def capture(path: Path) -> tuple[bool, str]:
+    """纯 ctypes/GDI 截屏写 PNG，不依赖 PIL（环境里没装）。"""
+    try:
+        u, g = ctypes.windll.user32, ctypes.windll.gdi32
+        try:
+            u.SetProcessDPIAware()
+        except Exception:  # noqa: BLE001
+            pass
+        sw, sh = u.GetSystemMetrics(0), u.GetSystemMetrics(1)
+        w, h = max(1, sw // SCALE), max(1, sh // SCALE)
+        hdc = u.GetDC(0)
+        mem = g.CreateCompatibleDC(hdc)
+        bmp = g.CreateCompatibleBitmap(hdc, w, h)
+        g.SelectObject(mem, bmp)
+        g.SetStretchBltMode(mem, 3)
+        g.StretchBlt(mem, 0, 0, w, h, hdc, 0, 0, sw, sh, 0x00CC0020)
+
+        class BIH(ctypes.Structure):
+            _fields_ = [
+                ("biSize", wintypes.DWORD), ("biWidth", wintypes.LONG),
+                ("biHeight", wintypes.LONG), ("biPlanes", wintypes.WORD),
+                ("biBitCount", wintypes.WORD), ("biCompression", wintypes.DWORD),
+                ("biSizeImage", wintypes.DWORD), ("biXPelsPerMeter", wintypes.LONG),
+                ("biYPelsPerMeter", wintypes.LONG), ("biClrUsed", wintypes.DWORD),
+                ("biClrImportant", wintypes.DWORD),
+            ]
+
+        bi = BIH()
+        bi.biSize = ctypes.sizeof(BIH)
+        bi.biWidth, bi.biHeight = w, h
+        bi.biPlanes, bi.biBitCount, bi.biCompression = 1, 32, 0
+        buf = ctypes.create_string_buffer(w * h * 4)
+        g.GetDIBits(mem, bmp, 0, h, buf, ctypes.byref(bi), 0)
+        data = buf.raw
+        rows = []
+        for y in range(h):
+            row = data[(h - 1 - y) * w * 4:(h - y) * w * 4]
+            # BGRA -> RGB，DIB 是自下而上，翻成 PNG 的自上而下
+            rows.append(b"\x00" + bytes(
+                v for i in range(0, w * 4, 4)
+                for v in (row[i + 2], row[i + 1], row[i])
+            ))
+
+        def chunk(tag: bytes, payload: bytes) -> bytes:
+            return (struct.pack(">I", len(payload)) + tag + payload
+                    + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF))
+
+        png = (b"\x89PNG\r\n\x1a\n"
+               + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+               + chunk(b"IDAT", zlib.compress(b"".join(rows), 6))
+               + chunk(b"IEND", b""))
+        path.write_bytes(png)
+        g.DeleteObject(bmp)
+        g.DeleteDC(mem)
+        u.ReleaseDC(0, hdc)
+        return True, f"{w}x{h}"
+    except Exception as exc:  # noqa: BLE001
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+def read_state() -> dict:
+    try:
+        return json.loads((MOD / "state.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def latest_life_log() -> Path | None:
+    try:
+        fs = sorted((ROOT / "logs" / "lives").glob("*.log"),
+                    key=lambda p: p.stat().st_mtime)
+        return fs[-1] if fs else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+POS = re.compile(
+    r"D\d+\s+(?:day|dusk|night)\s+\((-?\d+(?:\.\d+)?),\s*(-?\d+(?:\.\d+)?)\)"
+)
+
+
+def movement(log: Path | None, limit: int = 200) -> dict:
+    """从每世独立日志里提坐标，量化『左走右走』。"""
+    out = {"samples": 0, "distance": 0.0, "net": 0.0,
+           "efficiency": None, "turn_rate": None, "start": None, "end": None,
+           "span_x": 0.0, "span_z": 0.0}
+    if log is None:
+        return out
+    try:
+        pts = []
+        for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+            for m in POS.finditer(line):
+                pts.append((float(m.group(1)), float(m.group(2))))
+        pts = pts[-limit:]
+        if len(pts) < 4:
+            # 热重启（改 Python 策略会触发）会新建一份每世日志，刚重启时
+            # 样本不够、移动指标会突然变 null。回退到最近一份够长的日志，
+            # 保证 10 分钟节拍上的趋势曲线不断档。
+            try:
+                fs = sorted((ROOT / "logs" / "lives").glob("*.log"),
+                            key=lambda p: p.stat().st_mtime, reverse=True)
+                for older in fs[:4]:
+                    if older == log:
+                        continue
+                    older_pts = [
+                        (float(m.group(1)), float(m.group(2)))
+                        for line in older.read_text(encoding="utf-8",
+                                                    errors="replace").splitlines()
+                        for m in POS.finditer(line)
+                    ]
+                    if len(older_pts) >= 4:
+                        pts = older_pts[-limit:]
+                        break
+            except Exception:  # noqa: BLE001
+                pass
+        if len(pts) < 4:
+            return out
+        segs = []
+        for (x1, z1), (x2, z2) in zip(pts, pts[1:]):
+            d = math.hypot(x2 - x1, z2 - z1)
+            if 0.5 < d < 200:
+                segs.append((math.atan2(z2 - z1, x2 - x1), d))
+        total = sum(d for _, d in segs)
+        net = math.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1])
+        turns = sum(
+            1 for (a1, _), (a2, _) in zip(segs, segs[1:])
+            if abs((a2 - a1 + math.pi) % (2 * math.pi) - math.pi) > 2.1  # >120°
+        )
+        out.update({
+            "samples": len(pts),
+            "distance": round(total, 1),
+            "net": round(net, 1),
+            "efficiency": round(net / total * 100, 1) if total else None,
+            "turn_rate": round(turns / max(len(segs) - 1, 1) * 100, 1),
+            "start": list(pts[0]), "end": list(pts[-1]),
+            "span_x": round(max(p[0] for p in pts) - min(p[0] for p in pts), 1),
+            "span_z": round(max(p[1] for p in pts) - min(p[1] for p in pts), 1),
+        })
+    except Exception:  # noqa: BLE001
+        pass
+    return out
+
+
+def recent_skills(n: int = 120) -> dict:
+    try:
+        p = ROOT / "logs" / "events.jsonl"
+        lines = p.read_text(encoding="utf-8", errors="replace").splitlines()[-n:]
+        counts: dict[str, int] = {}
+        for line in lines:
+            try:
+                k = json.loads(line).get("skill") or "?"
+                counts[k] = counts.get(k, 0) + 1
+            except Exception:  # noqa: BLE001
+                pass
+        return dict(sorted(counts.items(), key=lambda kv: -kv[1]))
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def world_memory() -> dict:
+    """本地策略自己记的探图成果（注意：worldmap_state 跨世累积）。"""
+    try:
+        d = json.loads((ROOT / "logs" / "worldmap_state.json").read_text(encoding="utf-8"))
+        cells = d.get("explored") or []
+        res = d.get("resources") or {}
+        xs = [c[0] for c in cells if len(c) >= 2]
+        zs = [c[1] for c in cells if len(c) >= 2]
+        return {
+            "cells": len(cells),
+            "span_x": (max(xs) - min(xs)) if xs else 0,
+            "span_z": (max(zs) - min(zs)) if zs else 0,
+            "resource_types": sorted(res.keys()),
+            "pigking_in_map": any("pig" in k.lower() for k in res),
+        }
+    except Exception:  # noqa: BLE001
+        return {"cells": 0, "resource_types": [], "pigking_in_map": False}
+
+
+def kernel_health(log: Path | None) -> dict:
+    alive, age = None, None
+    try:
+        pidf = ROOT / "logs" / "kernel.pid"
+        if pidf.exists():
+            pid = int(pidf.read_text(encoding="utf-8").strip())
+            k = ctypes.windll.kernel32
+            h = k.OpenProcess(0x1000, False, pid)
+            alive = bool(h)
+            if h:
+                k.CloseHandle(h)
+    except Exception:  # noqa: BLE001
+        pass
+    if log is not None:
+        try:
+            age = round((time.time() - log.stat().st_mtime) / 60, 1)
+        except OSError:
+            pass
+    return {"kernel_pid_alive": alive, "log_age_min": age}
+
+
+def build() -> dict:
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ok, shot = capture(LATEST_PNG)
+    st = read_state()
+    p, w = st.get("player") or {}, st.get("world") or {}
+    ents = st.get("entities") or []
+    counts = p.get("counts") or {}
+    ground = st.get("ground") or {}
+    log = latest_life_log()
+    mv = movement(log)
+    mem = world_memory()
+    health = kernel_health(log)
+    skills = recent_skills()
+
+    prefabs = [str(e.get("prefab")) for e in ents]
+    sea = ground.get("sea") or []
+    sea_far = ground.get("sea_far") or []
+    can_build = [r.get("name") for r in (st.get("recipes") or []) if r.get("ok")]
+    pigking = "pigking" in prefabs
+
+    report = {
+        "stamp": stamp,
+        "screenshot": str(LATEST_PNG) if ok else None,
+        "screenshot_error": None if ok else shot,
+        "world": {
+            "boot": st.get("boot"), "day": w.get("day"), "phase": w.get("phase"),
+            "season": w.get("season"),
+        },
+        "player": {
+            "hp": p.get("health"), "hunger": p.get("hunger"),
+            "sanity": p.get("sanity"),
+            "pos": [p.get("x"), p.get("z")], "equipped": p.get("equipped"),
+            "bag": counts,
+        },
+        "intent": {
+            "coast_near": sea, "coast_far": sea_far,
+            "coast_seen": bool(sea or sea_far),
+            "pigking_in_view": pigking,
+            "pigking_in_memory": mem.get("pigking_in_map"),
+            "base_entities": [x for x in prefabs
+                              if x in ("firepit", "treasurechest", "sciencemachine",
+                                       "alchemymachine", "pighouse")],
+            "can_build": can_build,
+        },
+        "movement": mv,
+        "world_memory": mem,
+        "recent_skills": skills,
+        "health": health,
+    }
+    return report
+
+
+def hints(r: dict) -> list[str]:
+    """规则化提示：只提示『哪里可疑』，改不改策略由 AI 判断。"""
+    h = []
+    mv, it, hp = r["movement"], r["intent"], r["player"]
+    if (mv.get("turn_rate") or 0) > 20:
+        h.append(f"掉头率 {mv['turn_rate']}% > 20%：移动碎片化，检查 drive 的"
+                 "补货滞回(RESTOCK_LOW/HIGH)与探索动量是否又被别的动作打断。")
+    if (mv.get("efficiency") or 100) < 50:
+        h.append(f"推进效率 {mv['efficiency']}% < 50%：走了很多冤枉路，"
+                 "看最近决策分布是否 gather/explore 反复横跳。")
+    if not it["coast_seen"]:
+        h.append("sea 与 sea_far 都空：还没看见海，『沿海绕一圈』没启动。"
+                 "检查 mod 的 sample_sea_any 是否生效、ctx.sea_seen 有没有置位。")
+    if not it["pigking_in_view"] and not it["pigking_in_memory"]:
+        h.append("还没见过猪王：『找猪王建家』未开始，继续沿未探区域推进。")
+    if it["base_entities"]:
+        h.append(f"已出现建家/科技实体：{it['base_entities']}")
+    if hp.get("hp") is not None and float(hp["hp"]) <= 0:
+        h.append("hp=0：已死亡，内核应写死亡信封并走重试开新局。")
+    age = r["health"].get("log_age_min")
+    if age is not None and age > 3:
+        h.append(f"每世日志 {age} 分钟没更新：内核可能卡死（检查技能内层循环"
+                 "是否在 hp<=0 时及时让出控制权）。")
+    if not h:
+        h.append("指标未见明显异常；仍需人工看截图右上角小地图，确认已探明区域"
+                 "是否从一小块扩展成绕海岸的一圈。")
+    return h
+
+
+def render_md(r: dict) -> str:
+    mv, it, mem = r["movement"], r["intent"], r["world_memory"]
+    hp = r["player"]
+    lines = [
+        f"# 自检报告 · {r['stamp']}",
+        "",
+        "> 目标：**① 围着海绕一圈；② 找到猪王建家**。",
+        "> 截图在 `latest.png`，**右上角小地图**：有颜色=已探明，黑色=迷雾，",
+        "> 用它判断走向是「一小块来回扫」还是「沿边缘绕成一圈」。",
+        "",
+        "## 当前状态",
+        f"- D{r['world'].get('day')} {r['world'].get('phase')} "
+        f"hp={hp.get('hp')} 饱={hp.get('hunger')} 智={hp.get('sanity')} "
+        f"手持={hp.get('equipped')}",
+        f"- 坐标 {hp.get('pos')}  背包 {hp.get('bag')}",
+        f"- 现在能造：{it['can_build'] or '（无）'}",
+        "",
+        "## 意图对照",
+        f"- 近处海 `sea`={it['coast_near']} / 远处海 `sea_far`={it['coast_far']}"
+        f" → 看见海岸线：**{'是' if it['coast_seen'] else '否'}**",
+        f"- 视野内猪王：**{'是' if it['pigking_in_view'] else '否'}**；"
+        f"地图记忆里：{'有' if it['pigking_in_memory'] else '无'}",
+        f"- 建家/科技实体：{it['base_entities'] or '无'}",
+        "",
+        "## 移动质量（当前这一世，最近 200 个坐标）",
+        f"- 总路程 {mv['distance']} 格 / 净位移 {mv['net']} 格"
+        f" → 推进效率 **{mv['efficiency']}%**",
+        f"- 掉头(>120°) 比例 **{mv['turn_rate']}%**"
+        f"（用户反馈『左走右走』的量化指标）",
+        f"- 轨迹覆盖 span_x={mv['span_x']} span_z={mv['span_z']}，"
+        f"起 {mv['start']} → 终 {mv['end']}",
+        "",
+        "## 本地地图记忆（跨世累积，仅作参考）",
+        f"- 已探区块 {mem.get('cells')} 个，跨度 {mem.get('span_x')}×{mem.get('span_z')}",
+        f"- 见过的资源种类：{', '.join((mem.get('resource_types') or [])[:12]) or '无'}",
+        "",
+        "## 最近决策分布",
+        "`" + "  ".join(f"{k}:{v}" for k, v in
+                        list(r["recent_skills"].items())[:10]) + "`",
+        "",
+        "## 健康检查",
+        f"- 内核 pid 存活：{r['health'].get('kernel_pid_alive')}；"
+        f"每世日志 {r['health'].get('log_age_min')} 分钟前更新",
+        f"- 截图：{r['screenshot'] or ('失败 ' + str(r['screenshot_error']))}",
+        "",
+        "## 可疑点 / 待 AI 判断",
+    ]
+    lines += [f"- {x}" for x in hints(r)]
+    lines += [
+        "",
+        "---",
+        "二元性提醒：AI 只观察与改 `agent/*.py` 策略层（热重启生效）；"
+        "不接管控制、不改 Lua（Lua 需重开世界）、不碰存档。",
+        "改完必须跑 `python tools/regress.py` 并 git 提交。",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def main() -> int:
+    r = build()
+    md = render_md(r)
+    LATEST_JSON.write_text(json.dumps(r, ensure_ascii=False, indent=2), encoding="utf-8")
+    LATEST_MD.write_text(md, encoding="utf-8")
+
+    # 10 分钟槽位：本小时第 0/10/20/30/40/50 分钟各占一个固定文件名，
+    # 下一小时同名覆盖。文件数恒定为 6，既不堆积大图、也不需要 unlink
+    # （删文件会触发安全删除钩子弹透明终端窗口，见 tools/console.py）。
+    # AI 每小时来一次就能看到过去 6 个 10 分钟点的截图与报告。
+    bucket = datetime.now().minute // 10
+    try:
+        if LATEST_PNG.exists():
+            (OUT / f"slot_{bucket}.png").write_bytes(LATEST_PNG.read_bytes())
+        (OUT / f"slot_{bucket}.md").write_text(md, encoding="utf-8")
+        with (OUT / "history.md").open("a", encoding="utf-8") as f:
+            f.write(f"\n\n<!-- ===== {r['stamp']} ===== -->\n{md}\n")
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        with TREND.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({
+                "t": r["stamp"], "day": r["world"].get("day"),
+                "eff": r["movement"].get("efficiency"),
+                "turn": r["movement"].get("turn_rate"),
+                "hp": r["player"].get("hp"),
+                "coast": r["intent"]["coast_seen"],
+                "pigking": r["intent"]["pigking_in_view"],
+                "pos": r["player"].get("pos"),
+            }, ensure_ascii=False) + "\n")
+    except Exception:  # noqa: BLE001
+        pass
+    print(md)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

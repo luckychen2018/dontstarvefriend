@@ -1260,4 +1260,23 @@ if __name__ == "__main__":
 
     app = Console()
     app.root.report_callback_exception = _log_crash
+
+    # ---- 本地层：每 10 分钟自检一次（截图 + 量化报告）----
+    # WorkBuddy 的定时任务最小粒度是 1 小时，没法把 AI 叫起来 10 分钟一次；
+    # 但面板本来就常驻，用 Tk 的 after 做 10 分钟节拍毫无成本。
+    # 每 10 分钟生成一份快照（logs/selfcheck/slot_0..5.png/.md 循环覆盖），
+    # AI 分析体每小时来一次就能复盘过去 6 个时刻的小地图与移动质量。
+    # 这里只观测、不控制：不碰 cmd.json、不改策略、不发游戏指令。
+    def _selfcheck_10min() -> None:
+        try:
+            subprocess.run(
+                [sys.executable, str(ROOT / "tools" / "selfcheck.py")],
+                cwd=str(ROOT), capture_output=True, timeout=90,
+                creationflags=_NO_WINDOW,
+            )
+        except Exception:  # noqa: BLE001 - 自检失败不能拖垮面板
+            pass
+        app.root.after(600_000, _selfcheck_10min)
+
+    app.root.after(600_000, _selfcheck_10min)
     app.root.mainloop()

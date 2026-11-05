@@ -1929,10 +1929,19 @@ local function attach_keys()
     end
 end
 
+-- 前向声明：AddGamePostInit 的回调在这里注册，而 try_autoload 定义在下面。
+-- 不先声明 local 的话，回调体里的 try_autoload 会解析成**全局变量**（nil），
+-- 真机进世界时 "attempt to call a nil value" —— autoload 从来没真正跑过。
+-- 声明成 local 后回调通过 upvalue 拿到后面赋值的真函数。
+local try_autoload
+
 AddGamePostInit(function()
     environment_report()
     attach_keys()
-    try_autoload()
+    -- mock 回归环境会立即执行这个回调，此时函数还没赋值，容错跳过。
+    if try_autoload ~= nil then
+        try_autoload()
+    end
 end)
 
 ----------------------------------------------------------------------------
@@ -1949,7 +1958,7 @@ end)
 --   3. 用 _autoload_tried 防 AddGamePostInit 多次触发重复加载。
 -- 最坏情况：档坏/加载失败 → 停留在主菜单，人手动接手，和没开 autoload 一样。
 local _autoload_tried = false
-local function try_autoload()
+function try_autoload()   -- 给上面的前向声明赋值，别再写成 local function
     if _autoload_tried then return end
     _autoload_tried = true
     local raw = read_file(EXCHANGE .. "autoload.txt")
@@ -1992,8 +2001,13 @@ end
 -- 之前只挂在 AddGamePostInit，而那个时机「已经进了世界」——try_autoload 里
 -- 的守卫会直接"已在世界里，跳过"，于是 autoload 从来没真正生效，游戏永远
 -- 停在主菜单等人点。这里补一个主菜单阶段的触发点，冷启动才能真正自动进世界。
-AddSimPostInit(function()
-    try_autoload()
-end)
+-- 回归用的 mock Lua 沙箱只提供游戏里最常用的全局，没有 AddSimPostInit；
+-- 直接调用会 "attempt to call a nil value" 让整个 mod 加载失败。
+-- autoload 本来就是真机功能，真机有这个钩子就挂、没有就跳过。
+if AddSimPostInit ~= nil then
+    AddSimPostInit(function()
+        try_autoload()
+    end)
+end
 
 ----------------------------------------------------------------------------

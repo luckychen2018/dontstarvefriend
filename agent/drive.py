@@ -24,6 +24,21 @@ import experience
 import strategy
 
 
+# ---------------------------------------------------------------- 补货滞回
+# 用户点破的"东张西望、左走右走"：以前 `grass < 20 就 gather`，于是
+# 6→7→8 每轮回来补一格，中间还被探索/科技抢走，采一点走开、回来再采一点。
+# 真机量化：总路程 1441 格、净位移 509 格（推进效率 35.3%），
+# 59 段里 15 段在掉头（>120°），占 25.4%。
+#
+# 正确的做法就是用户说的：**补就一次补到一组，够了就彻底不管，
+# 等消耗到下限再补一次**。两档阈值形成滞回，中间区间不产生采集选项，
+# 滚去干正事（探索 / 科技）。补货任务一旦启动就锁定高收益直到达标，
+# 只有保命（黄昏生火）和"一本材料齐了"这种更高级别的事能打断。
+RESTOCK_LOW = 6        # 跌破这个才启动补货（够造 2 把火把/1 堆营火的安全线）
+RESTOCK_HIGH = 20      # 一次补到这个量（1 组），补完立刻撒手
+RESTOCK_MAX_TICKS = 30 # 补不到就放弃（附近没资源），别死磕成新的空转
+
+
 @dataclass
 class Option:
     """一个可选动作，以及它"补哪项、值多少"。"""
@@ -91,15 +106,43 @@ class Drive:
         self.focus: str | None = None
         self.done: set[str] = set()
         self.focus_ticks = 0
+        # 补货任务（滞回 + 聚焦）：当前正在补哪样、已持续几轮、连续失败几次。
+        # 一旦启动就一口气补到 RESTOCK_HIGH，中途不因"别的动作分更高"而
+        # 被拆成碎片；补不到（连续失败）就及时放手，交给探索去找新资源。
+        self.restock: str | None = None
+        self.restock_ticks = 0
+        self.restock_fails = 0
 
     def note_result(self, skill: str, ok: bool) -> None:
         self.streak = 0 if ok else self.streak + 1
+        if self.restock is None:
+            return
+        if ok:
+            self.restock_fails = 0
+        elif skill == "gather":
+            self.restock_fails += 1
+            if self.restock_fails >= 3:
+                # 这一带采不到（资源枯竭/被卡住）。别把补货任务变成新的
+                # 死循环，放手让 explore 换地方——它本来就是找资源的手段。
+                self.restock = None
+                self.restock_ticks = 0
+                self.restock_fails = 0
 
     # ------------------------------------------------------------------
     def think(self, w: World) -> Plan:
         # 记住当前世界：_guard 判断"能不能换方向"要用它。
         # 夜里没光的时候换方向等于送死，这个信息只有这里拿得到。
         self._w = w
+        # 补货任务收尾：补到上限就撒手（去做下一件事），或超时放弃。
+        # 放在 _options() 之前，保证这一轮就能看到"任务已结束"，
+        # 不会多采一格、然后又因为别的动作分更高而半途折返。
+        if self.restock is not None:
+            self.restock_ticks += 1
+            if (w.count(self.restock) >= RESTOCK_HIGH
+                    or self.restock_ticks > RESTOCK_MAX_TICKS):
+                self.restock = None
+                self.restock_ticks = 0
+                self.restock_fails = 0
         # 视野里有什么机器、有没有火坑：看到了就更新，看不到就保持上一次。
         # 单靠"当前可见"会让它走远一点就又想造一台——地表只采样二十几格。
         for e in w.entities:
@@ -366,30 +409,20 @@ class Drive:
         # 注意要把"手上举着的"算进来：造完火把会立刻装备，
         # 而装备后它就不在背包列表里了。只数背包会以为没有火把，
         # 于是一根接一根地造——材料就这么被吃光，然后夜里没东西可点。
-        # ---- 常备底仓 + 过夜硬需求 ----
-        # 用户定的生存底仓：草、枝各 1 组（20），达到就停、不满才补。
-        # 火把/营火/工具/科技/建家都从这几样取料，底仓满了就不会"要用时
-        # 满地图找"，也不会"已经采了一堆还在反复采"（用户抓到的浪费）。
-        #
+        # ---- 过夜硬需求 + 常备底仓（滞回补货） ----
+        # 草枝各 1 组（RESTOCK_HIGH=20）够周转；跌破 RESTOCK_LOW=6 才启动
+        # 一次补货，补到 20 后彻底撒手去做正事。两档阈值形成滞回，详见文件头。
         # 两档优先级：
-        #   - 过夜硬需求：黄昏草枝够 2 先做火把（天黑没光一定死），gain 最高
-        #   - 常备底仓：草/枝 < 20 就补采，白天攒、黄昏前补够
+        #   - 过夜硬需求：黄昏没光一定死，gain 最高，独立于补货任务
+        #   - 补货任务：启动后锁定，直到补满 / 超时 / 连续失败才放手
         torch_have = w.count("torch") + (1 if w.equipped == "torch" else 0)
         if not w.is_night and not w.fire():
             dusk = w.is_dusk
-            # 草、枝底仓：1 组（20）就够周转了。
-            # 之前提到 40（2 组）是"多多益善"时代定的，代价是 D0 整天在
-            # 26→28→32 反复"采草超时"，把探索和科技的时间全吃掉了。
-            # 真机 D0 结束时草 32 枝 16 —— 火把只要 2+2，营火 3+2，
-            # 20 已经能撑好几夜，多出来的只是压格子（背包总共 15 格）。
-            # 用户现在的指令是"死磕全图探索 + 死磕一本"，底仓让位。
-            budget_grass, budget_twigs = 20, 20
             grass = w.count("cutgrass")
             twigs = w.count("twigs")
             # 黄昏倒计时：天要黑了，此刻唯一重要的事是"今晚有光"。
-            # 之前这里只判"草枝够2就造火把"，草不足时会落到下面的
-            # "草见底预警 target 6"——黄昏只有几十秒，跑几个点位采 6 根草
-            # 根本来不及，天黑了还在路上，火把一烧完就扣血到死
+            # 旧版草不足时会落到"草见底预警 target 6"再一层层补，黄昏
+            # 只有几十秒根本来不及，火把一烧完就黑暗扣死
             # （第 1 世 D8 darkness：火把 24%→13%→5%→0，草 0 枝 1）。
             # 黄昏的算法只有一个：**用最短的路凑出今晚的光**。
             # 有木有草先上营火（烧 270 秒，撑得过整夜）；否则凑火把的 2+2。
@@ -412,69 +445,39 @@ class Drive:
                 else:
                     out.append(Option("gather", {"product": "cutgrass", "target": 2}, 0.88, 0.28,
                                       f"黄昏倒计时：草 {grass}/2（火把底线）"))
-            elif grass < 6:
-                # 草见底预警：草是生存命脉（火把、营火都要它），草从 6 消耗到
-                # 0 只要造 2~3 把火把/生一堆火。之前草掉到 5、4 时还在走"常备
-                # 底仓"gain 0.62，压不过 tech_up(0.72)/其他动作，草被一路消耗
-                # 不补，夜里草=0 造不出火把、ensure_light"材料不够生火、地上
-                # 也没得捡"，黑暗活活扣死（L003 第 18 死 D4 darkness）。给草
-                # 一个"见底预警"档：草 <6 时补草 gain 抬到 0.75，压过 tech_up
-                # 和一切消耗草的动作，先把草拉回安全线，别等归零再救。
-                # 但也要守住枝的底线：草 1 枝 0 时如果只补草、枝还是 0，夜里
-                # 造火把（草2+枝2）照样卡（第 10 次死亡草枝失衡的回归）。枝也
-                # 见底(<2)时先成对补枝，保证火把底线，再谈草的安全线。
-                if twigs < 2 and twigs <= grass:
-                    prod, target, label = "twigs", 2, f"枝 {twigs}/2（火把底线）"
-                else:
-                    # target 12→6：一次 gather 只有 52 秒窗口，采不到 12 根就
-                    # 报"超时"再采一遍，草没补满、时间全耗在这。回到"补到安全
-                    # 线 6 就够"——够造 2 把火把/1 堆营火，剩下的交给常备底仓。
-                    prod, target, label = "cutgrass", 6, f"草 {grass}/6"
-                out.append(Option("gather", {"product": prod, "target": target},
-                                  0.78 if dusk else 0.75, 0.32,
-                                  f"草见底预警：先补 {label}，别让夜里造不出火"))
-            elif grass < 2 or twigs < 2:
-                # 火把底线：草 2 + 枝 2 是"天黑有光"的最低门槛。以前草采满
-                # 20 才轮到枝，结果草一路采、枝始终是 0——夜里草 8 枝 0，
-                # 造火把（需草2+枝2）永远凑不齐，眼睁睁饿死在黑暗里（第 3 次
-                # 死亡，D1 夜里）。所以底线必须**成对**补：哪种不到 2 就先补
-                # 哪种，草枝交替着凑够 2+2，而不是一根筋采草。
-                if grass < 2 and twigs < 2:
-                    # 都缺：优先枝（火把、斧头、镐子、锤子全要枝，草相对好捡）
-                    prod, need = ("twigs", 2) if twigs <= grass else ("cutgrass", 2)
-                elif grass < 2:
-                    prod, need = "cutgrass", 2
-                else:
-                    prod, need = "twigs", 2
-                out.append(Option("gather", {"product": prod, "target": 2},
-                                  0.74 if dusk else 0.68, 0.32,
-                                  f"过夜底线：{prod} {w.count(prod)}/2（火把要草2+枝2）"))
-            # 底线够了，再补常备底仓。关键：草、枝不能"串行"补——以前
-            # `elif grass<budget` 在前，草一路采到满 40 才轮到枝，结果草 25、
-            # 枝 0（第 10 次死亡，D4 夜里）：夜里造火把要草2+枝2，枝=0 就
-            # 点不了火，ensure_light 反复"材料不够生火、地上也没得捡"，眼睁睁
-            # 死在黑暗里。必须**失衡感知**：草明显甩开枝（草≥枝×2 且枝还欠）
-            # 时优先补枝，逼草枝交替涨，别让某一样归零。
-            both_short = grass < budget_grass and twigs < budget_twigs
-            grass_dominates = twigs < budget_twigs and grass >= max(2, twigs * 2)
-            if both_short and grass_dominates:
-                # 草已经比枝多出一倍以上，先补枝，别让枝归零
-                out.append(Option("gather", {"product": "twigs", "target": budget_twigs},
-                                  0.70 if dusk else 0.66, 0.32,
-                                  f"常备底仓：草多枝少，先补枝（草 {grass} 枝 {twigs}/{budget_twigs}）"))
-            elif grass < budget_grass:
-                out.append(Option("gather", {"product": "cutgrass", "target": budget_grass},
-                                  0.66 if dusk else 0.62, 0.32,
-                                  f"常备底仓：草 {grass}/{budget_grass}"))
-            # 枝没满底仓 → 采枝（到 20 就停）
-            elif twigs < budget_twigs:
-                out.append(Option("gather", {"product": "twigs", "target": budget_twigs},
-                                  0.66 if dusk else 0.62, 0.32,
-                                  f"常备底仓：枝 {twigs}/{budget_twigs}"))
-            # 草枝都满 20 了还没火把 → 做一把放包里备用
-            elif torch_have == 0:
-                out.append(Option("craft", {"name": "torch"}, 0.66, 0.15,
-                                  f"底仓已满（草 {grass}/20 枝 {twigs}/20），做把火把"))
+            else:
+                # ---- 常备底仓：滞回补货（用户点破的"左走右走"）----
+                # 旧逻辑是三档各自判断、`grass < 20 就 gather(target=20)`：
+                # 只要没满，每轮都回来补一格；而 gather 一次只采到几根就
+                # 超时返回，于是"采一点 → 被探索/科技抢走 → 回来再采一点"。
+                # 真机量化：1441 格路程只推进 509 格，59 段里 15 段在掉头。
+                #
+                # 现在两档阈值：跌破 LOW 才启动一次"补到 HIGH"的任务；
+                # 任务期间给 0.80 的高收益一路做到达标；LOW~HIGH 之间
+                # **完全不产生采集选项**，角色去干正事（沿海绕圈 / 推科技）。
+                # 这就是用户说的"满足一组就去做下一件事，消耗到一定程度再补"。
+                if self.restock is None:
+                    # 两样都缺时先补更缺的那一样，避免"草 20 枝 0"的失衡
+                    # （旧版草采满才轮到枝，夜里造不出火把死过好几次）。
+                    if grass < RESTOCK_LOW and twigs < RESTOCK_LOW:
+                        self.restock = "twigs" if twigs <= grass else "cutgrass"
+                    elif grass < RESTOCK_LOW:
+                        self.restock = "cutgrass"
+                    elif twigs < RESTOCK_LOW:
+                        self.restock = "twigs"
+                    if self.restock is not None:
+                        self.restock_ticks = 0
+                        self.restock_fails = 0
+                if self.restock is not None:
+                    cur = w.count(self.restock)
+                    # 黄昏让位给保命（0.86~0.90）；白天 0.80/1.22=0.656 压过
+                    # collect flint(0.536) / mine(0.523) / explore(0.477)，
+                    # 只有"一本材料齐了"的 tech_up(0.952) 能打断——合理。
+                    out.append(Option("gather",
+                                      {"product": self.restock, "target": RESTOCK_HIGH},
+                                      0.70 if dusk else 0.80, 0.22,
+                                      f"补货任务：{self.restock} {cur}→{RESTOCK_HIGH}"
+                                      "（一次补够，中途不东张西望）"))
 
         # ---- 世界交互：能激活的先激活，能锤的锤掉 ----
         # 复活石激活后死一次能原地复活，等于多一条命。看到就先去点。
