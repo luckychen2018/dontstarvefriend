@@ -44,7 +44,17 @@ SCAN_LEN = 10
 # "掉头 + 横移"分支——自检报告实测 64 次 explore 只在 160×114 的小块里
 # 打转，965 格路程只推进 33 格（效率 3.4%）。没见过海时探图记忆不可信，
 # 就别问"探过没"，一路走出去撞到海岸自然切沿海绕。
-EXPEDITION_LEN = 12
+#
+# ★ 13→36（≈500 格）：12 段只有 168 格，真机第 4 世的铁证是——
+#   总路程 3322 格、净位移 193 格（推进效率 5.8%），17 次 >120° 大掉头。
+#   它每次都走满 168 格就 180° 原路退回，把刚探过的地带又走一遍，
+#   于是整世都在 150×200 的同一块地里来回穿越（用户看到的"走一段又回去"）。
+#   走到海为止不是"走一段"的事：DS 大陆半径常超 200 格，射线必须够长。
+EXPEDITION_LEN = 36
+
+# 远征射线走满 EXPEDITION_LEN 仍没见到海时，横移这么多格换一条平行线继续
+# **同方向**推进（不是掉头）。掉头会让路径与原路重合 100%，横移则是新地带。
+EXPEDITION_SHIFT = REVEAL * 2
 
 # 放置型建筑：造完**不进背包**，而是在附近生成一个场景实体。
 # 此前 craft 只把 campfire/firepit 当建筑（判"火点着了没"），其余全用
@@ -110,6 +120,10 @@ class Ctx:
         self.coast_walk: float | None = None
         self.coast_start: tuple[float, float] | None = None
         self.coast_dist = 0.0
+        # 绕行旋向：-1 = 海在右手边（逆时针），+1 = 海在左手边（顺时针）。
+        # 只在第一次见到海时按当时的朝向定一次，之后绝不翻转——否则切线
+        # 会差 180°，人沿着海岸走一段就被拽回去重走一遍。
+        self.coast_side = -1
         # 刚逃离的危险方位。逃开不等于安全：探索挑方向时如果又朝那边走，
         # 就是"跑一段、被追上、再跑一段"——血就是这么一格一格磨掉的。
         # 用"还剩几段路"计数而不是时间戳，离线模拟里时钟不走。
@@ -140,6 +154,14 @@ class Ctx:
         # 因为一直在一片森林里横着扫。必须先"走出去"到海岸，再沿海绕圈
         # 遍历所有 biome（那才是用户要的"沿地图边缘画大圈"）。
         self.sea_seen = False
+        # ★ 远征射线：没见过海时锁定的推进方向（弧度）。设了它，_heading
+        # 就不再每段重摇 12 方向——那是"走一段拐个弯、走一段又回头"的根。
+        # 只有撞墙（真过不去）、危险、或走满预算才解锁。
+        self.expedition: float | None = None
+        self.expedition_legs = 0
+        # 远征被中途打断（保命/天黑）后，冷却几轮内不重新起远征，
+        # 避免"刚起步就被打断→再起步→再被打断"的抖动。
+        self.expedition_cooldown = 0
         # 世界地图记忆：哪片区域有什么资源、哪些采空了。这是
         # "缺石头去矿区、缺树枝去树林"的基础——没有它，AI 只会走到哪采到哪。
         self.map = WorldMap()
@@ -531,6 +553,60 @@ def _angle_diff(a: float, b: float) -> float:
     return abs((a - b + math.pi) % (2 * math.pi) - math.pi)
 
 
+def _sea_span(sea_dirs: list[int]) -> float:
+    """海方向覆盖的角跨度（0~360°）。
+
+    **不能用"海方向个数"判岬角**：站在正常海岸线上，8 格内看到一整片海是
+    常态——`sea` 一次亮 8 个连续方向（如 195~300），跨度只有 105°。
+    旧版 `len(sea_dirs) >= 8` 就判"三面环海"，于是把 coast_walk 直接设成
+    海的反方向（180° 掉头）退向内陆。真机轨迹里 coast 从 285° 一夜跳到
+    120°、人立刻原路往回走，就是这么来的。
+    真正的岬角是"陆地只占很窄一条"：海跨度 > 210°（陆地 < 150°）。
+    """
+    if len(sea_dirs) < 2:
+        return 0.0
+    a = sorted(math.radians(x) % (2 * math.pi) for x in sea_dirs)
+    n = len(a)
+    gaps = [(a[(i + 1) % n] - a[i]) % (2 * math.pi) for i in range(n)]
+    return math.degrees(2 * math.pi - max(gaps))
+
+
+def _coast_tangent(sea_center: float, side: int) -> float:
+    """沿海切线 = 海中心 ± 90°。side=-1 海在右（逆时针），+1 海在左。"""
+    return (sea_center + side * math.pi / 2) % (2 * math.pi)
+
+
+def _tune_coast(ctx: "Ctx", sea_center: float) -> None:
+    """按"海始终在同一侧"更新沿海切线。
+
+    ★ 关键：切线 = 海中心 **±90°**，符号由 ctx.coast_side 固定，只在第一次
+    见到海时按当前朝向定一次，之后绝不翻转。旧版写死 -90°（只支持逆时针、
+    海在右侧），角色一旦顺时针绕（海在左），切线就差了整整 180°——每段都
+    被拽向反方向、撞墙、再拽，于是"走到某处又沿原路回来"。
+    真机铁证：方向 112° 稳定走了 6 段后撞墙，下一段直接变成 285°，
+    173° 反向，把刚走过的 90 格重走了一遍。
+
+    另外拒绝噪声：sea 是 8 格瞬时采样，某次可能只看到身后的内陆湖，
+    _sea_center 算出的切线凭空跳 180°。夹角 >120° 一律丢掉，
+    剩下的限幅每段最多 60°。
+    """
+    if ctx.coast_walk is None:
+        minus = _coast_tangent(sea_center, -1)
+        plus = _coast_tangent(sea_center, +1)
+        if ctx.last_heading is not None:
+            # 上一段朝哪边，就选那条更顺的切线——等于"保持原来的绕行旋向"。
+            ctx.coast_side = (-1 if _angle_diff(minus, ctx.last_heading)
+                              <= _angle_diff(plus, ctx.last_heading) else 1)
+        ctx.coast_walk = _coast_tangent(sea_center, ctx.coast_side)
+        return
+    tangent = _coast_tangent(sea_center, ctx.coast_side)
+    d = (tangent - ctx.coast_walk + math.pi) % (2 * math.pi) - math.pi
+    if abs(d) > 2.1:              # >120°：背后有海/内陆湖，不是拐弯
+        return
+    d = max(-math.pi / 3, min(math.pi / 3, d))
+    ctx.coast_walk = (ctx.coast_walk + 0.35 * d) % (2 * math.pi)
+
+
 def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
     """挑方向：既要有新鲜度，也要有东西可捡。
 
@@ -580,10 +656,65 @@ def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
             ctx.scan_dir = (prev_dir + math.pi / 4) % (2 * math.pi)
             ctx.scan_legs = 0
             ctx.last_heading = ctx.scan_dir
+            # ★ 远征射线也要跟着转，否则下一段又按老方向撞同一堵墙——
+            # 真机第 4 世就是这样在同一个凹角连撞、原地打转。
+            ctx.expedition = ctx.scan_dir
+            ctx.expedition_legs = 0
             return (px + math.cos(ctx.scan_dir) * leg,
                     pz + math.sin(ctx.scan_dir) * leg)
         ang = math.atan2(hz - pz, hx - px)
         return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
+
+    # ★★ 远征射线：方向一旦锁定就直着走，不再每段重摇 12 方向。
+    #
+    # 用户的原话是「资源够了之后就可以坚持很长时间去探图，不会被打断」。
+    # 旧版做不到，不是因为没资源，而是因为**每段都在重新做一次方向决策**：
+    # 12 个方向每段重摇，动量只给 +12，freshness/novelty/密度一加权，
+    # 下一段就能拐 60~180°。再叠加"扫满 12 段强制掉头"，真机第 4 世
+    # 总路程 3322 格、净位移 193 格（推进效率 5.8%）、17 次 >120° 掉头，
+    # 整世都在同一块 150×200 的地里来回穿越。
+    #
+    # 真人的开图不是这样：认准一个方向，一路走到撞海，然后沿海绕。
+    # 所以这里把"远征"做成一条**射线**：锁定方向、每段只走不选。
+    if not coastal and ctx.expedition is not None:
+        # 换平行线的那 40 格横移还没走完，先走完再继续同向。
+        if ctx.scan_shift_remain > 0 and ctx.scan_shift is not None:
+            step = min(leg, ctx.scan_shift_remain)
+            ctx.scan_shift_remain -= step
+            ctx.last_heading = ctx.scan_shift
+            return (px + math.cos(ctx.scan_shift) * step,
+                    pz + math.sin(ctx.scan_shift) * step)
+        if ctx.expedition_legs >= EXPEDITION_LEN:
+            # 一条射线走满还没见到海：横移一条平行线，**同方向**继续推。
+            # 绝不掉头——掉头就是把刚走过的路再走一遍（推进效率的直接杀手）。
+            ctx.expedition_legs = 0
+            f1 = ctx.map.freshness(px, pz, ctx.expedition + math.pi / 2)
+            f2 = ctx.map.freshness(px, pz, ctx.expedition - math.pi / 2)
+            side = ctx.expedition + (math.pi / 2 if f1 >= f2 else -math.pi / 2)
+            ctx.scan_shift = side
+            ctx.scan_shift_remain = max(0.0, EXPEDITION_SHIFT - leg)
+            ctx.last_heading = side
+            return (px + math.cos(side) * leg, pz + math.sin(side) * leg)
+        ctx.expedition_legs += 1
+        ctx.last_heading = ctx.expedition
+        return (px + math.cos(ctx.expedition) * leg,
+                pz + math.sin(ctx.expedition) * leg)
+
+    if ctx.expedition_cooldown > 0:
+        ctx.expedition_cooldown -= 1
+
+    # ★★ 沿海绕圈：方向已由 coast_walk 锁定，**不再交给 12 方向打分**。
+    #
+    # 以前贴岸后仍走 12 方向打分：切线只是 +16 的一项奖励，而 freshness×14、
+    # novelty（最高 14）、密度×2.5、back_track×30 都在同一个池子里抢。
+    # 真机表现就是"贴着海岸走三步，又被'那边没探过'拽进内陆三格，再回来"
+    # ——用户说的"深入某地采草、然后回去、走一段又往那里"。
+    # 绕圈本身就是一个**方向**问题，不需要每 14 格重新投票：走吧，
+    # 拐弯交给上面每段更新一次的 coast_walk（抗噪 + 限幅 + 撞海转 45°）。
+    if coastal:
+        ctx.last_heading = ctx.coast_walk
+        return (px + math.cos(ctx.coast_walk) * leg,
+                pz + math.sin(ctx.coast_walk) * leg)
 
     # 往返扫描（割草机式全覆盖）：内陆探索的主策略。角色持续朝 scan_dir 扫，
     # 扫满 SCAN_LEN 段（或前方已探）就掉头、横移一列（2×视野宽）、反向再扫。
@@ -598,8 +729,20 @@ def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
                 f = ctx.map.freshness(px, pz, a)
                 if f > best_f:
                     best_a, best_f = a, f
+            # 平手（跨世地图 freshness 恒 0）时不要永远选到 0° 正东——
+            # 那样每世都朝同一个方向出发，撞到同一片海。用一个跟 home 相关
+            # 的确定性偏置：起点格坐标的哈希决定初始象限，至少不同局会换向。
+            if best_f <= 0.0:
+                best_a = (hash((int(px) // 64, int(pz) // 64)) % 8) * math.pi / 4
             ctx.scan_dir = best_a
             ctx.scan_legs = 0
+            # ★ 没见过海：把这个方向升格成远征射线，一路走到海岸为止。
+            # 见过海之后才启用割草机（那种往返覆盖是为"扫清内陆"服务的，
+            # 在还没出过门的时候用它，等于在出生点附近反复犁地）。
+            if not ctx.sea_seen and ctx.expedition is None \
+                    and ctx.expedition_cooldown <= 0:
+                ctx.expedition = best_a
+                ctx.expedition_legs = 0
         # 横移阶段：沿垂直方向走完剩余横移距离，再进入下一列扫描
         if ctx.scan_shift_remain > 0 and ctx.scan_shift is not None:
             step = min(leg, ctx.scan_shift_remain)
@@ -608,14 +751,19 @@ def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
             return (px + math.cos(ctx.scan_shift) * step,
                     pz + math.sin(ctx.scan_shift) * step)
         # 扫描阶段：前方还有空白、且这一列没扫满，就继续扫。
-        # ★ 远征模式（没见过海）：**无视 freshness**。跨世累积的世界地图
-        # 让 freshness 恒为 0，每段都掉头横移，原地打转；强制同向走满
-        # EXPEDITION_LEN 段再谈折返。scan_limit 也放到无穷，一路走到海岸。
-        expedition = (not ctx.sea_seen) and (ctx.scan_legs < EXPEDITION_LEN)
-        scan_limit = SCAN_LEN if ctx.sea_seen else 10 ** 9
+        # ★ 远征模式（没见过海）：**无视 freshness、也绝不折返**。
+        # 跨世累积的世界地图让 freshness 恒为 0，旧写法于是每 12 段就
+        # 掉头 180° + 横移，走出来的是一条来回重合的线——真机第 4 世
+        # 净位移只占总路程的 5.8%。没见过海时唯一的目标是"走到海岸"，
+        # 走到之前所有"前方探过没"的判断都不可信，一律同向推进。
+        # 撞墙（真过不去）由 explore 的失败分支转 45°，那是唯一该换向的时机。
         ctx.scan_legs += 1
-        if ((expedition or ctx.map.freshness(px, pz, ctx.scan_dir) > 0.1)
-                and ctx.scan_legs < scan_limit):
+        if not ctx.sea_seen:
+            ctx.last_heading = ctx.scan_dir
+            return (px + math.cos(ctx.scan_dir) * leg,
+                    pz + math.sin(ctx.scan_dir) * leg)
+        if (ctx.map.freshness(px, pz, ctx.scan_dir) > 0.1
+                and ctx.scan_legs < SCAN_LEN):
             ctx.last_heading = ctx.scan_dir
             return (px + math.cos(ctx.scan_dir) * leg,
                     pz + math.sin(ctx.scan_dir) * leg)
@@ -718,6 +866,41 @@ def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
     return best
 
 
+def _trace_leg(w: World, target: tuple[float, float], ok: bool,
+               detail: str, ctx: "Ctx") -> None:
+    """把每一段探索的"起点→目标→实际落点"记成一行 jsonl。
+
+    没有这个，只能靠日志里两次决策的位置反推——而一次决策是 6 段，
+    根本看不出是哪一段拐的、拐了多少。用户问"为什么不心无旁骛"，
+    要回答就得有每段的方向记录。文件只在 logs/ 下，写失败静默。
+    """
+    try:
+        import json as _json
+        import time as _time
+        root = Path(__file__).resolve().parent.parent / "logs"
+        root.mkdir(parents=True, exist_ok=True)
+        f = root / "explore_trace.jsonl"
+        if f.exists() and f.stat().st_size > 1_500_000:
+            lines = f.read_text(encoding="utf-8").splitlines()[-3000:]
+            f.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        rec = {
+            "t": round(_time.time(), 1),
+            "ts": w.ts,
+            "x": round(w.pos[0], 1), "z": round(w.pos[1], 1),
+            "tx": round(target[0], 1), "tz": round(target[1], 1),
+            "ok": bool(ok),
+            "d": detail[:40],
+            "coast": None if ctx.coast_walk is None else round(math.degrees(ctx.coast_walk) % 360, 1),
+            "exp": None if ctx.expedition is None else round(math.degrees(ctx.expedition) % 360, 1),
+            "sea": list(w.sea_dirs)[:8],
+            "cn": w.coast_near,
+        }
+        with f.open("a", encoding="utf-8") as fh:
+            fh.write(_json.dumps(rec, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
+
+
 @skill
 def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]:
     """朝一个方向连续推进，而不是每四秒重摇一次方向。
@@ -743,13 +926,20 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
             # 燃料剩不到三成就别再赶路了：停下来让上层重新 ensure_light。
             if w.hand_fuel is not None and w.hand_fuel < 0.30:
                 return False, "火把快烧尽了，先停下来续光"
+        # ★ 远征不轻易打断（用户："资源够了就该坚持很长时间去探图"）。
+        # 只在**真的会死**的时候收工：快饿死 / 血快见底。其余一切
+        # （缺草、缺燧石、看见浆果、理智掉了一点）都不许把远征叫停——
+        # 那些正是把"绕海岸一圈"碎成一格一格折返的元凶。
+        if w.hunger < 0.25 or w.hp < 0.35:
+            return False, (f"体力撑不住了（饱 {w.hunger:.0%} 血 {w.hp:.0%}），"
+                           f"先停下处理再走")
         # 主动看海：mod 采到了周围地形，海在哪个方向是算出来的，不是撞出来的。
         # 周围 8 格内有海 → 直接贴海岸绕，切线方向 = 海中心方向 - 90°（逆时针、
         # 海在右侧）。这取代了旧版"撞到海才沿海绕"——提前看到海岸线就不会
         # 撞上去再折返，切线方向也不会被"撞树误判成海"带偏。
         sea_center = _sea_center(w.sea_dirs)
         approach = None
-        if sea_center is not None and len(w.sea_dirs) >= 8:
+        if sea_center is not None and _sea_span(w.sea_dirs) > 210:
             # ★ 三面环海 = 岬角/小岛。真机 sea 一次亮 9~14 个方向，角色
             # 站在伸进海里的尖角，切线往哪边都是水，于是在 80×60 的小湾里
             # 反复打转（总路程 122 格 / 净位移 46 格）。这种地形必须**先退回
@@ -766,21 +956,13 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
             if ctx.coast_start is None:
                 ctx.coast_start = w.pos
                 ctx.coast_dist = 0.0
-            tangent = sea_center - math.pi / 2
-            if ctx.coast_walk is None:
-                ctx.coast_walk = tangent
-            else:
-                # ★ 低通滤波，别每段重算切线。海岸是曲折的，海湾/半岛尖上
-                # 8 格内「海」可能分布在两侧，_sea_center 平均出来会一段跳
-                # 180°，直接重算就是贴着岸来回摆（真机：(332,344)→(410,297)
-                # →(392,280) 在 80×60 的小湾里打转，走不出一整圈）。
-                # 每次只往上一段切线靠拢 30%，保持"海在同一侧"的连续绕行。
-                d = (tangent - ctx.coast_walk + math.pi) % (2 * math.pi) - math.pi
-                ctx.coast_walk = (ctx.coast_walk + 0.30 * d) % (2 * math.pi)
-                # 硬规则：切线正前方就是海 → 往内陆侧转 45°，别撞上去
-                if any(_angle_diff(math.radians(a), ctx.coast_walk) < 0.5
-                       for a in w.sea_dirs):
-                    ctx.coast_walk = (ctx.coast_walk - math.pi / 4) % (2 * math.pi)
+            _tune_coast(ctx, sea_center)
+            # 硬规则：切线正前方就是海 → 往内陆侧转 45°，别撞上去。
+            # 转向要跟旋向一致（side=-1 逆时针往 -45°，+1 往 +45°），
+            # 否则顺时针绕时"躲海"会和绕行方向打架，一步一摆。
+            if any(_angle_diff(math.radians(a), ctx.coast_walk) < 0.5
+                   for a in w.sea_dirs):
+                ctx.coast_walk = (ctx.coast_walk + ctx.coast_side * math.pi / 4) % (2 * math.pi)
         else:
             # 不贴岸：用射线扫描给出的**精确方向 + 距离**直线朝最近的海走。
             # 旧版只有 8 方向圆环采样，站内陆时 sea_far 恒空 → coast_walk
@@ -790,14 +972,36 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
             cn = w.coast_near
             if cn is not None:
                 ctx.sea_seen = True
-                ctx.coast_walk = math.radians(cn[0])
-                if cn[1] > 12:
+                # ★ 海岸线走的是**切线**，不是"朝海的方向"。
+                # 这两行旧版写的是 `ctx.coast_walk = radians(cn[0])`，把"海在
+                # 正东 8 格"直接当成"就该往正东走"——于是人一头扎进海里，
+                # goto 失败 → 转 45° → 又走回来，在岸边来回摆。上面
+                # sea_center 分支是 `sea_center - 90°`，这里漏了这 90°。
+                # 真机现场：coast_near={dir:0,dist:8}，sea=[0,15,300,345]；
+                # sea_dirs 一旦瞬时为空（4 个方向是 8 格内采样，很容易丢），
+                # 就掉进这个分支把切线污染成"朝海"——这就是"走一段又回去"。
+                sea_center_cn = math.radians(cn[0])
+                first_sight = ctx.coast_walk is None
+                if first_sight:
+                    # 从"看见海"这一刻起才算绕圈起点。以前只在撞墙分支记，
+                    # 靠 coast_near 提前看到海的路径永远没有起点 → coast_dist
+                    # 不累计 → "绕满一圈"的判定从未触发过。
+                    if ctx.coast_start is None:
+                        ctx.coast_start = w.pos
+                        ctx.coast_dist = 0.0
+                _tune_coast(ctx, sea_center_cn)
+                if cn[1] > 12 and first_sight:
+                    # 只有"还没开始绕圈"才值得直线走向海。一旦已经在沿岸绕，
+                    # 每段都朝"最近的海"扑一次 = 每段都可能掉头——
+                    # 真机上 cn 的方向在 0/195/240/75 之间反复跳，
+                    # 因为人站在海湾里，前后都有海。
                     approach = cn
             else:
                 far_center = _sea_center(w.sea_far)
                 if far_center is not None:
                     ctx.sea_seen = True
-                    ctx.coast_walk = far_center
+                    # 同理：远处有海 ≠ 朝海走，沿岸走的是它的切线。
+                    _tune_coast(ctx, far_center)
         if approach is not None:
             a = math.radians(approach[0])
             # 停在离海约 6 格处，别一脚踩进 IMPASSABLE
@@ -808,6 +1012,7 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
         else:
             tx, tz = _heading(ctx, w, leg_dist)
         ok, detail = ctx.goto(tx, tz, timeout=12.0)
+        _trace_leg(w, (tx, tz), ok, detail, ctx)
         if ok:
             done += 1
             # 走通了就清掉"即时"障碍记忆（blocked）。海岸方向已经由
@@ -819,7 +1024,9 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
             # 就是一圈走完了，转内陆扫，别一直贴着海岸空转。
             if ctx.coast_walk is not None and ctx.coast_start is not None:
                 ctx.coast_dist += leg_dist
-                if ctx.coast_dist > 150 and dist(w.pos, ctx.coast_start) < 20:
+                # 150 格太短：大陆海岸周长通常 600~1200 格，走 150 格就判
+                # "一圈走完"等于刚出门就收工，绕圈永远绕不满。
+                if ctx.coast_dist > 300 and dist(w.pos, ctx.coast_start) < 20:
                     ctx.coast_walk = None
                     ctx.coast_start = None
                     ctx.coast_dist = 0.0
@@ -843,9 +1050,15 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
                 ctx.coast_start = (px, pz)
                 ctx.coast_dist = 0.0
             if ctx.coast_walk is None:
-                ctx.coast_walk = ang - math.pi / 2
+                # 切线 = 撞墙方向 ±90°（按已定旋向），不是固定 -90°
+                ctx.coast_walk = (ang + ctx.coast_side * math.pi / 2) % (2 * math.pi)
             else:
-                ctx.coast_walk = (ctx.coast_walk - math.pi / 4) % (2 * math.pi)
+                ctx.coast_walk = (ctx.coast_walk + ctx.coast_side * math.pi / 4) % (2 * math.pi)
+            # 远征撞墙：这条射线走到头了。别原地再撞——把射线转 45° 换条
+            # 路继续（不是掉头），下一段从新方向接着推。
+            if ctx.expedition is not None:
+                ctx.expedition = (ctx.expedition - math.pi / 4) % (2 * math.pi)
+                ctx.expedition_legs = 0
             # 撞海打断了往返扫描的扫描轴：沿海绕结束后重新选方向，而不是
             # 还朝老方向（很可能又指向海）扫。
             ctx.scan_dir = None
@@ -859,10 +1072,16 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
         px, pz = w.pos
         heading = math.atan2(tz - pz, tx - px)
         hungry = w.hunger < 0.5
-        _harvest_passing(ctx, limit=2, heading=heading)
+        # ★ 远征/贴岸绕圈时"顺手"要收得更紧：这是"走路"不是"采集作业"。
+        # 以前 limit=2 + 半径 16，一段 14 格的路会被两侧各 14 格的采集
+        # 拽着横着走，看起来就是用户说的"深入某地采草、然后回去"。
+        # 远征只带走位正前方、限量 1 件的便宜货，其余留给专门的采集任务。
+        marching = ctx.expedition is not None or ctx.coast_walk is not None
+        _harvest_passing(ctx, limit=1 if marching else 2, heading=heading)
         # limit=None：捡多少交给策略知识层按稀有度/缺口/背包余量算，
         # 不再写死"只捡四个"（用户明确反对这个常数）。
-        _pickup_nearby(ctx, limit=None, food=hungry, heading=heading)
+        _pickup_nearby(ctx, limit=2 if marching else None,
+                       food=hungry, heading=heading)
     w = ctx.refresh()
     if done == 0:
         return False, f"一段也没走通（{reason or '未知'}）"
@@ -908,7 +1127,9 @@ def _harvest_passing(ctx: Ctx, limit: int = 1, within: float = 4.0,
             break
         if float(e.get("dist") or 99) > radius:
             continue
-        if not _ahead(w, e, heading):
+        # tol 0.6rad(±34°)：只捡真正"前方"的。1.05rad(±60°) 会让
+        # 16 格半径的一侧偏出 14 格，走过去再回来 = 一次隐形折返。
+        if not _ahead(w, e, heading, tol=0.6):
             continue
         product = e.get("product")
         prefab = e.get("prefab")
@@ -992,7 +1213,9 @@ def _pickup_nearby(ctx: Ctx, limit: int | None = 3, food: bool = True,
     for e in w.dropped():
         if float(e.get("dist") or 99) > max_dist:
             continue
-        if not _ahead(w, e, heading):
+        # tol 0.6rad(±34°)：只捡真正"前方"的。1.05rad(±60°) 会让
+        # 16 格半径的一侧偏出 14 格，走过去再回来 = 一次隐形折返。
+        if not _ahead(w, e, heading, tol=0.6):
             continue
         name = str(e.get("prefab"))
         score = strategy.pickup_score(name, counts, free, hungry, low_sanity)

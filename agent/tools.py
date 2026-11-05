@@ -37,7 +37,10 @@ def _chop_args(a: dict[str, Any]) -> dict[str, Any]:
 
 
 def _explore_args(a: dict[str, Any]) -> dict[str, Any]:
-    return {"legs": max(1, min(4, int(a.get("legs") or 3)))}
+    # 上限 4→8：一次调用走 8 段（≈112 格）才回到顶层打分，这是"心无旁骛"
+    # 的物理基础——顶层每轮重新竞争就是打断的来源。上限只是安全阀，
+    # 实际用几段由 drive 的 explore Option 决定。
+    return {"legs": max(1, min(8, int(a.get("legs") or 3)))}
 
 
 def _rest_args(a: dict[str, Any]) -> dict[str, Any]:

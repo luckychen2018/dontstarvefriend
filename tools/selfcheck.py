@@ -125,7 +125,7 @@ POS = re.compile(
 )
 
 
-def movement(log: Path | None, limit: int = 200) -> dict:
+def movement(log: Path | None, limit: int = 80) -> dict:
     """从每世独立日志里提坐标，量化『左走右走』。"""
     out = {"samples": 0, "distance": 0.0, "net": 0.0,
            "efficiency": None, "turn_rate": None, "start": None, "end": None,
@@ -485,7 +485,7 @@ def render_md(r: dict) -> str:
         f"unequip={c.get('unequip')} equip={c.get('equip')} "
         f"造火把={c.get('craft_torch')}",
         "",
-        "## 移动质量（当前这一世，最近 200 个坐标）",
+        f"## 移动质量（当前这一世，最近 {mv['samples']} 个坐标 ≈ 最近 8 分钟）",
         f"- 总路程 {mv['distance']} 格 / 净位移 {mv['net']} 格"
         f" → 推进效率 **{mv['efficiency']}%**",
         f"- 掉头(>120°) 比例 **{mv['turn_rate']}%**"

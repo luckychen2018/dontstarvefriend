@@ -119,9 +119,23 @@ class Drive:
         # 又变回"采不到 → 放弃 → 立刻重启"的空转，修复等于没修。
         self.restock_cooldown: dict[str, int] = {}
         self._tick = 0
+        # 探索惯性（"心无旁骛"的打分版）：连续成功探图会累积复利，
+        # 一旦被打断归零。用户的原话是"资源收集够了之后就可以坚持很长时间
+        # 去探图，不会被打断"——顶层每轮重新打分是打断的源头，而打分本身
+        # 又只看单轮收益。给"已经在走"这件事一点惯性，才走得长。
+        self.explore_streak = 0
+        self.last_skill = ""
 
     def note_result(self, skill: str, ok: bool) -> None:
         self.streak = 0 if ok else self.streak + 1
+        # 探索惯性：探图连续成功就累加（上限在 _options 里截），
+        # 任何别的动作（采集/造物/吃喝）成功都会把它清零——那不是打断，
+        # 那是"这一次真有事要做"。真正要防的是"每走两段就回来一下"。
+        if skill == "explore" and ok:
+            self.explore_streak = min(self.explore_streak + 1, 6)
+        elif skill and skill != "explore":
+            self.explore_streak = 0
+        self.last_skill = skill
         if self.restock is None:
             return
         if ok:
@@ -844,7 +858,22 @@ class Drive:
             if w.sea_dirs:
                 explore_gain = max(explore_gain, 0.84)
                 explore_cost = 0.25
-            out.append(Option("explore", {"legs": 2}, explore_gain, explore_cost,
+            # ★ 用户的原话：「资源收集够了之后，就可以坚持很长时间去探图，
+            # 就不会被打断」。这句话给的是**启动条件**：草、枝、吃的都在
+            # 安全线以上时，探图不再是"没事干的溢出行为"，而是当前主任务。
+            # 以前 explore 的分数上限是 0.45/(1.45)=0.31，随便一个 gather
+            # （≈0.5）就能把它挤掉——于是永远走两段就回来采一格草。
+            stocked = (w.count("cutgrass") >= RESTOCK_LOW
+                       and w.count("twigs") >= max(2, RESTOCK_LOW // 2)
+                       and w.food_total >= 3)
+            if stocked:
+                explore_gain = max(explore_gain, 0.74)
+                explore_cost = 0.28
+            # 探索惯性：已经在走，就再给一点。断了自然清零（见 note_result）。
+            # 这不是死锁——保命(0.86+)、饿死线、天黑无光都还在它上面。
+            if self.explore_streak:
+                explore_gain += min(0.05 * self.explore_streak, 0.25)
+            out.append(Option("explore", {"legs": 6}, explore_gain, explore_cost,
                               "去把地图推开（顺便找燧石/金矿）"))
 
         # ---- 低血避险：血掉到一半以下，缩回安全区、优先吃回血食物 ----
@@ -999,6 +1028,6 @@ class Drive:
                 self.streak = 0
                 return plan
             self.last, self.streak = "explore:", 0
-            return Plan("explore", {"legs": 2},
+            return Plan("explore", {"legs": 4},
                         f"{plan.skill} 连续 3 次没有进展，换个方向", "")
         return plan
