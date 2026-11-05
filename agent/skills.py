@@ -1192,8 +1192,11 @@ def craft(ctx: Ctx, name: str = "axe", count: int = 1) -> tuple[bool, str]:
 
     # 建筑不进背包：营火/火坑是"放在地上"的，count() 永远读不到。
     # 判定要换成"火点着了没"，否则每次生火都被判成失败，然后再来一次。
+    # 建筑必须多等一会儿：MakeRecipe 只是"排进建造动作"，火点着要几秒
+    # （含着色/放置/点燃），2.4 秒常常不够——判失败→drive 又造一个，
+    # 真机上一夜连造 4 个营火烧掉 8 个木头就是这个原因。
     building = name in ("campfire", "firepit")
-    for _ in range(8):
+    for _ in range(20 if building else 8):
         ctx._sleep(0.3)
         w2 = ctx.refresh(force=True)
         if not w2:
