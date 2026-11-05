@@ -461,7 +461,17 @@ local function sample_sea(px, pz, radius)
     -- 但 goto 失败也可能是撞树/石头/被打断——于是沿海绕的切线方向是瞎猜的，
     -- 表现出来就是"顺着海岸走着走着折返向下、方向跑偏"。
     -- 有了真实地面类型，海岸线在哪一侧、切线朝哪走，都是算出来的，不是猜的。
-    local map = safe(function() return gv("TheWorld").Map end, nil)
+    -- ★ 单机版没有 TheWorld 全局（那是 DST 的），必须用文件里的版本兼容层
+    -- get_world()（先 TheWorld，再 GetWorld()）。旧版写死 gv("TheWorld")
+    -- 在单机版返回 nil → nil.Map 被 safe 吞掉 → sample_sea 永远返回 nil，
+    -- sea/sea_far 恒空，"沿海画大圈"连一次都没真正启动过。半径加大到
+    -- 160 格也白搭，因为根本没采到地形。
+    -- 参考游戏源码 refs/DS-AI/scripts/components/cartographer.lua:112：
+    --   local ground = GetWorld(); ground.Map:GetTileAtPoint(...)
+    local map = safe(function()
+        local world = get_world()
+        return world ~= nil and world.Map or nil
+    end, nil)
     if map == nil then return nil end
     local ground = gv("GROUND")
     local sea = {}
@@ -715,10 +725,14 @@ local function sample_state()
     -- 眼睛太近视，看不见海在哪。补一档远采样，先把海岸线方向告诉上层。
     local sea = sample_sea(px, pz, 8.0)
     local sea_far = sample_sea_any(px, pz)
+    -- map_ok：sample_sea 只有在 Map 对象取不到时才返回 nil；取到了但
+    -- 附近没海，返回的是空表 {}。区分这两种情况很重要——以前 sea_far
+    -- 恒空被误判成"半径不够 / 这一带没海"，其实是根本没采到地形。
     table.insert(parts, string.format(
-        '"ground":{"sea":[%s],"sea_far":[%s]},',
+        '"ground":{"sea":[%s],"sea_far":[%s],"map_ok":%s},',
         (sea ~= nil and #sea > 0) and table.concat(sea, ",") or "",
-        (sea_far ~= nil and #sea_far > 0) and table.concat(sea_far, ",") or ""
+        (sea_far ~= nil and #sea_far > 0) and table.concat(sea_far, ",") or "",
+        (sea ~= nil) and "true" or "false"
     ))
 
     -- 核心配方可造状态：上层第一次能真实知道"现在能造什么"，而不是靠
