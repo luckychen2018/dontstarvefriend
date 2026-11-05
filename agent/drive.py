@@ -455,7 +455,10 @@ class Drive:
         # 用户抓到过"举着火把砍树"——就是这里放开了 dusk。
         if (w.is_day and w.count("log") < 8
                 and (w.count("axe") > 0 or w.equipped == "axe")):
-            out.append(Option("chop", {"target": 8}, 0.45 if w.count("log") < 4 else 0.35,
+            # 木头是一本/火坑/营火的硬材料。gain 抬到压过"常备底仓采草"——
+            # 否则 AI 在 D0 死磕采草到 40，科技链（砍树→造一本）永远排不上
+            # （真机：D0 17 次 gather 采草，chop 一次没轮到，一本缺 log×4）。
+            out.append(Option("chop", {"target": 8}, 0.68 if w.count("log") < 4 else 0.50,
                               0.45, f"木头 {w.count('log')} 个，砍点备着（一本4+火坑2+营火2）"))
 
         # ---- 金矿：稀有资源，看到就挖 ----
@@ -488,10 +491,12 @@ class Drive:
         # ---- 资源储备：石头。火坑 12 石、科技 4 石、墙和工具都要它 ----
         # 石头是"建家"和"科技"的硬通货。常备 1 组（20），不满才挖、满了就停。
         # 不提前储备，等要造火坑才发现 0 石头、再满地图找矿就太晚了。
-        # gain 略高于无目的探索（0.45）：缺料时"去挖"比"瞎转"更值。
-        # mine 技能内部会先造镐子（枝+燧石），没燧石就失败降权，回到探索捡燧石。
+        # gain 抬到压过"常备底仓采草"：石头是一本(4)/火坑(12)/二本砖(6)的
+        # 硬材料，优先级不该低于"多囤几根草"。真机上 D0 采草 17 次、mine 一次
+        # 没轮到，一本缺 rocks×4，就是这里 gain 太低被采草压死。
+        # mine 技能内部会先造镐子（枝+燧石），没燧石就失败降权，回到捡燧石。
         if w.is_day and w.count("rocks") < 20:
-            out.append(Option("mine", {"kind": "rocks", "target": 20}, 0.45, 0.45,
+            out.append(Option("mine", {"kind": "rocks", "target": 20}, 0.68, 0.45,
                               f"常备底仓：石头 {w.count('rocks')}/20"))
 
         # ---- 资源储备：燧石。斧头/镐子的命门 ----
@@ -504,7 +509,7 @@ class Drive:
         # 带一下——不饿时燧石躺在脚边也没人捡。补一个"捡燧石"的底仓项，
         # 让它像草枝石头一样成为常备，科技链才推得动。
         if w.is_day and w.count("flint") < 4:
-            out.append(Option("collect", {"kind": "flint", "target": 4}, 0.50, 0.40,
+            out.append(Option("collect", {"kind": "flint", "target": 4}, 0.75, 0.40,
                               f"常备底仓：燧石 {w.count('flint')}/4（镐子斧头都要它）"))
 
         # ---- 白天把手上的火把收起来 ----
