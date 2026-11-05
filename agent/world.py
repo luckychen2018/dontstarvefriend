@@ -66,13 +66,42 @@ class World:
 
     @property
     def sea_far(self) -> list[int]:
-        """60 格内、哪个方向有海（角度）。sea 是"贴海岸"（8 格），这个是
-        "海在哪个方向"（远采样）——角色站内陆几十格外也能知道海岸线朝哪，
-        于是能主动朝海走，而不是等往返扫描慢慢推到海边。
+        """哪些方向（15° 整数角度）上扫到了海。sea 是"贴海岸"（8 格内），
+        这个是"海在哪个方向"（射线扫到 340 格）——角色站内陆也能知道
+        海岸线朝哪，于是能主动朝海走，而不是等割草机慢慢推到海边。
         """
         try:
             return [int(a) for a in self.ground.get("sea_far") or []]
         except (TypeError, ValueError):
+            return []
+
+    @property
+    def coast_near(self) -> tuple[int, int] | None:
+        """最近的海岸点 (方向角度°, 距离格)，来自 mod 的 24 方向射线扫描。
+
+        比 sea_far 的「哪几个方向有海」更精确：直接给出"朝这个方向走多远
+        就能贴岸"。None = 没采到地形，或这一带 340 格内确实全是陆地。
+        """
+        c = self.ground.get("coast_near")
+        if not isinstance(c, dict):
+            return None
+        try:
+            return int(c["dir"]), int(c["dist"])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    @property
+    def map_ok(self) -> bool | None:
+        """地形采样有没有取到 Map 对象。None = 当前世界加载的是旧 mod。"""
+        v = self.ground.get("map_ok")
+        return None if v is None else bool(v)
+
+    @property
+    def tile_samples(self) -> list[str]:
+        """原始 tile 采样样本（调试用："方向@半径:tile值"）。"""
+        try:
+            return [str(x) for x in self.ground.get("tiles") or []]
+        except TypeError:
             return []
 
     # ---------- 时间 ----------

@@ -836,6 +836,14 @@ class Drive:
                 elif w.count("goldnugget") < 1 and not w.gold_rocks(20.0):
                     explore_gain = max(explore_gain, 0.60)
                     explore_cost = 0.30
+            # ★ 已贴到海岸线：绕圈是「死磕全图探索」的主任务，必须压过
+            # 补货(≈0.61)/囤料/捡燧石(≈0.54)，否则每走一段就被拉回去采草
+            # ——真机绕圈段推进效率只有 5%，就是这么来的。
+            # 只在**贴岸**(8 格内有海)时抬：站内陆仍让备料正常竞争，
+            # 一本的 4 石 1 金才凑得齐。保命(0.86~1.00)仍压过它。
+            if w.sea_dirs:
+                explore_gain = max(explore_gain, 0.84)
+                explore_cost = 0.25
             out.append(Option("explore", {"legs": 2}, explore_gain, explore_cost,
                               "去把地图推开（顺便找燧石/金矿）"))
 

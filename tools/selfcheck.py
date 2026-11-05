@@ -288,7 +288,10 @@ def build() -> dict:
     prefabs = [str(e.get("prefab")) for e in ents]
     sea = ground.get("sea") or []
     sea_far = ground.get("sea_far") or []
-    map_ok = ground.get("map_ok")   # None = 旧 mod 没这个字段
+    map_ok = ground.get("map_ok")       # None = 旧 mod 没这个字段
+    ground_ok = ground.get("ground_ok")
+    coast_near = ground.get("coast_near")   # {"dir":角度,"dist":格} 或 None
+    tiles = ground.get("tiles") or []
     recipes = st.get("recipes") or []
     can_build = [r.get("name") for r in recipes if r.get("ok")]
     backpack_rec = next((x for x in recipes if x.get("name") == "backpack"), {})
@@ -315,8 +318,13 @@ def build() -> dict:
         },
         "intent": {
             "coast_near": sea, "coast_far": sea_far,
-            "coast_seen": bool(sea or sea_far),
+            "coast_seen": bool(sea or sea_far or coast_near),
             "map_ok": map_ok,
+            "ground_ok": ground_ok,
+            # 名字别和上面的 coast_near（近处海方向列表）撞了，
+            # 同名键会互相覆盖，报告里会把 dict 显示成 "sea=..."
+            "coast_point": coast_near,
+            "tile_samples": tiles[:4],
             "pigking_in_view": pigking,
             "pigking_in_memory": mem.get("pigking_in_map"),
             "base_entities": [x for x in prefabs
@@ -374,16 +382,23 @@ def hints(r: dict) -> list[str]:
     if (mv.get("efficiency") or 100) < 50:
         h.append(f"推进效率 {mv['efficiency']}% < 50%：走了很多冤枉路，"
                  "看最近决策分布是否 gather/explore 反复横跳。")
+    if it.get("coast_point"):
+        cn = it["coast_point"]
+        h.append(f"已看见海岸线：最近的海在 {cn.get('dir')}° 方向、{cn.get('dist')} 格外。"
+                 "检查 explore 是否朝它直线推进、贴岸后是否沿切线稳定绕行。")
     if it.get("map_ok") is False:
         h.append("ground.map_ok=false：地形采样**根本没取到 Map 对象**——单机版要用"
-                 "GetWorld().Map，不能用 TheWorld.Map（那是 DST 的）。沿海绕圈"
-                 "不可能启动；已修 probe/modmain.lua，需部署并等下局重开世界。")
+                 "get_world().Map，不能用 TheWorld.Map（那是 DST 的）。沿海绕圈"
+                 "不可能启动；需重启游戏进程加载新 mod。")
+    elif it.get("ground_ok") is False:
+        h.append("ground_ok=false：GLOBAL.GROUND 常量表取不到，IMPASSABLE 判不了海。")
     elif it.get("map_ok") is None:
         h.append("ground 里没有 map_ok 字段：当前世界加载的还是旧 mod；"
                  "Lua 修复要重开世界才生效，别把 sea 恒空当成『附近没海』。")
     elif not it["coast_seen"]:
-        h.append("sea 与 sea_far 都空，但 map_ok=true（采样正常）：这一带 160 格内"
-                 "确实没海，检查远征模式是否持续同向推进、ctx.sea_seen 有没有置位。")
+        h.append("map_ok=true 但 24 方向射线扫到 340 格仍没海（样本 "
+                 f"{it.get('tile_samples') or '无'}）：检查 IMPASSABLE 判定与"
+                 "地图尺寸；也可能是这一站正好在超大的大陆中心。")
     if not it["pigking_in_view"] and not it["pigking_in_memory"]:
         h.append("还没见过猪王：『找猪王建家』未开始，继续沿未探区域推进。")
     if it["base_entities"]:
@@ -442,7 +457,9 @@ def render_md(r: dict) -> str:
         "## 意图对照",
         f"- 近处海 `sea`={it['coast_near']} / 远处海 `sea_far`={it['coast_far']}"
         f" → 看见海岸线：**{'是' if it['coast_seen'] else '否'}**；"
-        f"地形采样 map_ok={it.get('map_ok')}（false=Map 没取到，sea 空是假象）",
+        f"地形采样 map_ok={it.get('map_ok')} ground_ok={it.get('ground_ok')}",
+        f"- 最近海岸点 `coast_point`={it.get('coast_point') or '无'}（dir=方向° / dist=格）；"
+        f"原始 tile 样本：{it.get('tile_samples') or '无'}",
         f"- 视野内猪王：**{'是' if it['pigking_in_view'] else '否'}**；"
         f"地图记忆里：{'有' if it['pigking_in_memory'] else '无'}",
         f"- 建家/科技实体：{it['base_entities'] or '无'}",

@@ -453,54 +453,69 @@ local function collect_entities(px, pz)
     return found
 end
 
-local function sample_sea(px, pz, radius)
-    -- 采样 8 个方向、半径 radius 处的地面类型，返回"是海"的方向角度列表。
-    -- 海 = GROUND.IMPASSABLE（原版 RoG 大陆边界外的水/虚空）。
-    --
-    -- 这是"看得见地形"的关键：没有它，上层只能靠"goto 失败"反推"前方是海"，
-    -- 但 goto 失败也可能是撞树/石头/被打断——于是沿海绕的切线方向是瞎猜的，
-    -- 表现出来就是"顺着海岸走着走着折返向下、方向跑偏"。
-    -- 有了真实地面类型，海岸线在哪一侧、切线朝哪走，都是算出来的，不是猜的。
-    -- ★ 单机版没有 TheWorld 全局（那是 DST 的），必须用文件里的版本兼容层
-    -- get_world()（先 TheWorld，再 GetWorld()）。旧版写死 gv("TheWorld")
-    -- 在单机版返回 nil → nil.Map 被 safe 吞掉 → sample_sea 永远返回 nil，
-    -- sea/sea_far 恒空，"沿海画大圈"连一次都没真正启动过。半径加大到
-    -- 160 格也白搭，因为根本没采到地形。
-    -- 参考游戏源码 refs/DS-AI/scripts/components/cartographer.lua:112：
-    --   local ground = GetWorld(); ground.Map:GetTileAtPoint(...)
+-- 海岸线射线扫描：回答"海在哪个方向、多远"，而不是"某个圆环上有没有海"。
+--
+-- 旧版 sample_sea 只有 8 个方向 × 4 个固定半径（共 32 个点）。大陆边缘是
+-- 曲折的，站内陆时这些点很可能全落在陆地上 → sea/sea_far 恒空 →
+-- 上层 coast_walk 永远是 None → _heading 里那段沿海切线打分**从未执行过**。
+-- 而且单机版没有 TheWorld 全局（DST 才有），旧版写死 gv("TheWorld").Map
+-- 直接返回 nil 被 safe 吞掉；半径加到 160 格也白搭，压根没采到地形。
+--
+-- 现在沿 24 个方向（每 15°）各自从近到远逐段探，找到该方向第一块
+-- IMPASSABLE（= GROUND.IMPASSABLE，单机版的海/虚空），记下角度与距离。
+-- 240 个点 / 2 秒，GetTileAtPoint 是引擎侧查表，开销可忽略。
+-- 同时把 map_ok / ground_ok / 原始 tile 样本写进 state.json，真机能一眼
+-- 分辨「Map 没取到」和「采到了但这一带确实没海」，不再靠猜。
+-- 参考游戏源码 cartographer.lua:112 / constants.lua:353 (IMPASSABLE=1)。
+local function coast_json(px, pz)
+    local world = safe(function() return get_world() end, nil)
     local map = safe(function()
-        local world = get_world()
         return world ~= nil and world.Map or nil
     end, nil)
-    if map == nil then return nil end
     local ground = gv("GROUND")
-    local sea = {}
-    for deg = 0, 315, 45 do
-        local rad = deg * 3.14159265 / 180.0
-        local x = px + math.cos(rad) * radius
-        local z = pz + math.sin(rad) * radius
-        local tile = safe(function() return map:GetTileAtPoint(x, 0, z) end, nil)
-        if tile ~= nil and ground ~= nil and tile == ground.IMPASSABLE then
-            table.insert(sea, deg)
+    if map == nil or ground == nil then
+        return string.format(
+            '{"sea":[],"sea_far":[],"coast_near":null,"map_ok":%s,'
+            .. '"ground_ok":%s,"tiles":[]}',
+            (map ~= nil) and "true" or "false",
+            (ground ~= nil) and "true" or "false")
+    end
+    local imp = ground.IMPASSABLE
+    local radii = { 8, 16, 32, 48, 72, 104, 144, 200, 264, 340 }
+    local near, far, tiles = {}, {}, {}
+    local best_deg, best_r = nil, nil
+    for i = 0, 23 do
+        local deg = i * 15
+        local a = deg * 3.14159265 / 180.0
+        local ca, sa = math.cos(a), math.sin(a)
+        for _, r in ipairs(radii) do
+            local tile = safe(function()
+                return map:GetTileAtPoint(px + ca * r, 0, pz + sa * r)
+            end, nil)
+            if #tiles < 6 then
+                table.insert(tiles, string.format('"%d@%d:%s"',
+                    deg, r, tostring(tile)))
+            end
+            if tile ~= nil and tile == imp then
+                if r <= 8 then table.insert(near, deg) end
+                table.insert(far, deg)
+                if best_r == nil or r < best_r then
+                    best_r, best_deg = r, deg
+                end
+                break
+            end
         end
     end
-    return sea
-end
-
-
--- 远采样（海在哪）：由近到远分层扫，哪一层先看到海就用哪一层。
--- 单一半径不够用：真机第 2 世走了 300+ 格，sea_far 一直是空——
--- 因为 60 格这个圆环上恰好没有一个点是海，而海其实在 80 格外。
--- 分层扫描既保住了近处的精度（先扫 24 格），又保住了远处的覆盖（到 160 格）。
--- 这是"沿海画大圈"的第一步：先得知道海在哪一边，才谈得上朝那边走。
-local function sample_sea_any(px, pz)
-    for _, r in ipairs({ 24.0, 48.0, 96.0, 160.0 }) do
-        local s = safe(function() return sample_sea(px, pz, r) end, nil)
-        if s ~= nil and #s > 0 then
-            return s
-        end
+    local near_s = (#near > 0) and table.concat(near, ",") or ""
+    local far_s = (#far > 0) and table.concat(far, ",") or ""
+    local cn = "null"
+    if best_deg ~= nil then
+        cn = string.format('{"dir":%d,"dist":%d}', best_deg, math.floor(best_r))
     end
-    return {}
+    return string.format(
+        '{"sea":[%s],"sea_far":[%s],"coast_near":%s,'
+        .. '"map_ok":true,"ground_ok":true,"tiles":[%s]}',
+        near_s, far_s, cn, (#tiles > 0) and table.concat(tiles, ",") or "")
 end
 
 
@@ -723,17 +738,10 @@ local function sample_state()
     -- 之前只有 8 格这一档：角色站内陆时 8 格内没海、sea 恒为空，沿海绕
     -- 的代码永远不触发，于是"沿海画大圈"一直没跑起来——不是做不了，是
     -- 眼睛太近视，看不见海在哪。补一档远采样，先把海岸线方向告诉上层。
-    local sea = sample_sea(px, pz, 8.0)
-    local sea_far = sample_sea_any(px, pz)
-    -- map_ok：sample_sea 只有在 Map 对象取不到时才返回 nil；取到了但
-    -- 附近没海，返回的是空表 {}。区分这两种情况很重要——以前 sea_far
-    -- 恒空被误判成"半径不够 / 这一带没海"，其实是根本没采到地形。
-    table.insert(parts, string.format(
-        '"ground":{"sea":[%s],"sea_far":[%s],"map_ok":%s},',
-        (sea ~= nil and #sea > 0) and table.concat(sea, ",") or "",
-        (sea_far ~= nil and #sea_far > 0) and table.concat(sea_far, ",") or "",
-        (sea ~= nil) and "true" or "false"
-    ))
+    -- 地形/海岸线：24 方向射线扫描，直接给出"海在哪个方向、多远"。
+    -- 兼容旧字段 sea（8 格内贴岸）/ sea_far（有海的方向），另给
+    -- coast_near（最近海点的 dir+dist）与 map_ok/ground_ok/tiles 诊断位。
+    table.insert(parts, '"ground":' .. coast_json(px, pz) .. ",")
 
     -- 核心配方可造状态：上层第一次能真实知道"现在能造什么"，而不是靠
     -- 离线 JSON + limit 截断猜。每个配方给出 ok（能造）/ locked（科技没解锁）
@@ -1972,55 +1980,74 @@ end)
 --   3. 用 _autoload_tried 防 AddGamePostInit 多次触发重复加载。
 -- 最坏情况：档坏/加载失败 → 停留在主菜单，人手动接手，和没开 autoload 一样。
 local _autoload_tried = false
-function try_autoload()   -- 给上面的前向声明赋值，别再写成 local function
-    if _autoload_tried then return end
-    _autoload_tried = true
+local _autoload_scheduled = false
+function try_autoload(delay)   -- 给上面的前向声明赋值，别再写成 local function
+    if _autoload_tried or _autoload_scheduled then return end
     local raw = read_file(EXCHANGE .. "autoload.txt")
     if raw == nil then return end
     local slot = tonumber(string.match(tostring(raw), "%d+"))
     if slot == nil or slot < 1 then return end
-    -- 已经进了世界就不打扰（玩家手动进档也算数）
-    if get_world() ~= nil or get_player() ~= nil then
-        log("autoload：已在世界中，跳过自动载入（slot %d）", slot)
-        return
-    end
-    local StartNextInstance = gv("StartNextInstance")
-    local RESET_ACTION = gv("RESET_ACTION")
-    if StartNextInstance == nil or RESET_ACTION == nil then
-        log("autoload：加载所需全局不可用，跳过")
-        return
-    end
-    -- 主菜单可能还没就绪，稍等再加载，让引擎把 UI/存档索引初始化完。
+    _autoload_scheduled = true
+
+    -- ★ 判定"是否已在世界"只能看**玩家角色**：主菜单阶段 GetWorld() 会返回
+    -- 一个 frontend stub（背景动画用），旧守卫 `get_world() ~= nil` 恒为真，
+    -- 于是打印"已在世界中，跳过"，autoload 从来没生效。判断放到延迟回调里
+    -- 做，等主菜单 UI 与存档索引就绪再判才准。
     local function do_load()
-        safe(function()
-            StartNextInstance({ reset_action = RESET_ACTION.LOAD_SLOT, save_slot = slot })
-        end, nil)
-        log("autoload：已触发自动载入 slot %d", slot)
-    end
-    local w = get_world()
-    if w ~= nil then
-        w:DoTaskInTime(2.0, do_load)
-    else
-        -- 没有世界对象时用全局时钟兜底（主菜单也可能有 TheWorld 的 stub）
-        local scheduler = gv("TheSim")
-        if scheduler ~= nil and scheduler.DoTaskInTime ~= nil then
-            scheduler:DoTaskInTime(2.0, do_load)
-        else
-            safe(do_load, nil)
+        if _autoload_tried then return end
+        log("autoload：延迟检查 world=%s player=%s",
+            tostring(get_world() ~= nil), tostring(get_player() ~= nil))
+        if get_player() ~= nil then
+            _autoload_tried = true      -- 人已经进了世界，别再打扰
+            log("autoload：玩家已在世界中，跳过（slot %d）", slot)
+            return
         end
+        local StartNextInstance = gv("StartNextInstance")
+        local RESET_ACTION = gv("RESET_ACTION")
+        if StartNextInstance == nil or RESET_ACTION == nil then
+            log("autoload：加载所需全局还没就绪，等主菜单构造后重试")
+            _autoload_scheduled = false
+            return
+        end
+        _autoload_tried = true
+        -- 不能让 safe() 把错误吞掉：主菜单阶段调用时机若不对，引擎会直接
+        -- 抛错，之前只写"已触发"根本看不出到底成没成。
+        local oki, erri = pcall(function()
+            StartNextInstance({ reset_action = RESET_ACTION.LOAD_SLOT, save_slot = slot })
+        end)
+        log("autoload：StartNextInstance ok=%s err=%s",
+            tostring(oki), tostring(erri))
+        if not oki then
+            -- 引擎状态还没就绪：允许后面的触发点（主菜单构造）再试一次
+            _autoload_tried = false
+            _autoload_scheduled = false
+        end
+    end
+
+    -- 优先用 TheSim 的时钟；主菜单那个 world stub 的 DoTaskInTime 不可靠。
+    local sim = gv("TheSim")
+    if sim ~= nil and sim.DoTaskInTime ~= nil then
+        -- 顶层触发时游戏还在启动，给 12 秒让前端/存档索引就绪；
+        -- 主菜单 screen 构造完再触发的那次用 3 秒就够。
+        safe(function() sim:DoTaskInTime(delay or 12.0, do_load) end, nil)
+    else
+        safe(do_load, nil)
     end
 end
 
--- autoload 的关键触发点补丁：AddSimPostInit 在 TheSim 就绪、主菜单阶段触发。
--- 之前只挂在 AddGamePostInit，而那个时机「已经进了世界」——try_autoload 里
--- 的守卫会直接"已在世界里，跳过"，于是 autoload 从来没真正生效，游戏永远
--- 停在主菜单等人点。这里补一个主菜单阶段的触发点，冷启动才能真正自动进世界。
--- 回归用的 mock Lua 沙箱只提供游戏里最常用的全局，没有 AddSimPostInit；
--- 直接调用会 "attempt to call a nil value" 让整个 mod 加载失败。
--- autoload 本来就是真机功能，真机有这个钩子就挂、没有就跳过。
-if AddSimPostInit ~= nil then
-    AddSimPostInit(function()
-        try_autoload()
+-- ★★ 冷启动真正的触发点：mod 加载本身就发生在**主菜单阶段**。
+-- AddGamePostInit / AddSimPostInit 都是进世界之后才跑
+-- （gamelogic.lua:893 `ModManager:SimPostInit(wilson)`），主菜单阶段没有任何
+-- postinit 回调——把 autoload 挂在那两个钩子上，它永远等不到执行。这才是
+-- "autoload 从来没生效过"的根因：不是守卫写错，是触发点压根没被调用。
+try_autoload()
+
+-- 兜底：主菜单 screen 构造时再给一次机会（防止 mod 加载太早、TheSim 未就绪）。
+-- 那个时刻一定还在主菜单、玩家尚未进世界。
+if AddClassPostConstruct ~= nil then
+    AddClassPostConstruct("screens/mainscreen", function(self)
+        _autoload_scheduled = false
+        try_autoload(3.0)
     end)
 end
 

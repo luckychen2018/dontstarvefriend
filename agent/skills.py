@@ -526,6 +526,11 @@ def _sea_center(sea_dirs: list[int]) -> float | None:
     return math.atan2(sz, sx)
 
 
+def _angle_diff(a: float, b: float) -> float:
+    """两个方位角的最小夹角（0~pi）。"""
+    return abs((a - b + math.pi) % (2 * math.pi) - math.pi)
+
+
 def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
     """挑方向：既要有新鲜度，也要有东西可捡。
 
@@ -743,24 +748,65 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
         # 海在右侧）。这取代了旧版"撞到海才沿海绕"——提前看到海岸线就不会
         # 撞上去再折返，切线方向也不会被"撞树误判成海"带偏。
         sea_center = _sea_center(w.sea_dirs)
-        if sea_center is not None:
+        approach = None
+        if sea_center is not None and len(w.sea_dirs) >= 8:
+            # ★ 三面环海 = 岬角/小岛。真机 sea 一次亮 9~14 个方向，角色
+            # 站在伸进海里的尖角，切线往哪边都是水，于是在 80×60 的小湾里
+            # 反复打转（总路程 122 格 / 净位移 46 格）。这种地形必须**先退回
+            # 主陆**，再继续沿岸绕，否则永远绕不出一整圈。
+            inland = (sea_center + math.pi) % (2 * math.pi)
             ctx.sea_seen = True
-            # 贴海岸了 → 沿海切线绕一整圈
+            ctx.coast_walk = inland
+            approach = (int(math.degrees(inland) % 360), 40)
+        elif sea_center is not None:
+            ctx.sea_seen = True
+            # 贴岸 → 沿海切线绕一整圈。**切线必须保持稳定**：海岸是曲折的，
+            # 每段都用 sea_center-90° 重算会左右摆，走成"顺着海岸又折返"。
+            # 只有出现明显拐角（>60°）才更新切线，否则沿用上一段的方向。
             if ctx.coast_start is None:
                 ctx.coast_start = w.pos
                 ctx.coast_dist = 0.0
-            ctx.coast_walk = sea_center - math.pi / 2
+            tangent = sea_center - math.pi / 2
+            if ctx.coast_walk is None:
+                ctx.coast_walk = tangent
+            else:
+                # ★ 低通滤波，别每段重算切线。海岸是曲折的，海湾/半岛尖上
+                # 8 格内「海」可能分布在两侧，_sea_center 平均出来会一段跳
+                # 180°，直接重算就是贴着岸来回摆（真机：(332,344)→(410,297)
+                # →(392,280) 在 80×60 的小湾里打转，走不出一整圈）。
+                # 每次只往上一段切线靠拢 30%，保持"海在同一侧"的连续绕行。
+                d = (tangent - ctx.coast_walk + math.pi) % (2 * math.pi) - math.pi
+                ctx.coast_walk = (ctx.coast_walk + 0.30 * d) % (2 * math.pi)
+                # 硬规则：切线正前方就是海 → 往内陆侧转 45°，别撞上去
+                if any(_angle_diff(math.radians(a), ctx.coast_walk) < 0.5
+                       for a in w.sea_dirs):
+                    ctx.coast_walk = (ctx.coast_walk - math.pi / 4) % (2 * math.pi)
         else:
-            # 不贴海岸、但远处有海 → 主动朝海走，先找到海岸线。
-            # 这是"沿海画大圈"缺的那一环：以前只有 8 格近采样，站内陆时
-            # sea 恒为空、coast_walk 永不设置，沿海绕永远不启动——不是做不了，
-            # 是眼睛太近视看不见海在哪。现在远采样补上，朝海走、贴岸、绕圈
-            # 串成一条完整的链。
-            far_center = _sea_center(w.sea_far)
-            if far_center is not None:
+            # 不贴岸：用射线扫描给出的**精确方向 + 距离**直线朝最近的海走。
+            # 旧版只有 8 方向圆环采样，站内陆时 sea_far 恒空 → coast_walk
+            # 永远 None → _heading 里那段沿海切线打分从来没执行过。现在
+            # coast_near 直接给出"哪个方向、多远有海"，目标明确就直线推进，
+            # 不能交给 12 方向打分（freshness/novelty 会把人拉回内陆）。
+            cn = w.coast_near
+            if cn is not None:
                 ctx.sea_seen = True
-                ctx.coast_walk = far_center
-        tx, tz = _heading(ctx, w, leg_dist)
+                ctx.coast_walk = math.radians(cn[0])
+                if cn[1] > 12:
+                    approach = cn
+            else:
+                far_center = _sea_center(w.sea_far)
+                if far_center is not None:
+                    ctx.sea_seen = True
+                    ctx.coast_walk = far_center
+        if approach is not None:
+            a = math.radians(approach[0])
+            # 停在离海约 6 格处，别一脚踩进 IMPASSABLE
+            step = min(leg_dist, max(6.0, approach[1] - 6.0))
+            tx, tz = (w.pos[0] + math.cos(a) * step,
+                      w.pos[1] + math.sin(a) * step)
+            ctx.last_heading = a
+        else:
+            tx, tz = _heading(ctx, w, leg_dist)
         ok, detail = ctx.goto(tx, tz, timeout=12.0)
         if ok:
             done += 1
@@ -790,12 +836,16 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
             ctx.stuck_streak += 1
             # 主动沿海绕：撞到海就贴海岸走（逆时针、海在右侧），摸清大陆轮廓。
             # 这是探索主策略——先沿海绕一整圈，知道地图大概多大、什么形状，
-            # 再进内陆扫。每次撞海都更新切线方向（海岸拐弯时切线跟着拐），
-            # 起点只在第一次撞海时记，走回它附近 = 一圈闭合。
+            # 再进内陆扫。起点只在第一次撞海时记，走回它附近 = 一圈闭合。
+            # ★ 撞海**不再整个重设切线**：那等于每次撞一下就换一个方向，
+            # 在曲折海岸上来回摆。只朝内陆侧小转 45°，绕行方向保持连续。
             if ctx.coast_start is None:
                 ctx.coast_start = (px, pz)
                 ctx.coast_dist = 0.0
-            ctx.coast_walk = ang - math.pi / 2
+            if ctx.coast_walk is None:
+                ctx.coast_walk = ang - math.pi / 2
+            else:
+                ctx.coast_walk = (ctx.coast_walk - math.pi / 4) % (2 * math.pi)
             # 撞海打断了往返扫描的扫描轴：沿海绕结束后重新选方向，而不是
             # 还朝老方向（很可能又指向海）扫。
             ctx.scan_dir = None
