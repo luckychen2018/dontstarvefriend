@@ -206,6 +206,17 @@ class Mode:
         # 贴到水皮时锁定"朝内陆"连走几段，别每段都在 2/4 档之间抖。
         self.shore_legs = 0
         self.shore_dir: float | None = None
+        self.shore_prev_base: float | None = None
+        # 脊线模式闩锁：检出陆地中心翻转后连锁 N 次布防（期间退让方向
+        # 一律= 原路退回、不带阶梯偏移）。只靠单帧翻转判断不稳——射线
+        # 这帧扫到东海、下帧扫到西海，恰好有一帧的 land_center 会撞上
+        # 退回方向、漏检翻转，阶梯偏移就从那一帧钻回来。
+        self.ridge_legs = 0
+        # 最近一次走通那段的**反方向**：脊线/沙嘴脱困用的"原路退回"底座。
+        self.back_dir: float | None = None
+        # 退让/脱困腿进行中的标记：这种腿走通时 back_dir 应记**撤退方向
+        # 本身**（它就是"离开险地"的方向），而不是反方向（那会指回险地）。
+        self._escaping = False
         # 贴水退让连续失败的轮数：决定下一轮往切角平分线哪边侧移多少。
         self.shore_tries = 0
         # GATHER 空转计数：连续这么久背包总量没涨就提前出门找岸。
@@ -251,6 +262,9 @@ class Mode:
                         self.shore_legs = 0
                         self.shore_dir = None
                         self.shore_tries = 0
+                        self.shore_prev_base = None
+                        self.back_dir = None
+                        self.ridge_legs = 0
                         self.sweep = math.radians(float(d.get("sweep_deg") or 0))
                         self.start = (tuple(d["start"])
                                       if d.get("start") else None)
@@ -355,6 +369,16 @@ class Mode:
             self.cape_legs = min(self.cape_legs, 1)
         # 走通了 = 退让方向没被挡，侧移阶梯从头计
         self.shore_tries = 0
+        # 记下"刚走通这段"的可复用方向：普通腿记反方向（来时的路走得通，
+        # 指回去就是退路）；脱困/退让腿记**本方向**（它刚把人带离险地，
+        # 反方向会指回去）。note_ok 是 explore 在 goto 成功后立刻调的，
+        # 此刻 heading 正是刚走那段的方向。
+        if self.heading is not None:
+            if self._escaping:
+                self.back_dir = self.heading % (2 * math.pi)
+            else:
+                self.back_dir = (self.heading + math.pi) % (2 * math.pi)
+        self._escaping = False
 
     def note_blocked(self) -> None:
         self.blocked_legs = min(6, self.blocked_legs + 1)
@@ -421,6 +445,9 @@ class Mode:
         # 锁定"陆地扇区中心"连走 6 段走出尖角，再回正常巡线。
         # 旋向锁不变，脱困后仍按原方向绕——这不是翻旋向，是绕过一个凸角。
         sea_dirs = getattr(w, "sea_dirs", None) or []
+        # 离岸回到带内：脊线闩锁立即解除（否则会在别的岸段强用旧退回方向）
+        if dist >= COAST_BAND_LO:
+            self.ridge_legs = 0
         # 阈值 210° 太低：站在**正常直海岸**边，8 格内的海方向本来就能
         # 覆盖 180~255°（真机 00:25 sea 亮 18 个方向、span 255°，陆地
         # 扇区还有 105°，完全不是尖角），却被误判成岬角锁住方向。
@@ -438,6 +465,7 @@ class Mode:
             self.heading = ang
             self.coast_legs += 1
             self.lap_dist += leg
+            self._escaping = True
             return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
 
         # ★ 贴到水皮（<=4 格）不是"稍微偏一点"能解决的：射线读数在
@@ -452,6 +480,29 @@ class Mode:
         # **整个海方向集合**求的，最近射线跳不跳集合都不变，方向稳定。
         if dist < COAST_BAND_LO and self.shore_legs <= 0:
             base = _land_center(sea_dirs)
+            # ★★ 陆地扇区中心在相邻两次布防之间翻 >120° = 站在**脊线/沙
+            # 嘴**上：8 格内两边都是水，射线这帧扫到东侧那片海、下帧扫到
+            # 西侧那片，land_center 跟着在 232°↔37° 之间翻——退让方向
+            # 没有稳定底座，±30° 阶梯叠在翻转的底座上就成了 212↔238 的
+            # 四相循环（真机 07:50，dist 恒 2、连卡 16+ 段）。此时"陆地
+            # 扇区中心"这个概念本身失效（8 格内没有连续的陆地扇区），
+            # 唯一保证走得通的方向是**原路退回**——人是走进来的。退回
+            # 方向**不许带阶梯偏移**：脊线上偏 30° 就是水。
+            # 闩锁：检出一次翻转就连续 N 次布防都按脊线处理（单帧判断
+            # 会漏——总有一帧的 land_center 恰好撞上退回方向）；离岸
+            # 回到带内在本函数开头统一解除。
+            flip = (self.shore_prev_base is not None and base is not None
+                    and _ang_diff(base, self.shore_prev_base) > math.radians(120))
+            if flip and self.ridge_legs <= 0 and self.back_dir is not None:
+                self.ridge_legs = 12
+            if self.ridge_legs > 0:
+                self.ridge_legs -= 1
+                ridge = True
+                if self.back_dir is not None:
+                    base = self.back_dir
+            else:
+                ridge = False
+            self.shore_prev_base = base
             if base is None:
                 base = (sea + math.pi) % (2 * math.pi)
             # 上一轮退让没退出去（还在贴水且一直在撞）→ 下一轮往平分线
@@ -462,9 +513,12 @@ class Mode:
                 self.shore_tries += 1
             else:
                 self.shore_tries = 0
-            mult = min((self.shore_tries + 1) // 2, SHORE_RETRY_MAX)
-            off = (SHORE_RETRY_STEP * mult
-                   * (1 if self.shore_tries % 2 == 0 else -1))
+            if ridge:
+                off = 0.0
+            else:
+                mult = min((self.shore_tries + 1) // 2, SHORE_RETRY_MAX)
+                off = (SHORE_RETRY_STEP * mult
+                       * (1 if self.shore_tries % 2 == 0 else -1))
             self.shore_dir = (base + off) % (2 * math.pi)
             self.shore_legs = 3
         if self.shore_legs > 0 and self.shore_dir is not None:
@@ -476,6 +530,7 @@ class Mode:
             self.heading = ang
             self.coast_legs += 1
             self.lap_dist += leg
+            self._escaping = True
             return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
 
         tangent = _coast_tangent(sea, side)
