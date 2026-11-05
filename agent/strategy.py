@@ -46,7 +46,7 @@ FOODS: dict[str, dict] = {
                           "note": "怪物肉，有毒"},
     "monstermeat_cooked": {"health": -3, "hunger": 25, "sanity": -15, "note": "熟怪物肉，仍掉理智"},
     "seeds":            {"health": 0, "hunger": 4.6875, "sanity": 0, "note": "种子，应急粮"},
-    "petals":           {"health": 1, "hunger": 0, "sanity": -5, "note": "花瓣，掉理智，别当饭吃"},
+    "petals":           {"health": 0, "hunger": 0, "sanity": -5, "note": "花瓣，掉理智，别当饭吃（health 记 0：它不是回血食物，health_food 不该返回它）"},
     # 沙漠生态主食：仙人掌肉（DLC prefab cactus 采下，edible +8血 +5理智 VEGGIE）。
     # 是低血/饥饿时的优质食物，缺它时低血决策查 health_food() 找不到任何回血食，
     # 只能空转 cook_and_eat"背包里没有吃的"（L003 第1死、本轮 D3 活体死循环）。

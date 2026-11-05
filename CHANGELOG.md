@@ -4,6 +4,25 @@
 > 便于快速定位"某块能力是哪次改的、怎么回退"。要精确追溯某一行，用
 > `git log -p -- <文件>` 或 `git blame <文件>`。
 
+## 未归档（当前工作区，2026-11-05）
+
+**全自动闭环 + 死亡复盘**：
+
+1. **Lua（probe/modmain.lua，需重启游戏生效）**：
+   - 新增 `loadgame` 命令：`StartNextInstance(LOAD_SLOT, save_slot=N)` 加载指定存档，
+     不删档、不新建（区别于 newgame 的"删档重建"），用于冷启动停在主菜单时自动进世界。
+   - 新增冷启动 autoload：读 `autoload.txt`（0/off=关，N=自动加载 slot N），
+     带三重守卫（只在无世界无玩家时触发 / 只试一次 / 纯 LOAD_SLOT 不删档），
+     最坏情况回落主菜单，不卡死。
+2. **面板（tools/console.py + tools/serve.py）**：
+   - 面板加「加载存档1」「自动载入:关」按钮 + `load_game()` / `set_autoload()` 方法；
+   - HTTP 接口新增 `POST /api/game/load?slot=N` 和 `POST /api/game/autoload?slot=N`。
+3. **编排器（tools/autopilot.py，新增）**：全自动闭环命令行工具，
+   复用面板 HTTP 接口做「启游戏→加载存档→启 AI→盯死亡→记录」，不自己管进程。
+   `watch` 长驻巡检、`status` 快照、`load` / `autoload` 手动触发。
+4. **策略层（agent/world.py）**：`AGGRESSIVE` 威胁名单加 `"frog"`——青蛙与高脚鸟同类
+   （领地/激怒型、无 hostile 标签），之前不被识别为威胁，第 32 次死亡被青蛙群磨死。
+
 ## v0.1.0 — 2026-11-04（当前归档点）
 
 首个可追溯归档：策略体（drive，无 AI 也能跑）+ 探索/生存/战斗/科技的基础闭环，

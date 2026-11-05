@@ -111,6 +111,12 @@ class Ctx:
         self._last_flee = 0.0
         self._last_eat = 0.0
         self._last_say = 0.0
+        # 死亡闸门。真机踩过：小人 hp=0 死了，mod 的 pickup 对尸体照样回
+        # "成功"，技能内层循环（collect/_pickup_kind 最多 6×4 轮）就一直
+        # 重发同一句 pickup，主循环的死亡检测根本没机会跑，内核卡死几十分钟
+        # （probe_log 里 seq 49436~49450 全是"拾取 twigs 成功：距离 4.8"）。
+        # 一旦 refresh 看出 hp<=0 就置位，act 直接拒发、循环体自然退出。
+        self.dead = False
         # 可注入的休眠。真机是 time.sleep，离线模拟时换成空函数，
         # 否则跑一天游戏要等一天真实时间。
         self._sleep = time.sleep
@@ -121,6 +127,10 @@ class Ctx:
         w = World(self.b.read_state(force=force))
         self.world = w if w else None
         if w:
+            # 死亡闸门：一看到 hp<=0 就置位，让所有技能内层循环立刻退出来，
+            # 把控制权交回 kernel 主循环（那里才有死亡信封/重试流程）。
+            # 复位只在真的复活时发生（hp>0），否则尸体状态会一直按着闸门。
+            self.dead = float(w.hp or 0) <= 0
             # 顺手把视野里的资源记进地图。每次采样都记，set 去重，
             # 探过的区域越多，地图越全，缺料时导航越准。
             self.map.observe(w)
@@ -152,6 +162,10 @@ class Ctx:
     # ---------- 指令 ----------
 
     def act(self, cmd: str, wait: float = 1.5, **fields) -> tuple[bool, str]:
+        # 死了就别再发指令了。mod 侧对尸体往往仍回"成功"（它只验证动作
+        # 排进了队列，不验证真的生效），一发就"成功"、循环就不肯退。
+        if self.dead:
+            return False, "已经死了，不再发指令"
         c = self.b.send(cmd, **fields)
         t0 = time.monotonic()
         self.stats["acts"] += 1
@@ -552,6 +566,22 @@ def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
     angles = [i * math.pi / 6 for i in range(12)]
     random.shuffle(angles)
 
+    # 动量奖要"唯一"。12 个方向间隔 30°，旧写法"diff<0.3rad(17°) 都 +12"
+    # 在 last_heading 恰好落在两个方向正中（各差 15°）时会让两个方向打平，
+    # 平手随机 → 用户看到的"走两步拐个弯"。这里先把每个方向与上一段朝向的
+    # 夹角算好，只给**最接近的那一个**全额动量，次近的给零头。
+    mom_bonus: dict[float, float] = {}
+    if ctx.last_heading is not None:
+        ds = sorted(
+            ((abs((a - ctx.last_heading + math.pi) % (2 * math.pi) - math.pi), a)
+             for a in angles),
+            key=lambda t: (t[0], t[1]),
+        )
+        mom_bonus[ds[0][1]] = 12.0
+        for d, a in ds[1:]:
+            if d < 0.55:          # 次近（约 31° 内）给个零头，避免急转
+                mom_bonus[a] = 3.0
+
     best, best_score = (px, pz), -1e9
     for ang in angles:
         tx, tz = px + math.cos(ang) * leg, pz + math.sin(ang) * leg
@@ -592,18 +622,10 @@ def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
             da = math.atan2(ctx.danger[1] - pz, ctx.danger[0] - px)
             if abs((da - ang + math.pi) % (2 * math.pi) - math.pi) < 1.0:
                 score -= 25
-        # 动量：顺着上一段的方向走。十二向每段重摇一次的话，相邻两段
-        # 能差 180°，走出来的是一条来回摆的锯齿线。权重必须够大、而且要
-        # **精确分档**：12 向间隔 30°，若 diff<0.9（51°）才加分，那
-        # last_heading 附近的 3 个方向都拿同样的分、打平后又随机，方向照样
-        # 乱跳（模拟实测：-150→180→-150→-120 横穿）。只有"最接近"（<17°）
-        # 那个方向给高分红利，才能真的持续走；撞到头才折返。
-        if ctx.last_heading is not None:
-            diff = abs((ang - ctx.last_heading + math.pi) % (2 * math.pi) - math.pi)
-            if diff < 0.3:
-                score += 12.0
-            elif diff < 0.9:
-                score += 4.0
+        # 动量：顺着上一段的方向走（唯一奖励，见上方 mom_bonus）。十二向每段
+        # 重摇一次、又没有唯一动量时，相邻两段能差 180°，走出来的是一条来回
+        # 摆的锯齿线——这就是"走两步回撤一步"的来源。
+        score += mom_bonus.get(ang, 0.0)
         # 沿海绕圈（探索主策略）：撞海后贴海岸走一整圈，摸清大陆拓扑轮廓。
         # 切线方向给最高红利，压过动量（+12）和 freshness（+10），让角色
         # 贴着海岸线绕，而不是被"往没探过的内陆钻"拉走。这是真人开图第一步：
@@ -871,6 +893,11 @@ def _pickup_kind(ctx: Ctx, kind: str, max_dist: float = 12.0, budget: int = 10) 
     被漏掉。这就是"挖完金矿没捡完就走"的根子。这里专门捡 kind、捡干净。
     """
     got = 0
+    # 连续"报成功但包没涨"的次数。真机踩过：mod 对拾取回的 ok 只代表
+    # 动作排进队列，东西可能压根没进包（尸体/卡在障碍后/不可拾），
+    # 于是同一件掉落物被反复"成功拾取"十几次、距离一直 4.8。
+    # 只要包不涨就说明这次拾取是空的，连着两次就认定捡不动、退出。
+    misses = 0
     for _ in range(budget):
         w = ctx.refresh()
         if not w or w.is_full:
@@ -887,8 +914,18 @@ def _pickup_kind(ctx: Ctx, kind: str, max_dist: float = 12.0, budget: int = 10) 
                 best, best_d = e, d
         if best is None:
             break
+        before = w.count(kind)
         if not ctx.act("pickup", kind=kind, radius=int(max_dist), wait=1.2)[0]:
             break
+        w2 = ctx.refresh()
+        after = w2.count(kind) if w2 else before
+        if after <= before:
+            misses += 1
+            if misses >= 2:
+                # 这一片捡不动（远处/卡住/不是可拾状态），别再空转。
+                break
+            continue
+        misses = 0
         got += 1
     return got
 
@@ -938,10 +975,17 @@ def mine(ctx: Ctx, kind: str = "rocks", target: int = 4,
         ok, detail = ctx.act("mine", gold=(1 if kind == "goldnugget" else 0),
                               radius=radius, wait=3.0)
         if not ok:
-            # 附近没有可挖的石头/金矿：这不是"卡住"，是这一带本来就空。
-            # 走一段再找，比把半径放大到 40 反复失败有用。
-            explore(ctx, legs=1)
-            continue
+            # 附近没有可挖的石头/金矿。以前这里 explore(legs=1) 连着做满
+            # 8 次循环——八段各自随机挑方向，加起来是 112 格的乱麻。真机
+            # 坐标就在 -344 / -362 / -269 之间来回横跳，一整天没离开这片
+            # 森林，还占掉了本该用来扫图的时间。
+            # 探索是**上层统一的决策**（explore Option 有往返扫描、沿海切线、
+            # sea_far 远采样），技能内部不该抢着做。这里只补一次"往边上挪
+            # 一挪"（可能是小障碍挡住了），挪不到就如实失败、把位子让出去。
+            if _ == 0:
+                explore(ctx, legs=1)
+                continue
+            return False, f"附近没有可挖的 {kind}"
         before = w.count(kind) if w else 0
         for _ in range(18):
             ctx._sleep(0.6)

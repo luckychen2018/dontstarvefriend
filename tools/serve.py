@@ -19,6 +19,8 @@
   GET  /api/agent/status               查询 AI 是否在跑（running/pid）
   POST /api/game/close                 远程关闭游戏（先停 AI 再关）
   POST /api/game/launch                远程启动游戏（走 Steam 协议）
+  POST /api/game/load?slot=1           远程加载指定存档槽进世界（不删档）
+  POST /api/game/autoload?slot=1       设置冷启动自动载入（slot=0 关）
 
 只用标准库，不引依赖；默认只绑 127.0.0.1，不对外网开放。
 """
@@ -219,7 +221,25 @@ class Handler(BaseHTTPRequestHandler):
             "/api/game/close": "close_game",
             "/api/game/launch": "launch_game",
         }
+        # 带参数的端点：load 要 slot、autoload 要 slot(0=关)。用 query 传。
         try:
+            q = parse_qs(u.query)
+            if u.path == "/api/game/load":
+                if _controller is None:
+                    self._json({"error": "面板未注册控制接口"}, 503)
+                    return
+                slot = int((q.get("slot") or ["1"])[0])
+                _controller.root.after(0, lambda: _controller.load_game(slot))
+                self._json({"ok": True, "action": "load_game", "slot": slot, "dispatched": True})
+                return
+            if u.path == "/api/game/autoload":
+                if _controller is None:
+                    self._json({"error": "面板未注册控制接口"}, 503)
+                    return
+                slot = int((q.get("slot") or ["0"])[0])
+                _controller.root.after(0, lambda: _controller.set_autoload(slot))
+                self._json({"ok": True, "action": "set_autoload", "slot": slot, "dispatched": True})
+                return
             method = actions.get(u.path)
             if method is not None:
                 if _controller is None:

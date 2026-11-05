@@ -382,10 +382,32 @@ class Drive:
             budget_grass, budget_twigs = 40, 40
             grass = w.count("cutgrass")
             twigs = w.count("twigs")
-            # 黄昏：草枝够 2 先做火把（保命），不管底仓满没满
-            if dusk and torch_have == 0 and grass >= 2 and twigs >= 2:
-                out.append(Option("craft", {"name": "torch"}, 0.72, 0.15,
-                                  f"天快黑了，先把火把做出来（草 {grass}/2 枝 {twigs}/2）"))
+            # 黄昏倒计时：天要黑了，此刻唯一重要的事是"今晚有光"。
+            # 之前这里只判"草枝够2就造火把"，草不足时会落到下面的
+            # "草见底预警 target 6"——黄昏只有几十秒，跑几个点位采 6 根草
+            # 根本来不及，天黑了还在路上，火把一烧完就扣血到死
+            # （第 1 世 D8 darkness：火把 24%→13%→5%→0，草 0 枝 1）。
+            # 黄昏的算法只有一个：**用最短的路凑出今晚的光**。
+            # 有木有草先上营火（烧 270 秒，撑得过整夜）；否则凑火把的 2+2。
+            # 黄昏的 gain 给到 0.86~0.90，压过一切其他动作——没光必死，
+            # 这时候还在挖矿砍树就是本末倒置。
+            if dusk and torch_have == 0:
+                logs = w.count("log")
+                if logs >= 2 and grass >= 3:
+                    out.append(Option("craft", {"name": "campfire"}, 0.90, 0.28,
+                                      f"黄昏了，先上营火（木 {logs}/2 草 {grass}/3，烧 270 秒比火把稳）"))
+                elif logs >= 2:
+                    out.append(Option("gather", {"product": "cutgrass", "target": 3}, 0.88, 0.28,
+                                      f"黄昏倒计时：草 {grass}/3（生营火要它，比火把撑得久）"))
+                elif grass >= 2 and twigs >= 2:
+                    out.append(Option("craft", {"name": "torch"}, 0.86, 0.15,
+                                      "黄昏了，先把火把做出来保命"))
+                elif twigs < 2:
+                    out.append(Option("gather", {"product": "twigs", "target": 2}, 0.88, 0.28,
+                                      f"黄昏倒计时：枝 {twigs}/2（火把底线）"))
+                else:
+                    out.append(Option("gather", {"product": "cutgrass", "target": 2}, 0.88, 0.28,
+                                      f"黄昏倒计时：草 {grass}/2（火把底线）"))
             elif grass < 6:
                 # 草见底预警：草是生存命脉（火把、营火都要它），草从 6 消耗到
                 # 0 只要造 2~3 把火把/生一堆火。之前草掉到 5、4 时还在走"常备
@@ -505,9 +527,23 @@ class Drive:
                        and float(t.get("dist") or 99) < 18.0
                        for t in threats):
                 gold_gain = 0.72 * min(1.0, w.hunger / 0.60)   # 饱食≥60% 全额，越低越折
-                out.append(Option("mine", {"kind": "goldnugget", "target": 8}, gold_gain, 0.45,
-                                  "附近有金矿，挖了（金块稀有）"))
+                # target：一本只要 1 块金。以前固定 8，看到金矿就要挖到 8 块，
+                # 一本永远"在挖金的路上"。科技没起来时只挖够用的量，
+                # 等一本立住再谈为二本囤料（二本要 4 金）。
+                gold_target = 2 if self.tech_rank == 0 else 8
+                out.append(Option("mine", {"kind": "goldnugget", "target": gold_target},
+                                  gold_gain, 0.30,
+                                  f"附近有金矿，挖了（金块稀有，一本差 {max(0, 1 - w.count('goldnugget'))} 块）"))
             # else: 金矿旁有高脚鸟，跳过，留给 flee/其他目标处理
+
+        # 一本的硬门槛：1 个金块。附近视野里没金矿也不能干等——主动去找。
+        # mine 技能在"附近没有可挖的"时会 explore 一段再找（skills.py:972），
+        # 正好和"死磕全图探索"同一条腿。没有这条，角色只会挖石头囤到 20，
+        # 然后 tech_up 反复报"goldnugget 差 1"，一本永远差那一块金。
+        if (w.is_day and self.tech_rank == 0 and w.count("goldnugget") < 1
+                and not w.gold_rocks(20.0)):
+            out.append(Option("mine", {"kind": "goldnugget", "target": 1}, 0.75, 0.30,
+                              "一本差 1 个金块，主动去找金矿"))
 
         # ---- 资源储备：石头。火坑 12 石、科技 4 石、墙和工具都要它 ----
         # 石头是"建家"和"科技"的硬通货。常备 1 组（20），不满才挖、满了就停。
@@ -519,8 +555,18 @@ class Drive:
         if w.is_day and w.count("rocks") < 20:
             # cost 0.45→0.30：光抬 gain 不够，0.68/1.45=0.47 还是输给
             # 采草的 0.66/1.32=0.50，有镐子也不挖石头、一本永远缺 rocks×4。
-            out.append(Option("mine", {"kind": "rocks", "target": 20}, 0.68, 0.30,
-                              f"常备底仓：石头 {w.count('rocks')}/20"))
+            #
+            # ★ 但"没有镐子"时必须让位。真机 events 里全是这个死循环：
+            #   mine(0.523) → 没有镐子：pickaxe 缺 flint×2 → 失败 → explore
+            #   → 又 mine → 又没有镐子……一天烧完，石头还是 0。
+            #   镐子 = 枝×2 + flint×2，flint 只能捡/靠探索发现。没镐子时
+            #   挖矿这条根本走不通，得把位子让给 explore（发现燧石的手段）
+            #   和 collect flint。判定用"手边/背包有没有镐子"，而不是猜。
+            has_pick = w.count("pickaxe") > 0 or w.equipped == "pickaxe"
+            mine_gain = 0.68 if has_pick else 0.25
+            out.append(Option("mine", {"kind": "rocks", "target": 20}, mine_gain, 0.30,
+                              f"常备底仓：石头 {w.count('rocks')}/20"
+                              + ("" if has_pick else "（还没镐子，先找燧石）")))
 
         # ---- 资源储备：燧石。斧头/镐子的命门 ----
         # 燧石是"镐子"的原料（枝+燧石），镐子是"挖石头"的前提，石头是
@@ -561,7 +607,12 @@ class Drive:
         # 数"份数"不是"种类数"：3 颗浆果是 3 份，不是 1 份。
         if not w.fire() and w.count("log") >= 2 and w.count("cutgrass") >= 3:
             if w.is_dusk or w.is_night:
-                out.append(Option("craft", {"name": "campfire"}, 0.72, 0.30,
+                # 营火是过夜的正解：烧 270 秒 ≥ 黄昏+夜（约 180 秒），
+                # 火把只烧 75 秒，一根绝对撑不过整夜——靠火把"续光"是死路，
+                # 续不上的那一晚就是 darkness（第 1 世 D8 就是这么死的）。
+                # 所以黄昏/夜里只要木草够，宁可花材料上营火，别赌火把。
+                out.append(Option("craft", {"name": "campfire"},
+                                  0.88 if w.is_dusk else 0.80, 0.28,
                                   "天黑生火堆：烧 270 秒，比火把稳，还能烤东西"))
             else:
                 raw_food_n = sum(q for n, q in (w.counts or {}).items()
@@ -625,15 +676,28 @@ class Drive:
                 #   让"备料"（collect flint / chop / mine）压过它，先把命门补上，
                 #   再回来一次推成，而不是在"试→失败→explore→再试"里空转一整天。
                 tech_gain = 0.72
-                if w.count("flint") < 2:
-                    # 燧石不够 2（一把工具的底线），斧头/镐子都造不出，科技必卡。
-                    # gain 直接腰斩以下，让 collect flint（0.50）压过去。
+                tech_cost = 0.48
+                # researchlab = goldnugget×1 + log×4 + rocks×4（真机 recipes 实测）。
+                # 三种状态分开算，别用一串 elif 互相掩盖：
+                ready = (w.count("log") >= 4 and w.count("rocks") >= 4
+                         and w.count("goldnugget") >= 1)
+                if ready:
+                    # ★ 材料齐了：这是"死磕一本"的关键一刀。
+                    # 之前材料齐了也只是 gain 0.72 / cost 0.48 → score 0.486，
+                    # 还是输给 chop 的 0.523（而 chop 的 target 是 8），于是
+                    # 角色砍到 8 木、挖到 20 石，一本永远"差一步没造"。
+                    # 材料齐 = 造一本只差一个动作，cost 应该几乎为 0、
+                    # gain 给到顶格，压过一切囤料/探索/好奇。
+                    tech_gain, tech_cost = 1.00, 0.05
+                elif w.count("flint") < 2:
+                    # 没燧石 → 斧头/镐子都造不出 → 料也备不了，科技必卡。
+                    # gain 压到 0.30，让 collect flint 稳稳压过它先去找燧石。
                     tech_gain = 0.30
-                elif w.count("log") < 4 or w.count("rocks") < 4:
-                    # 燧石够了、但木头/石头还没囤到 researchlab 的 4+4，
-                    # 稍微降权让 chop/mine 先跑，别急着空试。
+                else:
+                    # 有工具、但木头/石头/金子还差：降权让 chop/mine 先跑，
+                    # 别在原地"试→失败→explore→再试"空转一整天。
                     tech_gain = 0.55
-                out.append(Option("tech_up", {"rank": 1}, tech_gain, 0.48,
+                out.append(Option("tech_up", {"rank": 1}, tech_gain, tech_cost,
                                   "还没有科技机器：背包、箱子、二本全挂在它后面"))
             elif self.tech_rank == 1:
                 # 二本（researchlab2 = 4板2砖2晶体管 = 16木12石4金，晶体管是配方
@@ -667,8 +731,23 @@ class Drive:
         # 夜里只要手里有光就照样走：这是用户明确要求的（举着火把还能动）。
         if not w.is_night or not dark:
             calm = 1.0 - max(hd, pd, sd)
-            out.append(Option("explore", {"legs": 2}, 0.20 + 0.25 * calm, 0.45,
-                              "三项都稳，去把地图推开"))
+            explore_gain = 0.20 + 0.25 * calm
+            explore_cost = 0.45
+            # ★ 死磕全图探索：科技还卡在"命门料"上、而视野里又没有时，
+            # 探索不只是"把地图推开"，它是**唯一能发现燧石/金矿的路**。
+            # 之前 explore 最高只有 0.31（0.45/1.45），被采草(0.50)和
+            # mine(0.52)死死压着，于是角色靠"反复试 mine 失败"假装干活，
+            # 地图永远是视野那一小块，燧石/金子永远找不到。
+            # 缺料时把探索抬到备料档，并且降时间成本（探索不花材料）。
+            if self.tech_rank == 0:
+                if w.count("flint") < 2 and not w.dropped("flint"):
+                    explore_gain = max(explore_gain, 0.62)
+                    explore_cost = 0.30
+                elif w.count("goldnugget") < 1 and not w.gold_rocks(20.0):
+                    explore_gain = max(explore_gain, 0.60)
+                    explore_cost = 0.30
+            out.append(Option("explore", {"legs": 2}, explore_gain, explore_cost,
+                              "去把地图推开（顺便找燧石/金矿）"))
 
         # ---- 低血避险：血掉到一半以下，缩回安全区、优先吃回血食物 ----
         # 血量缺口 pd 在此之前没有任何选项使用它——血 39% 还在砍树、找吃、

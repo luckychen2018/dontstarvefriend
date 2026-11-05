@@ -152,7 +152,7 @@ def _recent_events(kind: str, n: int) -> list[dict]:
     return out[-n:]
 
 
-def _record_death(life: int, snap: dict, lesson: dict) -> Path:
+def _record_death(life: int, snap: dict, lesson: dict, life_log: Path | None = None) -> Path:
     """死亡即触发一次「AI 分析」的信号，带完整上下文落盘。
 
     每次死亡往 logs/deaths/ 写一个文件，analyzed=false。
@@ -181,6 +181,9 @@ def _record_death(life: int, snap: dict, lesson: dict) -> Path:
         # 和 snap（最后一刻的状态）互补，缺一不可。
         "trail": _recent_events("decision", 40),
         "results": _recent_events("result", 30),
+        # 这一世完整日志的独立文件（logs/lives/agent_L{life}_{stamp}.log），
+        # 复盘时直接读它，不用再从共用的 agent.log 里 grep 世代分界。
+        "life_log": str(life_log) if life_log is not None else None,
         "analyzed": False,
     }
     p = d / f"death_L{life:03d}_{stamp}.json"
@@ -208,6 +211,63 @@ def _roll_events(life: int) -> None:
         print(f"  !! 归档事实流失败（不影响继续）：{e}", flush=True)
 
 
+class _Tee:
+    """把 stdout 同时写到两个流：原始 stdout（→ agent.log，面板/observe/serve/
+    supervisor 都从它读）和本世专属日志文件（→ logs/lives/agent_L{life}_{stamp}.log）。
+
+    动机：agent.log 是全项目共用的 append 日志，所有内核会话、所有世代的
+    输出都堆在里面，排查某一次死亡要靠 grep 捞"第 N 世"分界、还常被 life
+    计数器（每个内核进程重启都从 1 重新数）搅混。给每一世落一份独立日志，
+    "每死一次 → 一份干净完整的轨迹"，和 death_L*.json 死亡信封一一对应。
+    """
+
+    def __init__(self, primary, secondary):
+        self.primary = primary
+        self.secondary = secondary
+
+    def write(self, data):
+        self.primary.write(data)
+        # secondary（本世日志）即时 flush：死亡往往是"最后一条指令失败 → 立刻
+        # 判死"，那几条是最关键的复盘证据，不能躺在 Python 缓冲区里随进程
+        # 退出一起丢。日志量不大（每轮几条），每次 flush 的开销可忽略。
+        self.secondary.write(data)
+        self.secondary.flush()
+
+    def flush(self):
+        self.primary.flush()
+        self.secondary.flush()
+
+    def __getattr__(self, name):
+        # 其余属性/方法（isatty、encoding、reconfigure…）一律透传给主流，
+        # 保证 Ctx/events/ledger 里对 sys.stdout 的任何自省都不受影响。
+        return getattr(self.primary, name)
+
+
+def _open_life_log(life: int):
+    """为一世打开专属日志文件，返回 (tee, 原 stdout, 文件路径)。
+    失败则返回 (None, 原 stdout, None)——绝不因为日志拆不开而影响主流程。"""
+    try:
+        d = ROOT / "logs" / "lives"
+        d.mkdir(parents=True, exist_ok=True)
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        p = d / f"agent_L{life:03d}_{stamp}.log"
+        f = open(p, "w", encoding="utf-8")
+        return _Tee(sys.stdout, f), sys.stdout, p
+    except OSError:
+        return None, sys.stdout, None
+
+
+def _close_life_log(tee, orig_stdout):
+    """恢复原始 stdout，关掉本世日志。"""
+    if tee is None:
+        return
+    try:
+        tee.secondary.close()
+    except OSError:
+        pass
+    sys.stdout = orig_stdout
+
+
 def _build_brain(args, persona, memory):
     """按 --agent 选决策层。三代都保留：v1 做对照，v2 是当前主力，
     llm 是模型选意图 + 规则保底。"""
@@ -229,6 +289,14 @@ def _run_life(args, bridge: FileBridge, persona, life: int, lessons_path: Path) 
     一世 = 出生到死亡（或到时限）。死亡时做两件事：归档记忆、验尸归因。
     真正的重开由 main 统一做——因为它要管生命编号，而编号是跨世的连续量。
     """
+    # 每世一份独立日志：把这一世所有输出（计划/理由/指令成败/HUD 体检/
+    # 跨日摘要）tee 到 logs/lives/agent_L{life}_{stamp}.log，排查某次死亡时
+    # 直接打开对应文件，不用再从共用的 agent.log 里 grep 世代分界。
+    # 原始 stdout（→ agent.log）保持不变，面板/observe/serve 照常读。
+    tee, orig_stdout, life_log = _open_life_log(life)
+    if tee is not None:
+        sys.stdout = tee
+
     memory = Memory(life=life)
     brain = _build_brain(args, persona, memory)
     ctx = Ctx(bridge, persona, memory)
@@ -249,6 +317,7 @@ def _run_life(args, bridge: FileBridge, persona, life: int, lessons_path: Path) 
     w = _wait_for_world(bridge)
     if w is None:
         print("等太久没等到游戏状态，退出。")
+        _close_life_log(tee, orig_stdout)
         return "stopped", 0
 
     # 新的一世：先清掉上一世残留的死亡标记。
@@ -344,8 +413,9 @@ def _run_life(args, bridge: FileBridge, persona, life: int, lessons_path: Path) 
                     print(f"  !! 死因归因失败：{type(e).__name__}: {e}")
                 # 死亡 = 触发一次 AI 分析。这里落一个待分析标记（analyzed=false），
                 # 分析体扫到它就知道"有新死亡该复盘了"，而不是每小时盲扫。
-                _record_death(life, snap, death_rec)
+                _record_death(life, snap, death_rec, life_log)
                 _clear_death(bridge)
+                _close_life_log(tee, orig_stdout)
                 return "dead", w.day
 
             # ---- 换日 ----
@@ -410,10 +480,12 @@ def _run_life(args, bridge: FileBridge, persona, life: int, lessons_path: Path) 
     except KeyboardInterrupt:
         print("\n手动停止。")
         memory.flush()
+        _close_life_log(tee, orig_stdout)
         return "stopped", last_day
 
     print("\n到达时间上限，收工。")
     memory.flush()
+    _close_life_log(tee, orig_stdout)
     return "timeout", last_day
 
 
