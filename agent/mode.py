@@ -58,7 +58,9 @@ GATHER_GOALS = {
     "goldnugget": 20,   # 一组金子（不阻塞）
 }
 CORE_GOALS = ("cutgrass", "twigs", "rocks", "flint")
-GATHER_MAX_TICKS = 160      # 采不到也别一辈子卡在开局
+# 真机每轮 gather 约 10 秒（4 轮 × 等产物入包），160 轮 = 27 分钟才肯
+# 出门，太久了。50 轮 ≈ 8 分钟封顶；资源提前达标就立刻切形态。
+GATHER_MAX_TICKS = 50
 
 # 目标离岸距离（世界格）。旧 mod 的射线最小档只有 8，测不出 5；
 # 细采样（2/4/6）部署并重启游戏后会自动切到 5。
@@ -106,6 +108,7 @@ class Mode:
         self.last_sea: float | None = None
         self.last_dist: float | None = None
         self.coast_legs = 0
+        self._restored = False
 
     # ------------------------------------------------------------ 形态推进
     def update(self, w) -> None:
@@ -117,6 +120,30 @@ class Mode:
             self.reset()
         if boot is not None:
             self.boot = boot
+            # 面板每 2 秒比对代码 mtime，改一次代码就热重启一次内核——
+            # 内存里的形态（尤其锁定的旋向、已经走的那半圈）不能跟着丢，
+            # 否则每次我调一版策略，角色都从"在家补货"重新开始。
+            # 只在**同一个 boot**（同一局世界）时恢复，换世界自然清零。
+            if not self._restored:
+                self._restored = True
+                try:
+                    d = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+                    if d.get("boot") == boot and d.get("phase") in (
+                            "gather", "approach", "coast", "settled"):
+                        self.phase = d["phase"]
+                        self.side = d.get("side")
+                        self.fine = bool(d.get("fine"))
+                        self.lap_dist = float(d.get("lap") or 0.0)
+                        self.laps = int(d.get("laps") or 0)
+                        self.coast_legs = int(d.get("coast_legs") or 0)
+                        self.gather_ticks = int(d.get("gather_ticks") or 0)
+                        self.heading = d.get("heading")
+                        self.last_sea = d.get("last_sea")
+                        self.last_dist = d.get("dist")
+                        self.start = (tuple(d["start"])
+                                      if d.get("start") else None)
+                except (OSError, ValueError, TypeError, KeyError):
+                    pass
         self.ticks += 1
 
         cn = w.coast_near
@@ -128,12 +155,15 @@ class Mode:
             try:
                 STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
                 STATE_PATH.write_text(json.dumps({
-                    "phase": self.phase, "side": self.side,
+                    "boot": self.boot, "phase": self.phase, "side": self.side,
                     "target": self.target_dist(),
                     "dist": self.last_dist,
                     "lap": round(self.lap_dist, 1), "laps": self.laps,
                     "coast_legs": self.coast_legs,
                     "fine": self.fine, "summary": self.summary(),
+                    "gather_ticks": self.gather_ticks,
+                    "heading": self.heading, "last_sea": self.last_sea,
+                    "start": list(self.start) if self.start else None,
                 }, ensure_ascii=False), encoding="utf-8")
             except OSError:
                 pass

@@ -211,6 +211,19 @@ class Drive:
             elif pf == "firepit":
                 self.base_built = True
         opts = self._options(w)
+        # GATHER 形态必须**有活干**：真机 00:04 出现"采 berries 超时 →
+        # 补货进 cooldown → 选项池里只剩 explore → 形态明明还在收集资源，
+        # 人却跑去探路"。压低 explore 不够，没有补货选项时它照样是 max。
+        # 所以补一个"缺口最大的那项"的补货选项，让形态真的专心得起来。
+        if _mode.MODE.phase == "gather" and not any(
+                o.skill in ("gather", "chop", "mine", "pickup", "collect")
+                for o in opts):
+            _core, _goals = _mode.CORE_GOALS, _mode.GATHER_GOALS
+            _pick = min(_core, key=lambda q: (w.count(q) / max(1, _goals[q]), q))
+            opts.append(Option(
+                "gather", {"product": _pick, "target": _goals[_pick]},
+                1.0, 0.15,
+                f"形态：在家补货 {_pick}（{w.count(_pick)}/{_goals[_pick]}）"))
         # 自强化 L0：经验表（refine 归纳、数据驱动）先过一遍——
         # "从未成功"的组合直接跳过，"反复失败"的降权。程序自己就能避开
         # 重踩同一个坑，不需要 AI、不需要改代码。全被跳过才落到下面的
@@ -266,10 +279,16 @@ class Drive:
         # 保命类（eat / ensure_light / flee）一个都不动。
         _ph = _mode.MODE.phase
         if _ph == "gather":
+            # 真机 00:02 抓到：GATHER 阶段被 hunt / tech_up / explore 抢走，
+            # 2 分钟里只在补货 6 次，另外 7 次在打猎/造科技/瞎走——
+            # 用户要的是"先在家把资源收完整，收完整了再切形态"。
+            # 所以这里把非补货、非保命的选项整体压到地板，只留补货动作。
+            _keep = {"gather", "chop", "mine", "pickup", "collect",
+                     "cook_and_eat", "eat", "ensure_light", "flee", "drop"}
             for o in opts:
-                if o.skill == "explore":
-                    o.gain = min(o.gain, 0.18)
-                    o.cost += 0.6
+                if o.skill not in _keep:
+                    o.gain = min(o.gain, 0.12)
+                    o.cost += 0.8
         elif _ph in ("approach", "coast"):
             for o in opts:
                 if o.skill == "explore":
@@ -1145,7 +1164,11 @@ class Drive:
             self.streak += 1
         else:
             self.last, self.streak = key, 0
-        if self.streak >= 3 and plan.skill != "explore":
+        if (self.streak >= 3 and plan.skill != "explore"
+                and _mode.MODE.phase != "gather"):
+            # GATHER 阶段不许"连续失败 3 次就换去 explore"：补货本来就是
+            # 一轮采几个、几十轮才凑满两组，换方向等于每次刚起步就被打断。
+            # 补货自己有 RESTOCK_MAX_TICKS / cooldown 兜底，不会真卡死。
             w = getattr(self, "_w", None)
             # 夜里没光时**不能**换方向：explore 在黑暗里会被直接拒绝，
             # 换过去就是"站着等死"。宁可继续摸黑找材料——那是唯一还有意义的事。
