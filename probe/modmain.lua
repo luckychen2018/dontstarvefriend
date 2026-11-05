@@ -551,7 +551,11 @@ local function coast_json(px, pz)
             (ground ~= nil) and "true" or "false")
     end
     local imp = ground.IMPASSABLE
-    local radii = { 8, 16, 32, 48, 72, 104, 144, 200, 264, 340 }
+    -- ★ 近距细档（2/4/6 格）：用户要的是「跟海岸线保持五步距离，一直走到底」，
+    -- 旧档位最小只有 8 格，根本测不出 5 格，距离控制也就无从谈起。
+    -- 24 方向 × 15 档 = 360 次采样/帧，比原来多一半，但都是本地 C++ 查表。
+    -- 注意：改这里必须**重启游戏进程**，运行时重开世界不会重载 modmain.lua。
+    local radii = { 2, 4, 6, 8, 12, 16, 24, 32, 48, 72, 104, 144, 200, 264, 340 }
     local near, far, tiles = {}, {}, {}
     local best_deg, best_r = nil, nil
     for i = 0, 23 do

@@ -21,6 +21,7 @@ from world import World, FOOD_WORDS
 
 import desires
 import experience
+import mode as _mode
 import strategy
 
 
@@ -186,6 +187,9 @@ class Drive:
         # 夜里没光的时候换方向等于送死，这个信息只有这里拿得到。
         self._w = w
         self._tick += 1
+        # 形态机每轮推进：补货够了 → 找岸 → 贴岸巡线 → 走完一圈。
+        # 放在最前面，_options() 才能按当前形态调权重。
+        _mode.MODE.update(w)
         # 补货任务收尾：补到上限就撒手（去做下一件事），或超时放弃。
         # 放在 _options() 之前，保证这一轮就能看到"任务已结束"，
         # 不会多采一格、然后又因为别的动作分更高而半途折返。
@@ -254,6 +258,25 @@ class Drive:
             for o in opts:
                 if o.skill in exc:
                     o.cost += 2.0
+
+        # ---- 形态机：切换的是"主任务"，不是给方向打分 ----
+        # GATHER 阶段压低探图、让补货赢；APPROACH/COAST 阶段把探图顶到
+        # 最高，并把采集类压到"只有快饿死/保命才可能赢"——用户要的是
+        # "顺手补足上限，但别把一直走打断"。
+        # 保命类（eat / ensure_light / flee）一个都不动。
+        _ph = _mode.MODE.phase
+        if _ph == "gather":
+            for o in opts:
+                if o.skill == "explore":
+                    o.gain = min(o.gain, 0.18)
+                    o.cost += 0.6
+        elif _ph in ("approach", "coast"):
+            for o in opts:
+                if o.skill == "explore":
+                    o.gain = max(o.gain, 1.25)
+                    o.cost = min(o.cost, 0.12)
+                elif o.skill in ("gather", "chop", "mine", "pickup", "collect"):
+                    o.gain = min(o.gain, 0.30)
 
         best = max(opts, key=lambda o: o.score)
         # 选中了多步目标 → 设为聚焦，下一轮起享受聚焦保护。

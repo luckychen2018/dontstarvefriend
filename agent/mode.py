@@ -1,0 +1,252 @@
+"""三段形态：补货 → 找岸 → 沿海定距巡线。
+
+用户 2026-11-05 23:20 的原话，也是这次重做要落地的东西：
+
+> 「你先找到一个海岸线，然后跟海岸线保持一个一定的距离，比如五步，
+>   就一直沿着五步距离朝一个方向走，一直走到底。它总归是一个拓扑形态，
+>   走到底肯定能绕所有地图走一圈。」
+> 「切换形态：出来先在家收集资源，收完整了进入探路模式，路上顺手把
+>   资源补足上限（两组草、两组树枝、两组石头、一组碎石、一组金子），
+>   剩下的就顺着海岸线一直走。而不是现在这样翻转来翻转去。」
+
+所以这里是一个**显式的有限状态机**，而不是一堆互相抢方向的打分项：
+
+    GATHER   在家附近把核心物资补到上限
+      ↓ 达标（或超时，别卡死在开局）
+    APPROACH 朝最近的海直线走，走到目标离岸距离
+      ↓ 到位，此刻按当前朝向**定一次旋向**
+    COAST    保持固定离岸距离、锁定旋向、每段只做小幅修正，一直走
+      ↓ 累计走够一圈且回到起点
+    SETTLED  探路完成，交回 drive 去做建家/找猪王
+
+三条铁律（针对"翻转来翻转去"）：
+
+1. **旋向一世只定一次**。顺时针就一直顺时针，绝不因为某次采样噪声翻到
+   另一侧；翻一次就是把刚走过的路反着再走一遍。
+2. **相邻两段方向变化限幅**。海岸再曲折也不许一段拐 90°/180°，
+   只能一点一点顺着弯走。这同时消灭了"撞海后掉头"。
+3. **COAST 期间 fog/frontier 路线完全不参与决策**。真机抓到过：fog 每次
+   重规划都换一个前沿，59 段里把旋向翻了 14 次。迷雾位图留给自检报进度，
+   不再拿来指挥脚往哪迈。
+
+状态放在模块级单例里：drive.think 和 skills._heading 都要读它，而两者之间
+只通过 World 通信，没有共享的 Ctx 引用。内核热重启会重建（回到 GATHER），
+世界 boot 变了也会自动重置。
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+STATE_PATH = ROOT / "logs" / "mode.json"
+
+
+# ---------------------------------------------------------------- 参数
+
+# 用户给的"上限"。一组 = 20（和 agent/strategy.py 的 ITEM_VALUE 对齐：
+# 草/枝/石各两组 40，碎石/金子各一组 20）。改知识库时这里要同步。
+# 金子开局往往一块都没有，所以只作顺手目标，不阻塞形态切换。
+GATHER_GOALS = {
+    "cutgrass": 40,     # 两组草
+    "twigs": 40,        # 两组树枝
+    "rocks": 40,        # 两组石头
+    "flint": 20,        # 一组碎石
+    "goldnugget": 20,   # 一组金子（不阻塞）
+}
+CORE_GOALS = ("cutgrass", "twigs", "rocks", "flint")
+GATHER_MAX_TICKS = 160      # 采不到也别一辈子卡在开局
+
+# 目标离岸距离（世界格）。旧 mod 的射线最小档只有 8，测不出 5；
+# 细采样（2/4/6）部署并重启游戏后会自动切到 5。
+COAST_DIST_COARSE = 8
+COAST_DIST_FINE = 5
+COAST_TOL = 2               # 死区：±2 格内不做修正，避免贴着阈值抖
+COAST_K = 0.75              # 距离误差 → 朝海/朝内陆修正向量的强度
+MAX_TURN = math.radians(22)  # 相邻两段方向变化上限
+MAX_TURN_HARD = math.radians(38)  # 快撞海时允许的上限
+MIN_LAP = 420               # 走够这么远才允许判"绕完一圈"
+LAP_TOL = 42                # 回到起点的容差
+
+
+def _ang_diff(a: float, b: float) -> float:
+    return abs((a - b + math.pi) % (2 * math.pi) - math.pi)
+
+
+def _limit_turn(old: float | None, new: float, cap: float) -> float:
+    """把新方向拉到"离上一段不超过 cap"的范围里。"""
+    if old is None:
+        return new % (2 * math.pi)
+    d = (new - old + math.pi) % (2 * math.pi) - math.pi
+    d = max(-cap, min(cap, d))
+    return (old + d) % (2 * math.pi)
+
+
+class Mode:
+    """三段形态的共享状态 + 每段的运动学。"""
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.phase = "gather"
+        self.boot: int | None = None
+        self.ticks = 0
+        self.gather_ticks = 0
+        self.fine = False
+        # COAST 的锁存状态
+        self.side: int | None = None     # -1 海在右手 / +1 海在左手
+        self.start: tuple[float, float] | None = None
+        self.lap_dist = 0.0
+        self.laps = 0
+        self.heading: float | None = None
+        self.last_sea: float | None = None
+        self.last_dist: float | None = None
+        self.coast_legs = 0
+
+    # ------------------------------------------------------------ 形态推进
+    def update(self, w) -> None:
+        """每个决策周期由 drive.think 调用一次。"""
+        boot = getattr(w, "boot", None)
+        if boot is None:
+            boot = getattr(w, "raw", {}).get("boot")
+        if boot is not None and self.boot is not None and boot != self.boot:
+            self.reset()
+        if boot is not None:
+            self.boot = boot
+        self.ticks += 1
+
+        cn = w.coast_near
+        if cn is not None and cn[1] <= 6:
+            self.fine = True        # 细采样档位生效了，可以用 5 格目标
+        # 形态写盘：自检报告、我复盘、面板都能直接看到"现在在哪个形态、
+        # 锁了哪个旋向、走了多远"。内核和面板是两个进程，内存读不到。
+        if self.ticks % 5 == 0:
+            try:
+                STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+                STATE_PATH.write_text(json.dumps({
+                    "phase": self.phase, "side": self.side,
+                    "target": self.target_dist(),
+                    "dist": self.last_dist,
+                    "lap": round(self.lap_dist, 1), "laps": self.laps,
+                    "coast_legs": self.coast_legs,
+                    "fine": self.fine, "summary": self.summary(),
+                }, ensure_ascii=False), encoding="utf-8")
+            except OSError:
+                pass
+
+        if self.phase == "gather":
+            self.gather_ticks += 1
+            if self.stocked(w) or self.gather_ticks >= GATHER_MAX_TICKS:
+                self.phase = "approach"
+        elif self.phase == "approach":
+            if cn is not None and cn[1] <= self.target_dist() + COAST_TOL:
+                self._enter_coast(w, cn)
+        elif self.phase == "coast":
+            if (self.lap_dist > MIN_LAP and self.start is not None
+                    and math.hypot(w.pos[0] - self.start[0],
+                                   w.pos[1] - self.start[1]) < LAP_TOL):
+                self.laps += 1
+                self.phase = "settled"
+
+    def stocked(self, w) -> bool:
+        """核心物资是不是都到上限了。"""
+        try:
+            return all(w.count(p) >= GATHER_GOALS[p] for p in CORE_GOALS)
+        except Exception:  # noqa: BLE001
+            return False
+
+    def target_dist(self) -> int:
+        return COAST_DIST_FINE if self.fine else COAST_DIST_COARSE
+
+    def _enter_coast(self, w, cn: tuple[int, int]) -> None:
+        self.phase = "coast"
+        self.start = tuple(w.pos)
+        self.lap_dist = 0.0
+        self.coast_legs = 0
+        sea = math.radians(cn[0])
+        # ★ 旋向只在这里定一次：哪条切线更顺着"刚才朝海走过来"的方向，
+        #   就选哪边。之后 side 永不改变（除非换了一世）。
+        minus = (sea - math.pi / 2) % (2 * math.pi)
+        plus = (sea + math.pi / 2) % (2 * math.pi)
+        cur = self.heading if self.heading is not None else sea
+        self.side = -1 if _ang_diff(minus, cur) <= _ang_diff(plus, cur) else 1
+        self.heading = _coast_tangent(sea, self.side)
+        self.last_sea = sea
+        self.last_dist = float(cn[1])
+
+    # ------------------------------------------------------------ 每段运动
+    def step(self, w, leg: float) -> tuple[float, float] | None:
+        """返回这一段该走到哪。返回 None = 当前形态不接管方向。"""
+        if self.phase == "approach":
+            cn = w.coast_near
+            if cn is None:
+                return None
+            ang = math.radians(cn[0])
+            # 靠近海岸的过程中，"最近的海"可能在不同射线之间跳。也限幅，
+            # 否则 APPROACH 自己就能走出之字形，还没开始巡线就先翻两次。
+            ang = _limit_turn(self.heading, ang, math.radians(30))
+            self.heading = ang
+            return (w.pos[0] + math.cos(ang) * leg,
+                    w.pos[1] + math.sin(ang) * leg)
+        if self.phase != "coast":
+            return None
+        return self._coast_step(w, leg)
+
+    def _coast_step(self, w, leg: float) -> tuple[float, float]:
+        px, pz = w.pos
+        cn = w.coast_near
+        side = self.side if self.side is not None else -1
+        target = self.target_dist()
+
+        if cn is not None:
+            sea = math.radians(cn[0])
+            dist = float(cn[1])
+            self.last_sea, self.last_dist = sea, dist
+        else:
+            # 这一帧射线没扫到海（海湾拐角 / 短暂离岸太远）。
+            # 不许因此重选旋向，也不许掉头：沿上一次的海法线继续走，
+            # 并把修正项压到 0，保持切线方向不变。
+            sea = self.last_sea if self.last_sea is not None else (
+                self.heading - side * math.pi / 2)
+            dist = target
+
+        tangent = _coast_tangent(sea, side)
+        err = (dist - target) / max(1.0, float(target))
+        err = max(-1.5, min(1.5, err))
+        # 误差 >0：离岸太远 → 往海侧靠；<0：太近 → 往内陆退。
+        # 用向量合成而不是直接加减角度，拐弯自然连续。
+        vx = math.cos(tangent) + COAST_K * err * math.cos(sea)
+        vz = math.sin(tangent) + COAST_K * err * math.sin(sea)
+        ang = math.atan2(vz, vx) % (2 * math.pi)
+        cap = MAX_TURN_HARD if dist <= 3 else MAX_TURN
+        ang = _limit_turn(self.heading, ang, cap)
+
+        self.heading = ang
+        self.coast_legs += 1
+        self.lap_dist += leg
+        return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
+
+    # ------------------------------------------------------------ 报告
+    def summary(self) -> str:
+        name = {"gather": "收集资源", "approach": "走向海岸",
+                "coast": "沿海定距巡线", "settled": "探路完成"}.get(self.phase,
+                                                                self.phase)
+        if self.phase == "coast":
+            turn = "逆时针" if self.side == -1 else "顺时针"
+            return (f"{name} · 锁定{turn} · 目标离岸 {self.target_dist()} 格"
+                    f"（实测 {self.last_dist}）/ 已走 {self.lap_dist:.0f} 格"
+                    f" / 完成 {self.laps} 圈")
+        return name
+
+
+def _coast_tangent(sea_center: float, side: int) -> float:
+    """切线 = 海的法线 ±90°。side 一世不变。"""
+    return (sea_center + side * math.pi / 2) % (2 * math.pi)
+
+
+# drive 和 skills 共享同一个实例
+MODE = Mode()

@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 
 import knowledge
+import mode as _mode
 import recipes
 import strategy
 from fog import TILE_SIZE, Fog
@@ -1348,6 +1349,9 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
         w = ctx.refresh()
         if not w:
             return False, "读不到状态"
+        # 每段推进一次形态：贴近/远离海岸、绕回起点都要当场生效，
+        # 不能等下一轮 drive 才切。
+        _mode.MODE.update(w)
         # 迷雾图上已经没有未探边界了：这块大陆看光了。继续走旧切线就是
         # 沿着海岸空转烧时间，如实报完，让上层去干别的。
         #
@@ -1357,7 +1361,7 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
         # 角色僵死在那儿（真机上那是致命的）。
         # ★ 解冻后必须**继续走**（不是 return），否则解冻只是白清标记，
         # 下一段又立刻回到这里被同一个闸拦住，fog 永远回不来。
-        if ctx.fog_done:
+        if ctx.fog_done and _mode.MODE.phase not in ("approach", "coast"):
             if _fog_done_revive(ctx, w):
                 return (done > 0), ("这块大陆已经探完（迷雾图上没有边界了）"
                                     if done == 0 else "这一段走完，迷雾也见底了")
@@ -1389,11 +1393,37 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
         # `_legacy_heading()`，一行没删，作为兜底。
         tx = tz = None
         on_route = False
+        # ★★★★ 形态机（最高优先级）：COAST / APPROACH 期间，方向只由
+        # 「锁定旋向 + 保持固定离岸距离」决定，fog 航点一律不许接管。
+        # 用户 23:20 的原话："跟海岸线保持五步距离，朝一个方向一直走到底，
+        # 而不是现在这样翻转来翻转去。" 真机抓到 59 段里 fog 重规划把旋向
+        # 翻了 14 次——那正是这里必须短路掉的东西。
+        # 迷雾位图仍然刷新、仍然进自检报告，只是不再指挥脚往哪迈。
+        _mstep = (_mode.MODE.step(w, leg_dist)
+                  if _mode.MODE.phase in ("approach", "coast") else None)
+        if _mstep is not None:
+            tx, tz = _mstep
+            # 旧三套方向状态 + fog 航点全部清干净，别在下一段抢方向。
+            ctx.route = None
+            ctx.route_i = 0
+            ctx.fog_done = False
+            ctx.expedition = None
+            ctx.expedition_legs = 0
+            ctx.scan_dir = None
+            ctx.scan_legs = 0
+            ctx.scan_shift = None
+            ctx.scan_shift_remain = 0.0
+            ctx.coast_walk = None
+            ctx.coast_start = None
+            ctx.coast_dist = 0.0
+            ctx.sea_seen = True
+            if _mode.MODE.heading is not None:
+                ctx.last_heading = _mode.MODE.heading
         # ★ 冷却倒计时必须在 `_route_ready()` **之前**推进：冷却期里
         # `_route_ready()` 会短路返回 False，`_route_step()` 根本进不去，
         # 计数就会永远停住，fog 再也回不来（角色永远走旧逻辑）。
         _route_tick(ctx)
-        if _route_ready(ctx):
+        if tx is None and _route_ready(ctx):
             step = _route_step(ctx, w, ctx.fog, leg_dist)
             if step is not None:
                 tx, tz = step
@@ -1495,7 +1525,8 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
         # 不会造成折返；也避免"发现浆果/缺草"把正在走的路线打断。
         hungry = w.hunger < 0.5
         marching = (ctx.route is not None or ctx.expedition is not None
-                    or ctx.coast_walk is not None)
+                    or ctx.coast_walk is not None
+                    or _mode.MODE.phase in ("approach", "coast"))
         _harvest_passing(ctx, limit=1, heading=heading)
         _pickup_nearby(ctx, limit=1 if marching else None,
                        food=hungry, heading=heading)

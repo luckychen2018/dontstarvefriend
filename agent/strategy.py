@@ -122,12 +122,14 @@ def sanity_food() -> list[str]:
 # 数值与理由见 knowledge/strategy/items.md。
 ITEM_VALUE: dict[str, dict] = {
     # tier 5：稀有 / 科技命门，见就捡
-    "goldnugget":     {"tier": 5, "target": 8,  "uses": "一本1、晶体管2（二本共4金）"},
+    # 用户 23:20 定的出门储备口径："一组碎石、一组金子"，一组=20。
+    # 原来写 8 会让 GATHER 形态永远差一口气、卡到超时才肯出门。
+    "goldnugget":     {"tier": 5, "target": 20, "uses": "一本1、晶体管2（二本共4金）"},
     "gears":          {"tier": 5, "target": 4,  "uses": "冰箱、雪球发射器"},
     "livinglog":      {"tier": 5, "target": 4,  "uses": "魔法物品"},
     "nightmarefuel":  {"tier": 5, "target": 8,  "uses": "暗影装备"},
     # tier 4：工具/装备关键料 + 优质食物
-    "flint":          {"tier": 4, "target": 8,  "uses": "斧头1、镐子2，科技链第一道门"},
+    "flint":          {"tier": 4, "target": 20, "uses": "斧头1、镐子2，科技链第一道门"},
     "charcoal":       {"tier": 4, "target": 12, "uses": "锅2、火坑、药膏"},
     "silk":           {"tier": 4, "target": 8,  "uses": "帐篷、钓竿、高礼帽"},
     "spider_gland":   {"tier": 4, "target": 4,  "uses": "回血药膏"},

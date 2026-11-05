@@ -365,9 +365,16 @@ def build() -> dict:
     except Exception as exc:  # noqa: BLE001
         foginfo["reason"] = str(exc)
 
+    # 形态机状态（内核写 logs/mode.json；两个进程，内存读不到）
+    try:
+        modeinfo = json.loads((ROOT / "logs" / "mode.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        modeinfo = {"phase": "?", "summary": "形态状态未落盘"}
+
     report = {
         "stamp": stamp,
         "fog": foginfo,
+        "mode": modeinfo,
         "screenshot": str(LATEST_PNG) if ok else None,
         "screenshot_error": None if ok else shot,
         "world": {
@@ -502,6 +509,7 @@ def render_md(r: dict) -> str:
     mv, it, mem = r["movement"], r["intent"], r["world_memory"]
     cir = r.get("circuit") or {}
     fog = r.get("fog") or {}
+    md = r.get("mode") or {}
     hp = r["player"]
     d = r.get("discipline") or {}
     c = d.get("recent_cmds") or {}
@@ -522,6 +530,10 @@ def render_md(r: dict) -> str:
         f"- 现在能造：{it['can_build'] or '（无）'}",
         "",
         "## 意图对照",
+        f"- 当前形态：**{md.get('summary')}**"
+        f"（旋向 {('逆时针' if md.get('side') == -1 else '顺时针') if md.get('side') else '未定'}，"
+        f"目标离岸 {md.get('target')} 格 / 实测 {md.get('dist')}，"
+        f"已走 {md.get('lap')} 格）",
         (f"- 迷雾进度：**{fog.get('pct')}%** 陆地已探"
          f"（{fog.get('land_seen')} 已探 / {fog.get('land_left')} 未探），"
          f"还剩 {fog.get('frontier')} 处边界可走"
