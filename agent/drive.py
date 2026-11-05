@@ -164,8 +164,14 @@ class Drive:
         if best.skill in desires.GOALS and best.skill not in self.done:
             self.focus = best.skill
             self.focus_ticks = 0
-        return self._guard(Plan(best.skill, dict(best.args), best.why,
-                                self.p.line(best.skill, "")))
+        # 台词只在"有意义"的节点说，日常采集/探索/砍挖保持安静。
+        # 用户反馈：小人每条决策都冒一句，像跑马灯刷屏。这些是高频、
+        # 无信息量的动作，闭嘴干活；危险/造东西/推科技/建家才开口。
+        # （Ctx.say 里还有 25 秒节流兜底，双保险。）
+        _quiet = {"gather", "chop", "mine", "pickup", "collect", "explore",
+                  "cook", "hunt", "cook_and_eat"}
+        _say = "" if best.skill in _quiet else self.p.line(best.skill, "")
+        return self._guard(Plan(best.skill, dict(best.args), best.why, _say))
 
     def _options(self, w: World) -> list[Option]:
         out: list[Option] = []
@@ -190,6 +196,16 @@ class Drive:
             out.append(Option("ensure_light", {}, 1.00, 0.1,
                               f"夜里没光（手 {w.equipped or '空'}，包 {w.count('torch')} 火把，"
                               f"草 {w.count('cutgrass')} 枝 {w.count('twigs')}）"))
+        elif w.is_night and w.equipped == "torch" \
+                and w.hand_fuel is not None and w.hand_fuel < 0.30:
+            # 夜里举着火把、但燃料快烧尽：dark=False（因为 _lit 只认"有火或
+            # 举火把"，不管燃料剩多少），ensure_light 的"没光"分支不触发；
+            # 而 explore 的 hand_fuel<0.30 守卫又拒绝续走——两头都卡，角色
+            # 只能原地空转，等火把烧尽、黑暗扣血（第 31 次死亡 L002 D5 hound
+            # 就是夜里空转、天亮带着 2% 血被猎犬补刀）。在火把烧尽**之前**
+            # 就续光/换火把/生火，别等彻底黑。
+            out.append(Option("ensure_light", {}, 0.92, 0.10,
+                              f"夜里火把快烧尽（燃料 {w.hand_fuel:.0%}），先续光"))
 
         # ---- 威胁：打得过就打，打不过就跑 ----
         if threat is not None:
@@ -227,10 +243,21 @@ class Drive:
             if w.nearest_huntable(8.0) is not None:
                 out.append(Option("hunt", {}, 0.55 + 0.35 * hd, 0.35,
                                   f"饱食 {w.hunger:.0%}，猎物就在跟前，打来吃"))
-            if w.food_total >= 2:
+            # 只把"能安全吃下"的食物算作可吃的库存。food_total 把红蘑菇、
+            # 怪物肉、生肉这些"掉血/掉理智"的有害食物也数进去了，于是角色
+            # 以为"有吃的"、反复 cook_and_eat，实际 eat 被 Lua 层拒绝（allow_harm
+            # 只在 hunger<0.25 才放行），形成"假装有粮、越吃越空转"的死循环
+            # （第 30 次死亡 L001 D3：饱食 29% 但背包里只有有害食物，cook_and_eat
+            # 20+ 次全"没有不掉血的吃的"，夜里黑暗+饥饿扣到 0）。安全食物库存
+            # 用 strategy.is_safe_food 判，别把毒粮当救命粮。
+            safe_food = sum(q for n, q in (w.counts or {}).items()
+                            if any(fw in n for fw in FOOD_WORDS)
+                            and n not in ("petals",)
+                            and strategy.is_safe_food(n))
+            if safe_food >= 2:
                 out.append(Option("cook_and_eat", {"keep": 1}, 0.55 + 0.45 * hd, 0.15,
                                   f"饱食 {w.hunger:.0%}，先吃"))
-            elif w.food_total >= 1 and w.hunger < 0.55:
+            elif safe_food >= 1 and w.hunger < 0.55:
                 # 只剩一份也吃：留着最后一口然后饿死，是真实发生过的死法
                 out.append(Option("cook_and_eat", {"keep": 0}, 0.70 + 0.30 * hd, 0.15,
                                   f"饱食 {w.hunger:.0%}，最后一份也吃"))
@@ -630,6 +657,13 @@ class Drive:
                 if o.skill == "gather":
                     prod = (o.args or {}).get("product")
                     if prod not in heal_food:
+                        # 草、枝是生火/造火把的保命材料，低血时**不能**降权——
+                        # 夜里没光 = 必死，比低血更致命。第 33 次死亡（D3 dusk
+                        # hp33%）就是低血避险把"采草"压死，草归零、夜里生不了火，
+                        # 黑暗扣血到 0。采草采枝是"保光"，和"吃回血食物"一样是
+                        # 救命动作，豁免降权。
+                        if prod in ("cutgrass", "twigs"):
+                            continue
                         o.cost += 0.8 + 1.0 * pd
             # 背包里若有能回血的食物，血越低越要先吃——策略知识库里蓝蘑菇
             # （生吃 +20 血）、熟肉（+3 血）都记了，这里直接查，不硬编码。

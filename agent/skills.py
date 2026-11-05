@@ -33,6 +33,12 @@ WORLDMAP_STATE = ROOT / "logs" / "worldmap_state.json"
 # 太长会扫到海（转沿海绕，横移失效）；太短则频繁折返、覆盖慢。
 SCAN_LEN = 6
 
+# 台词最小间隔（秒）。用户反馈：小人每条决策都冒一句台词，像跑马灯刷屏，
+# 但台词本身没问题，是"频率"有问题。台词该在状态变化时（造出东西/逃跑/
+# 生火/濒死）才说，不是每个动作都说。这里做兜底节流：不管哪条路径调 say，
+# 25 秒内最多一句，日常采集/探索自然安静下来。
+SAY_MIN_INTERVAL = 25.0
+
 
 def skill(fn):
     SKILLS[fn.__name__] = fn
@@ -104,6 +110,7 @@ class Ctx:
         self.stats = {"acts": 0, "ok": 0, "fail": 0}
         self._last_flee = 0.0
         self._last_eat = 0.0
+        self._last_say = 0.0
         # 可注入的休眠。真机是 time.sleep，离线模拟时换成空函数，
         # 否则跑一天游戏要等一天真实时间。
         self._sleep = time.sleep
@@ -127,9 +134,15 @@ class Ctx:
 
     # ---------- 表达 ----------
 
-    def say(self, text: str) -> None:
+    def say(self, text: str, force: bool = False) -> None:
         if not text:
             return
+        now = time.monotonic()
+        # 节流：日常动作别一句接一句地刷。force=True 留给真正关键的时刻
+        # （开局、濒死）突破间隔，其余一律 25 秒内最多一句。
+        if not force and now - self._last_say < SAY_MIN_INTERVAL:
+            return
+        self._last_say = now
         self.utterances.append(text)
         print(f"  「{text}」", flush=True)
         w = self.world
