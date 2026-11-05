@@ -299,6 +299,10 @@ def build() -> dict:
             "backpack_locked": bool(backpack_rec.get("locked")),
             "researchlab_need": lab_need,
             "dropped_nearby": dropped[:8],
+            # 物品用途知识有没有真正落地：花瓣攒到 12 就该造花环回理智
+            "petals": int(counts.get("petals", 0)),
+            "has_flowerhat": (p.get("equipped") == "flowerhat"
+                              or counts.get("flowerhat", 0) > 0),
         },
         "movement": mv,
         "world_memory": mem,
@@ -336,6 +340,13 @@ def hints(r: dict) -> list[str]:
     if missed:
         h.append(f"路上还有没捡的关键材料/食物：{missed}；检查 explore 的"
                  "顺手捡（_pickup_nearby 距离与前方扇区过滤）是否生效。")
+    petals, hat = it.get("petals", 0), it.get("has_flowerhat", False)
+    if not hat and 0 < petals < 12:
+        h.append(f"花瓣 {petals}/12：正在攒花环（戴上持续回理智），"
+                 "别当垃圾丢；够了就该造 flowerhat。")
+    if not hat and petals >= 12:
+        h.append("花瓣已够 12 片却还没花环：检查 strategy.flowerhat_ready 与"
+                 " drive 的通用造花环 Option 是否触发。")
     if hp.get("hp") is not None and float(hp["hp"]) <= 0:
         h.append("hp=0：已死亡，内核应写死亡信封并走重试开新局。")
     age = r["health"].get("log_age_min")
@@ -378,6 +389,10 @@ def render_md(r: dict) -> str:
         + ("  ← 不是忘了造，是一本没立起来" if it.get("backpack_locked") else ""),
         f"- 一本 researchlab 还缺：{it.get('researchlab_need') or '（材料齐或不在清单）'}",
         f"- 当前视野可捡掉落物：{it.get('dropped_nearby') or '无'}",
+        f"- 花环进度：花瓣 {it.get('petals')}/12，"
+        f"已戴花环：{'是' if it.get('has_flowerhat') else '否'}"
+        + ("  ← 该造了" if (it.get("petals", 0) >= 12
+                          and not it.get("has_flowerhat")) else ""),
         "",
         "## 移动质量（当前这一世，最近 200 个坐标）",
         f"- 总路程 {mv['distance']} 格 / 净位移 {mv['net']} 格"

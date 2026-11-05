@@ -8,8 +8,12 @@
 drive.py/skills.py 的注释和 if 里，既查不到、也改不动、更没法让 brain
 自己积累。抽成结构化数据 + 查询接口，知识才"活"起来。
 
-当前覆盖：食物。后续按路线图扩：战斗（kiting 打法）、资源（稀有度）、
-科技（建筑链）、季节（保暖/雨季）。
+当前覆盖：食物、物品价值/稀有度/用途（捡拾与清背包的唯一依据）。
+后续按路线图扩：战斗（kiting 打法）、科技（建筑链）、季节（保暖/雨季）。
+
+详见 knowledge/strategy/items.md。用户定的原则：基础料囤到两组(40)或背包
+快满就不捡，没达到就多捡；食物按饥饿加权；花瓣攒到 12 造花环回理智；
+**捡多少不是常数**，随稀有度、库存缺口、背包余量变。
 """
 from __future__ import annotations
 
@@ -46,7 +50,8 @@ FOODS: dict[str, dict] = {
                           "note": "怪物肉，有毒"},
     "monstermeat_cooked": {"health": -3, "hunger": 25, "sanity": -15, "note": "熟怪物肉，仍掉理智"},
     "seeds":            {"health": 0, "hunger": 4.6875, "sanity": 0, "note": "种子，应急粮"},
-    "petals":           {"health": 0, "hunger": 0, "sanity": -5, "note": "花瓣，掉理智，别当饭吃（health 记 0：它不是回血食物，health_food 不该返回它）"},
+    "petals":           {"health": 0, "hunger": 0, "sanity": -5,
+                          "note": "花瓣生吃掉理智、别当饭吃；真正用途是攒 12 片造 flowerhat 花环，戴上持续回理智（见 ITEM_VALUE/CRAFT_FROM）"},
     # 沙漠生态主食：仙人掌肉（DLC prefab cactus 采下，edible +8血 +5理智 VEGGIE）。
     # 是低血/饥饿时的优质食物，缺它时低血决策查 health_food() 找不到任何回血食，
     # 只能空转 cook_and_eat"背包里没有吃的"（L003 第1死、本轮 D3 活体死循环）。
@@ -89,6 +94,144 @@ def cook_to(name: str) -> str | None:
 def sanity_food() -> list[str]:
     """能回理智的食物（烤熟优先），供"理智低"决策用。"""
     return [n for n, e in FOODS.items() if e.get("sanity", 0) > 0]
+
+
+# ---------------------------------------------------------------- 物品价值
+# name -> {tier(0~5 稀有/有用程度), target(目标库存，一组=20), uses(用途)}
+# 这是"路上捡不捡 / 清背包丢不丢"的**唯一数据源**，别在 skills.py 里另写一份。
+# 数值与理由见 knowledge/strategy/items.md。
+ITEM_VALUE: dict[str, dict] = {
+    # tier 5：稀有 / 科技命门，见就捡
+    "goldnugget":     {"tier": 5, "target": 8,  "uses": "一本1、晶体管2（二本共4金）"},
+    "gears":          {"tier": 5, "target": 4,  "uses": "冰箱、雪球发射器"},
+    "livinglog":      {"tier": 5, "target": 4,  "uses": "魔法物品"},
+    "nightmarefuel":  {"tier": 5, "target": 8,  "uses": "暗影装备"},
+    # tier 4：工具/装备关键料 + 优质食物
+    "flint":          {"tier": 4, "target": 8,  "uses": "斧头1、镐子2，科技链第一道门"},
+    "charcoal":       {"tier": 4, "target": 12, "uses": "锅2、火坑、药膏"},
+    "silk":           {"tier": 4, "target": 8,  "uses": "帐篷、钓竿、高礼帽"},
+    "spider_gland":   {"tier": 4, "target": 4,  "uses": "回血药膏"},
+    "berries":        {"tier": 4, "target": 8,  "uses": "食物", "food": True},
+    "carrot":         {"tier": 4, "target": 8,  "uses": "食物", "food": True},
+    "cactus_meat":    {"tier": 4, "target": 8,  "uses": "沙漠食物 +8血+5智", "food": True},
+    "cactus_flower":  {"tier": 4, "target": 8,  "uses": "沙漠食物", "food": True},
+    "meat":           {"tier": 4, "target": 6,  "uses": "烤熟吃", "food": True},
+    "morsel":         {"tier": 4, "target": 6,  "uses": "烤熟吃", "food": True},
+    # tier 3：基础建材 / 有明确配方的消耗品
+    "log":            {"tier": 3, "target": 40, "uses": "营火2、一本4、木板"},
+    "rocks":          {"tier": 3, "target": 40, "uses": "火坑12、一本4、石砖"},
+    "nitre":          {"tier": 3, "target": 20, "uses": "火药、肥料"},
+    "petals":         {"tier": 3, "target": 12, "uses": "12片造 flowerhat 花环，戴上持续回理智",
+                       "sanity_item": True},
+    "green_cap":      {"tier": 3, "target": 6,  "uses": "烤熟 +15理智", "food": True},
+    "blue_cap":       {"tier": 3, "target": 6,  "uses": "生吃 +20血", "food": True},
+    "seeds":          {"tier": 3, "target": 6,  "uses": "应急粮、种田", "food": True},
+    # tier 2：量大易得
+    "cutgrass":       {"tier": 2, "target": 40, "uses": "火把2、营火3、绳子、背包4、草帽12"},
+    "twigs":          {"tier": 2, "target": 40, "uses": "工具、火把2、背包4、陷阱2"},
+    "pinecone":       {"tier": 2, "target": 2,  "uses": "种树，留2个够"},
+    "houndstooth":    {"tier": 2, "target": 6,  "uses": "陷阱、吹箭"},
+    "butterflywings": {"tier": 2, "target": 4,  "uses": "种花、食物"},
+    "cutreeds":       {"tier": 2, "target": 12, "uses": "纸、鸟笼"},
+    # tier 1：有害 / 几乎无用
+    "red_cap":        {"tier": 1, "target": 0,  "uses": "生吃 -20血，别捡来吃"},
+    "monster_meat":   {"tier": 1, "target": 0,  "uses": "有毒"},
+    # tier 0：垃圾，永不捡
+    "poop":           {"tier": 0, "target": 0,  "uses": "垃圾"},
+    "guano":          {"tier": 0, "target": 0,  "uses": "垃圾"},
+    "rot":            {"tier": 0, "target": 0,  "uses": "垃圾"},
+    "spoiled_food":   {"tier": 0, "target": 0,  "uses": "垃圾"},
+    "ash":            {"tier": 0, "target": 0,  "uses": "垃圾"},
+}
+
+# 攒够就能造的东西（用途知识，不只是数值）
+CRAFT_FROM: dict[str, str] = {
+    "petals": "flowerhat",     # 12 片 → 花环，持续回理智
+    "cutgrass": "strawhat",    # 12 根 → 草帽
+    "twigs": "trap",           # 2 枝 + 6 草 → 陷阱
+}
+
+# 清背包时绝不丢：科技命门、工具、能立刻换安全的消耗品
+PROTECT: set[str] = {
+    "log", "rocks", "flint", "goldnugget", "cutgrass", "twigs", "charcoal",
+    "nitre", "gears", "silk", "spider_gland", "livinglog", "nightmarefuel",
+    "axe", "pickaxe", "torch", "hammer", "backpack", "flowerhat",
+    "green_cap", "blue_cap", "cactus_meat",
+}
+
+
+def item_info(name: str) -> dict | None:
+    return ITEM_VALUE.get(name)
+
+
+def stock_target(name: str) -> int:
+    """这东西该囤到多少（0 = 不值得捡）。"""
+    e = ITEM_VALUE.get(name)
+    return int(e["target"]) if e else 0
+
+
+def craft_from(name: str) -> str | None:
+    """攒够这个材料能造什么（用途知识）。"""
+    return CRAFT_FROM.get(name)
+
+
+def flowerhat_ready(counts: dict, equipped: str | None) -> bool:
+    """花瓣够 12 且还没戴花环 —— 该造了。"""
+    return (int(counts.get("petals", 0)) >= 12
+            and int(counts.get("flowerhat", 0)) == 0
+            and equipped != "flowerhat")
+
+
+def pickup_score(name: str, counts: dict, free_slots: int,
+                 hungry: float = 0.0, low_sanity: float = 0.0) -> float:
+    """该不该顺手捡这一件：分数越高越该捡，负数=别捡。
+
+    hungry / low_sanity 都是 0~1 的「缺口程度」（1 = 最急）。
+    用户要求：基础料囤到两组或背包快满就不捡、没达到就多捡；
+    食物随饥饿加权；花瓣随理智缺口加权；捡多少不能写死。
+    """
+    if free_slots <= 0:
+        return -1.0
+    e = ITEM_VALUE.get(name)
+    if e is None:
+        return 5.0            # 未知物品：中性偏低，别完全忽略
+    tier = int(e["tier"])
+    target = int(e["target"])
+    if tier <= 0 or target <= 0:
+        return -1.0
+    have = int(counts.get(name, 0))
+    if have >= target:
+        return -1.0          # 够了，不捡（用户：两组 / 满了就不捡）
+    shortage = 1.0 - have / max(target, 1)
+    score = tier * 10.0 + shortage * 10.0
+    if e.get("food"):
+        score += hungry * 16.0
+    if e.get("sanity_item"):
+        score += low_sanity * 14.0
+    # 背包只剩 ≤2 格时只留给高价值物品
+    if free_slots <= 2 and tier < 4:
+        score -= 22.0
+    return score
+
+
+def is_junk(name: str, counts: dict, has_flowerhat: bool = False) -> bool:
+    """清背包时能不能丢。旧版把攒花环中的花瓣当垃圾丢，是花环 0 次的元凶。"""
+    if name in PROTECT:
+        return False
+    if name == "petals":
+        # 攒到 12 造花环之前绝不丢；已有花环才可能算多余
+        return has_flowerhat and int(counts.get("petals", 0)) > 0
+    e = ITEM_VALUE.get(name)
+    if e is None:
+        return False
+    if int(e["tier"]) <= 0:
+        return True
+    have = int(counts.get(name, 0))
+    if name == "pinecone":
+        return have > 2
+    if name == "torch":
+        return have > 1       # 火把不堆叠，留一把照明
+    return have > int(e["target"])
 
 
 def health_food() -> list[str]:

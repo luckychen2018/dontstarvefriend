@@ -387,15 +387,12 @@ class Drive:
                     out.append(Option("eat_sanity", {"kind": f}, sanity_gain + 0.10, 0.10,
                                       f"理智 {w.sanity:.0%}，吃 {f}（回理智）"))
                     break
-            # 造花环（flowerhat = 12 花瓣）戴上持续回理智。采花本身不回理智——
-            # 攒了一背包花瓣却不造花环，就是"采花死循环"（真机卡了 20+ 次
-            # gather petals 已够/超时，理智还是 37%）。花瓣够 12 就造花环戴上。
-            if w.count("petals") >= 12 and w.count("flowerhat") == 0 \
-                    and w.equipped != "flowerhat":
-                out.append(Option("craft", {"name": "flowerhat"}, sanity_gain + 0.15, 0.20,
-                                  f"理智 {w.sanity:.0%}，造花环戴上回理智（花瓣 {w.count('petals')}）"))
-            out.append(Option("gather", {"product": "petals", "target": 6},
-                              sanity_gain, 0.35, f"理智 {w.sanity:.0%}，采花稳住"))
+            # 造花环已移到通用段（凑够 12 片就造，**不等理智低**）。
+            # 采花目标必须 ≥12：旧版 target=6 永远凑不到花环配方，
+            # 加上清背包又把 <12 的花瓣当垃圾丢，于是真机花环 0 次。
+            out.append(Option("gather", {"product": "petals", "target": 12},
+                              sanity_gain, 0.35,
+                              f"理智 {w.sanity:.0%}，采花攒够 12 片造花环"))
             # 附近有绿蘑菇就挖：烤熟吃回 15 理智，是比花瓣更值的好东西
             if any(str(e.get("product")) == "green_cap" for e in w.entities):
                 out.append(Option("gather", {"product": "green_cap", "target": 3},
@@ -667,6 +664,16 @@ class Drive:
         # 烤食纯赚（饱食 +33%、还回理智），火已经在烧，不烤就是浪费这堆火。
         if w.fire() and any("cooked" not in x for x in w.bag_food()):
             out.append(Option("cook", {}, 0.30, 0.10, "火在烧，把生食烤了"))
+
+        # ---- 物品用途：攒够材料就该把它变成装备 ----
+        # 知识在 strategy.CRAFT_FROM / ITEM_VALUE，不在这里硬编码"花环干嘛用"。
+        # 花环 = 12 花瓣，戴上**持续回理智**；攒够就造，不看当前理智高低
+        # （用户："花我会造一个花环，能提升 sanity 回复"）。
+        # 旧版只在理智低时才造，而理智低时采花 target=6 永远凑不到 12，
+        # 清背包又把 <12 的花瓣丢掉——三处打架，台账里花环 0 次。
+        if strategy.flowerhat_ready(w.counts, w.equipped):
+            out.append(Option("craft", {"name": "flowerhat"}, 0.78, 0.18,
+                              f"花瓣 {w.count('petals')}/12，造花环戴上持续回理智"))
 
         # ---- 能力储备：斧头。它不是状态，是"以后能做的事"的门票 ----
         if (w.count("axe") == 0 and w.equipped != "axe"

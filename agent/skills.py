@@ -19,6 +19,7 @@ from pathlib import Path
 
 import knowledge
 import recipes
+import strategy
 from world import World, dist
 from worldmap import REVEAL, WorldMap
 
@@ -807,8 +808,9 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
         heading = math.atan2(tz - pz, tx - px)
         hungry = w.hunger < 0.5
         _harvest_passing(ctx, limit=2, heading=heading)
-        _pickup_nearby(ctx, limit=4 if hungry else 3,
-                       food=hungry, heading=heading)
+        # limit=None：捡多少交给策略知识层按稀有度/缺口/背包余量算，
+        # 不再写死"只捡四个"（用户明确反对这个常数）。
+        _pickup_nearby(ctx, limit=None, food=hungry, heading=heading)
     w = ctx.refresh()
     if done == 0:
         return False, f"一段也没走通（{reason or '未知'}）"
@@ -886,7 +888,7 @@ def _harvest_passing(ctx: Ctx, limit: int = 1, within: float = 4.0,
     return got
 
 
-def _pickup_nearby(ctx: Ctx, limit: int = 3, food: bool = True,
+def _pickup_nearby(ctx: Ctx, limit: int | None = 3, food: bool = True,
                    heading: float | None = None) -> None:
     """路过顺手采/捡。真人不会空手走过一丛浆果。
 
@@ -926,28 +928,36 @@ def _pickup_nearby(ctx: Ctx, limit: int = 3, food: bool = True,
     # 旧版不饿时只有 6 格 + limit=2，走 2569 格一路的材料/食物全漏在
     # 6 格外——用户亲眼看到的"路上能捡的没捡很多"就是这里。
     max_dist = 22 if food else (16 if heading is not None else 6)
-    # 排序：食物掉落物 > 工具原料（燧石/石头/金块/原木）> 其他杂料，距离次之。
-    # 燧石是斧头/镐子的原料、石头是火坑的原料，缺了科技和建家链就断，
-    # 不能排在杂料后面。
-    dropped = w.dropped()
-    _important = {"flint", "rocks", "goldnugget", "nitre", "log", "charcoal"}
-    dropped.sort(key=lambda e: (
-        0 if e.get("food") else (1 if e.get("prefab") in _important else 2),
-        float(e.get("dist") or 99),
-    ))
-    picked = 0
-    for e in dropped:
-        if picked >= limit:
-            break
+    # 排序不再靠硬编码的"重要原料集合"，而是查策略知识层：
+    # 稀有度(tier) × 库存缺口 + 饥饿/理智加权 - 背包压力。
+    # 用户原话：「草、木头、石头收集两组或背包快满就不捡，没达到就多捡；
+    # 食物要捡；花攒着造花环」，以及「只会捡四个太死板」。
+    counts = w.counts or {}
+    free = max(0, w.bag_slots - len(w.inventory))
+    hungry = 1.0 - float(w.hunger or 0.0)      # 0~1 缺口，1=快饿死
+    low_sanity = 1.0 - float(w.sanity or 1.0)
+    scored: list[tuple[float, float, str]] = []
+    for e in w.dropped():
         if float(e.get("dist") or 99) > max_dist:
             continue
         if not _ahead(w, e, heading):
             continue
         name = str(e.get("prefab"))
-        if name in ("poop", "guano", "rot", "spoiled_food", "ash"):
+        score = strategy.pickup_score(name, counts, free, hungry, low_sanity)
+        if score < 0:            # 垃圾 / 已囤够 / 背包满了
             continue
-        if w.count(name) >= 20:   # 那一堆已经满了，捡不进来
-            continue
+        scored.append((score, float(e.get("dist") or 99), name))
+    scored.sort(key=lambda t: (-t[0], t[1]))
+
+    # 捡多少**随背包余量变**，不是写死的 3 或 4：留 1 格给食物，
+    # 上限 6 件；调用方给了 limit 时只作为上限（技能内部仍可保守）。
+    budget = max(0, min(free - 1, 6))
+    if limit is not None:
+        budget = min(budget, limit)
+    picked = 0
+    for score, d, name in scored:
+        if picked >= budget or score < 8.0:
+            break
         if ctx.act("pickup", kind=name, radius=int(max_dist), wait=1.2)[0]:
             picked += 1
 
@@ -1032,19 +1042,10 @@ def _pickup_kind(ctx: Ctx, kind: str, max_dist: float = 12.0, budget: int = 10) 
 # petals 6 / 毒蘑菇这类占位物，还在一路砍树找矿）。
 # 这些"顺手捡的东西"单件都不亏，但堆起来会把科技链的命门材料挤掉。
 
-# 绝不丢：科技/工具的命门材料，以及能立刻换成光和安全的消耗品
-_KEEP_ALWAYS = {
-    "log", "rocks", "flint", "goldnugget", "cutgrass", "twigs",
-    "axe", "pickaxe", "torch", "hammer", "backpack",
-}
-# 可以丢的"占位物"，按"越靠前越该丢"排。petals/pinecone/红蘑菇都是
-# 顺手捡的边角料，凑不成任何有用的配方（花环要 12 片、种树只要 2 个）。
-# torch 也在里面：火把**不堆叠**，一把占一格，囤 3 把等于白吃 3 格背包
-# （真机第 2 世包 15/15 里就有 torch×3）。但要留一把照明，见下面的特殊判断。
-_DROPPABLE = (
-    "petals", "pinecone", "red_cap", "rot", "spoiled_food",
-    "monster_meat", "seeds", "carrot_seeds", "torch",
-)
+# 清背包的判断全部收归策略知识层 strategy.is_junk() / ITEM_VALUE，
+# 这里不再另写一份"能丢/不能丢"的硬编码清单。
+# 教训：旧版把 petals(<12) 当垃圾丢，而花环要 12 片——花瓣永远攒不够，
+# 真机花环 0 次。知识必须只有一份，而且要写清"这东西拿来干嘛"。
 
 
 @skill
@@ -1067,29 +1068,27 @@ def unequip(ctx: Ctx) -> tuple[bool, str]:
 
 @skill
 def drop_junk(ctx: Ctx, keep_petals: int = 12) -> tuple[bool, str]:
-    """背包满了就清一格垃圾出来。
+    """背包满了就清一格垃圾出来（判断全查策略知识层）。
 
-    只在"满了"的时候动手，平时不碰背包——多捡两片花瓣不是错，被挤掉
-    一格石头才是错。丢一整堆（mod 的 drop 丢整 stack），够腾出若干格。
+    只在"满了"的时候动手。丢一整堆（mod 的 drop 丢整 stack）。
+    keep_petals 保留只为兼容旧调用；花瓣是否有用由 strategy.is_junk
+    统一判断——攒着造花环时**绝不丢**。
     """
     w = ctx.refresh()
     if not w:
         return False, "读不到状态"
     if not w.is_full:
         return True, "背包还有空位，不用清"
-    for name in _DROPPABLE:
-        if name in _KEEP_ALWAYS:
+    counts = w.counts or {}
+    has_hat = (w.equipped == "flowerhat" or counts.get("flowerhat", 0) > 0)
+    # 越没用（tier 越低）越先丢
+    names = sorted(counts,
+                   key=lambda n: (strategy.item_info(n) or {}).get("tier", 3))
+    for name in names:
+        n = int(counts.get(name, 0))
+        if n <= 0 or not strategy.is_junk(name, counts, has_hat):
             continue
-        n = w.count(name)
-        if n <= 0:
-            continue
-        # 花瓣凑够能造花环（回理智），没凑够就是纯占位
-        if name == "petals" and n >= keep_petals:
-            continue
-        # 火把留一把照明就够（手里那根不算在 count 里，所以丢背包里的多出来的）
-        if name == "torch" and n <= 1:
-            continue
-        ok, detail = ctx.act("drop", name=name, wait=1.0)
+        ok, _ = ctx.act("drop", name=name, wait=1.0)
         if ok:
             ctx.memory.event("drop", f"背包满，丢了 {name}×{n}", w.day)
             return True, f"背包满，丢了 {name}×{n}"
