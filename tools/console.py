@@ -44,7 +44,10 @@ PLAY_CFG = ROOT / "config" / "play.json"
 # 面板是 pythonw 启动的（没有控制台）。从这里 spawn 任何命令行程序，
 # 系统都会给它新建一个控制台窗口——于是屏幕上每隔两秒黑框一闪。
 # 所有子进程调用都必须带这个标志。
-_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+# CREATE_NO_WINDOW 硬编码成标准值，不依赖 getattr：老 Python/异常环境下
+# getattr 会退回 0，那 taskkill/tasklist 就会弹出 cmd 黑窗——用户看到的
+# "点暂停后疯狂闪 cmd 窗口"就可能从这里来。
+_NO_WINDOW = 0x08000000
 
 
 def pid_alive(pid: int) -> bool:
@@ -128,6 +131,8 @@ class Console:
         self._ext_check_at = 0.0
         self._ext_alive = False
         self._ext_pid: int | None = None
+        # 冷启动自动载入的当前档位（0 = 关）
+        self._autoload_slot = self._read_autoload()
 
         self.root = tk.Tk()
         self.root.title("AI 饥荒操作台")
@@ -234,11 +239,25 @@ class Console:
         self._restarting = True
         threading.Thread(target=self._restart_kernel_bg, daemon=True).start()
 
+    def _cleanup_pid_files(self, pid: int) -> None:
+        """清掉某个内核 pid 的登记文件。Windows 上 terminate/kill 都是强杀、
+        内核的 finally 不会执行，pid 文件就残留下来。累积几十个死 pid 文件后，
+        下次点「停止」_kill_kernels 遍历它们，把被 Windows 重用了 pid 的无关进程
+        误杀——那才是"停止按了没反应 / 误杀"的真凶。所以强杀后必须手动清。"""
+        for p in (ROOT / "logs" / "kernel.pid",
+                  ROOT / "logs" / "kernels" / f"{pid}.pid"):
+            try:
+                if p.exists() and p.read_text(encoding="utf-8").strip() == str(pid):
+                    p.unlink()
+            except OSError:
+                pass
+
     def _restart_kernel_bg(self) -> None:
         """后台：杀旧进程（可能阻塞），杀完回主线程 spawn + 记日志。"""
         try:
             was = (self.proc is not None and self.proc.poll() is None)
             if was:
+                old_pid = self.proc.pid
                 try:
                     self.proc.terminate()
                     self.proc.wait(timeout=5)
@@ -247,6 +266,8 @@ class Console:
                         self.proc.kill()
                     except Exception:  # noqa: BLE001
                         pass
+                # 强杀后手动清 pid 登记，别让死文件累积到下次误杀无关进程。
+                self._cleanup_pid_files(old_pid)
             else:
                 ext = self._external_kernel()
                 if ext is not None:
@@ -254,6 +275,7 @@ class Console:
                                    capture_output=True, text=True,
                                    encoding="utf-8", errors="replace",
                                    creationflags=_NO_WINDOW)
+                    self._cleanup_pid_files(ext)
             self.proc = None
         finally:
             self._restarting = False
@@ -405,6 +427,19 @@ class Console:
         tk.Button(gamerow, text="重载采样", command=self.resample, fg=DIM, bg=PANEL,
                   activebackground=EDGE, bd=0, font=FONT_SMALL,
                   cursor="hand2").pack(side="left", padx=(5, 0), ipady=4)
+
+        # ---- 加载存档 ----
+        # 全自动闭环的补位：游戏冷启动停在主菜单时，点这个直接进指定存档。
+        loadrow = tk.Frame(outer, bg=BG)
+        loadrow.pack(fill="x", pady=(4, 0))
+        tk.Button(loadrow, text="加载存档1", command=lambda: self.load_game(1),
+                  fg=FG, bg=PANEL, activebackground=EDGE, activeforeground=FG,
+                  bd=0, font=FONT, cursor="hand2").pack(side="left", fill="x", expand=True, ipady=4)
+        self.btn_autoload = tk.Button(loadrow, text=self._autoload_label(),
+                                      command=self._toggle_autoload, fg=DIM,
+                                      bg=PANEL, activebackground=EDGE, activeforeground=FG,
+                                      bd=0, font=FONT_SMALL, cursor="hand2")
+        self.btn_autoload.pack(side="left", padx=(5, 0), ipady=4)
 
         # ---- 死后行为 ----
         # 死亡后：勾上则 5 秒后先看角色有没有复活（复活石/肉块雕像），
@@ -703,6 +738,46 @@ class Console:
             return
         self.log("已请求 Steam 启动。通常 30~90 秒（Steam 要先查一次着色器清单）", "info")
         self.log("等它进世界之后，再点「开始 AI」", "info")
+
+    def load_game(self, slot: int = 1) -> None:
+        """加载指定存档槽进世界（不删档）。全自动闭环的"冷启动补位"：
+        游戏起来停在主菜单时，用这条命令直接进第一个存档，不用人点。"""
+        slot = int(slot) if slot is not None else 1
+        if not self._game_running():
+            self.log("游戏没在跑，先点「启动游戏」", "err")
+            return
+        # 停在主菜单时 state.json 可能还没写，直接发指令（mod 冷启动也会轮询 cmd）
+        self.send("loadgame", slot=slot)
+        self.log(f"已请求加载存档 slot {slot}，等世界生成……", "info")
+
+    def _read_autoload(self) -> int:
+        try:
+            raw = (Path(GAME_MOD_DIR) / "autoload.txt").read_text(encoding="utf-8").strip()
+            m = re.search(r"\d+", raw)
+            return int(m.group()) if m else 0
+        except (OSError, ValueError):
+            return 0
+
+    def _autoload_label(self) -> str:
+        return f"自动载入:slot{self._autoload_slot}" if self._autoload_slot else "自动载入:关"
+
+    def _toggle_autoload(self) -> None:
+        """切换冷启动自动载入：关 ↔ 自动加载 slot 1。"""
+        self._autoload_slot = 0 if self._autoload_slot else 1
+        self.set_autoload(self._autoload_slot)
+        self.btn_autoload.config(text=self._autoload_label(),
+                                 fg=OK if self._autoload_slot else DIM)
+
+    def set_autoload(self, slot: int = 0) -> None:
+        """写 autoload.txt：冷启动自动加载哪个存档（0/off = 关）。"""
+        try:
+            path = Path(GAME_MOD_DIR) / "autoload.txt"
+            val = "off" if not slot else str(int(slot))
+            path.write_text(val, encoding="utf-8")
+            state = "关（冷启动停在主菜单）" if not slot else f"开（冷启动自动加载 slot {slot}）"
+            self.log(f"冷启动自动载入已设为 —— {state}", "ok")
+        except OSError as e:
+            self.log(f"写 autoload.txt 失败：{e}", "err")
 
     def close_game(self) -> None:
         """关掉游戏。就一件事，不做别的。"""
