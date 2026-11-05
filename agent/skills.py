@@ -29,9 +29,34 @@ SKILLS: dict[str, object] = {}
 ROOT = Path(__file__).resolve().parent.parent
 WORLDMAP_STATE = ROOT / "logs" / "worldmap_state.json"
 
-# 往返扫描的单列长度（段数）：扫满这么多段（×leg≈14 格 ≈ 84 格）就折返横移。
-# 太长会扫到海（转沿海绕，横移失效）；太短则频繁折返、覆盖慢。
-SCAN_LEN = 6
+# 往返扫描的单列长度（段数）：扫满这么多段（×leg≈14 格）就折返横移。
+# 6 段≈84 格时折返太频繁，一到 84 格就横移换列，"往前走"这件事老是打断，
+# 半天走不出一个 biome（真机第 2 世走了 300+ 格还在森林里，一块石头都没见）。
+# 10 段≈140 格：走得更远才折返，更容易一头撞到海岸线（撞到就自动转
+# 沿海绕圈——那才是"沿地图边缘画大圈"）。撞海不会丢：goto 失败会记 blocked
+# 并切 coastal，折返逻辑自动让位。
+SCAN_LEN = 10
+
+# 放置型建筑：造完**不进背包**，而是在附近生成一个场景实体。
+# 此前 craft 只把 campfire/firepit 当建筑（判"火点着了没"），其余全用
+# `count(name) > 0` 判定——而一本、二本、锅、冰箱、箱子、农田永远是
+# count==0，于是每造一次就被判"没造出来"，drive 再来一次，材料反复烧，
+# tech_rank 永远起不来。这就是"死磕一本"死死卡住的底层原因。
+#
+# 注意配方名 ≠ prefab 名：科技机器的配方叫 researchlab，场景里那个实体
+# 叫 sciencemachine；二本的配方叫 researchlab2，实体叫 alchemymachine。
+PLACEABLE = {
+    "campfire": "campfire",
+    "firepit": "firepit",
+    "researchlab": "sciencemachine",
+    "researchlab2": "alchemymachine",
+    "cookpot": "cookpot",
+    "icebox": "icebox",
+    "treasurechest": "treasurechest",
+    "tent": "tent",
+    "pighouse": "pighouse",
+    "birdcage": "birdcage",
+}
 
 # 台词最小间隔（秒）。用户反馈：小人每条决策都冒一句台词，像跑马灯刷屏，
 # 但台词本身没问题，是"频率"有问题。台词该在状态变化时（造出东西/逃跑/
@@ -100,6 +125,12 @@ class Ctx:
         # 触发折返不够：单一大陆上角色扫到头是海（撞墙转沿海绕），内陆
         # "前方已探"很少发生，扫满一定长度主动折返才能铺开成"面"。
         self.scan_legs = 0
+        # 见过海岸线没有。没见过的时候探索不该折返——割草机式来回扫是把
+        # 时间花在"已经探过的草原"上，而石头/金子都在别的 biome 里。
+        # 真机第 2 世：走了 300+ 格、砍了 7 个木头，视野里一块石头都没有，
+        # 因为一直在一片森林里横着扫。必须先"走出去"到海岸，再沿海绕圈
+        # 遍历所有 biome（那才是用户要的"沿地图边缘画大圈"）。
+        self.sea_seen = False
         # 世界地图记忆：哪片区域有什么资源、哪些采空了。这是
         # "缺石头去矿区、缺树枝去树林"的基础——没有它，AI 只会走到哪采到哪。
         self.map = WorldMap()
@@ -542,9 +573,13 @@ def _heading(ctx: Ctx, w: World, leg: float) -> tuple[float, float]:
             ctx.last_heading = ctx.scan_shift
             return (px + math.cos(ctx.scan_shift) * step,
                     pz + math.sin(ctx.scan_shift) * step)
-        # 扫描阶段：前方还有空白、且这一列没扫满，就继续扫
+        # 扫描阶段：前方还有空白、且这一列没扫满，就继续扫。
+        # ★ 没见过海时**不折返**（上限放到无穷）：内陆割草机来回扫只会
+        # 反复走已经探过的草原，永远走不到别的 biome。一路走出去，撞到海
+        # 自然切沿海绕（撞墙会记 blocked → coastal → 绕圈遍历所有生态）。
+        scan_limit = SCAN_LEN if ctx.sea_seen else 10 ** 9
         ctx.scan_legs += 1
-        if ctx.map.freshness(px, pz, ctx.scan_dir) > 0.1 and ctx.scan_legs < SCAN_LEN:
+        if ctx.map.freshness(px, pz, ctx.scan_dir) > 0.1 and ctx.scan_legs < scan_limit:
             ctx.last_heading = ctx.scan_dir
             return (px + math.cos(ctx.scan_dir) * leg,
                     pz + math.sin(ctx.scan_dir) * leg)
@@ -678,19 +713,21 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
         # 撞上去再折返，切线方向也不会被"撞树误判成海"带偏。
         sea_center = _sea_center(w.sea_dirs)
         if sea_center is not None:
+            ctx.sea_seen = True
             # 贴海岸了 → 沿海切线绕一整圈
             if ctx.coast_start is None:
                 ctx.coast_start = w.pos
                 ctx.coast_dist = 0.0
             ctx.coast_walk = sea_center - math.pi / 2
         else:
-            # 不贴海岸、但 60 格内有海 → 主动朝海走，先找到海岸线。
+            # 不贴海岸、但远处有海 → 主动朝海走，先找到海岸线。
             # 这是"沿海画大圈"缺的那一环：以前只有 8 格近采样，站内陆时
             # sea 恒为空、coast_walk 永不设置，沿海绕永远不启动——不是做不了，
             # 是眼睛太近视看不见海在哪。现在远采样补上，朝海走、贴岸、绕圈
             # 串成一条完整的链。
             far_center = _sea_center(w.sea_far)
             if far_center is not None:
+                ctx.sea_seen = True
                 ctx.coast_walk = far_center
         tx, tz = _heading(ctx, w, leg_dist)
         ok, detail = ctx.goto(tx, tz, timeout=12.0)
@@ -1132,6 +1169,12 @@ def ensure(ctx: Ctx, name: str, count: int = 1) -> tuple[bool, str]:
         return False, f"知识库里没有 {name} 的配方"
 
     ctx._ensure_depth = depth + 1
+    # 放置型建筑造完不进背包，只能靠"附近多出一个同名实体"来确认。
+    # 注意配方名≠prefab名：researchlab → sciencemachine。
+    prefab = PLACEABLE.get(name)
+    have_before = 0
+    if prefab:
+        have_before = sum(1 for e in w.entities if e.get("prefab") == prefab)
     try:
         if rec.rank >= 1:
             ok, detail = _ensure_tech(ctx, rec.rank)
@@ -1158,9 +1201,15 @@ def ensure(ctx: Ctx, name: str, count: int = 1) -> tuple[bool, str]:
     w2 = ctx.refresh()
     if w2 is not None and w2.count(name) >= count:
         return True, f"{name} 到手（{w2.count(name)}）"
-    # 结构类造完是"放在地上"的，本来就不进背包
-    if name in ("researchlab", "researchlab2", "firepit", "treasurechest", "cookpot"):
-        return True, f"{name} 已放置"
+    # 放置型：以前这里对 researchlab/researchlab2/firepit/cookpot 无条件
+    # 返回"已放置"——**造失败也报成功**。tech_up 于是以为成了，drive 却
+    # 看不到机器、tech_rank 起不来，下一轮再 tech_up，材料白烧。
+    # 现在只认"附近真的多出一个实体"，诚实报失败。
+    if prefab and w2 is not None:
+        have_now = sum(1 for e in w2.entities if e.get("prefab") == prefab)
+        if have_now > have_before:
+            return True, f"{name} 已放置"
+        return False, f"{name} 没造出来（附近没有新的 {prefab}）"
     return False, f"{name} 造了但没进包"
 
 
@@ -1234,24 +1283,30 @@ def craft(ctx: Ctx, name: str = "axe", count: int = 1) -> tuple[bool, str]:
     if not ok:
         return False, detail
 
-    # 建筑不进背包：营火/火坑是"放在地上"的，count() 永远读不到。
-    # 判定要换成"火点着了没"，否则每次生火都被判成失败，然后再来一次。
-    # 建筑必须多等一会儿：MakeRecipe 只是"排进建造动作"，火点着要几秒
-    # （含着色/放置/点燃），2.4 秒常常不够——判失败→drive 又造一个，
-    # 真机上一夜连造 4 个营火烧掉 8 个木头就是这个原因。
-    building = name in ("campfire", "firepit")
+    # 建筑不进背包：营火/火坑/科技机器/锅/箱子都是"放在地上"的，count() 永远
+    # 读不到。判定要换成"附近多出一个同名实体没"。建筑必须多等一会儿：
+    # MakeRecipe 只是"排进建造动作"，放置要几秒，2.4 秒常常不够——判失败→
+    # drive 又造一个，真机一夜连造 4~6 个营火烧掉 8+ 木头就是这个原因。
+    prefab = PLACEABLE.get(name)
+    building = prefab is not None
+    have_before = 0
+    if building:
+        have_before = sum(1 for e in w.entities if e.get("prefab") == prefab)
     for _ in range(20 if building else 8):
         ctx._sleep(0.3)
         w2 = ctx.refresh(force=True)
         if not w2:
             continue
-        # 造出来有两条去向：
+        # 造出来有三条去向：
         #   1. 进背包 → count(name) > 0
         #   2. 可装备物品（torch/axe/pickaxe）被引擎**自动装备到手上**
         #      （builder 造完的默认行为）→ count=0 但 equipped == name。
-        # 只认 count 会把第 2 种判成"没造出来"，于是 torch 造一把、判失败、
-        # 再造一把——黄昏疯狂刷火把就是这个 bug。
-        made = (building and w2.fire()) or (w2.count(name) > 0 or w2.equipped == name)
+        #   3. 放置型建筑 → 附近**多出**一个 prefab 实体（是"多出"而不是
+        #      "存在"：旁边本来就有一台旧科技机器时，不能当成这次造成功）。
+        # 只认 count 会把第 2、3 种判成"没造出来"，于是一本造一次判失败一次。
+        have_now = sum(1 for e in w2.entities if e.get("prefab") == prefab) if building else 0
+        made = ((building and (have_now > have_before or w2.fire()))
+                or w2.count(name) > 0 or w2.equipped == name)
         if made:
             # 工具造出来就立刻拿手上：不装备的话，下一步"砍树"前置条件
             # 还是不满足，会再绕一圈回来。

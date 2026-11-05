@@ -377,9 +377,13 @@ class Drive:
         torch_have = w.count("torch") + (1 if w.equipped == "torch" else 0)
         if not w.is_night and not w.fire():
             dusk = w.is_dusk
-            # 草、枝"多多益善"：火把、绳子、木甲、陷阱、建筑全从这两样取料，
-            # 20（1 组）太容易见底，提到 40（2 组）——用户明确要"多多益善"。
-            budget_grass, budget_twigs = 40, 40
+            # 草、枝底仓：1 组（20）就够周转了。
+            # 之前提到 40（2 组）是"多多益善"时代定的，代价是 D0 整天在
+            # 26→28→32 反复"采草超时"，把探索和科技的时间全吃掉了。
+            # 真机 D0 结束时草 32 枝 16 —— 火把只要 2+2，营火 3+2，
+            # 20 已经能撑好几夜，多出来的只是压格子（背包总共 15 格）。
+            # 用户现在的指令是"死磕全图探索 + 死磕一本"，底仓让位。
+            budget_grass, budget_twigs = 20, 20
             grass = w.count("cutgrass")
             twigs = w.count("twigs")
             # 黄昏倒计时：天要黑了，此刻唯一重要的事是"今晚有光"。

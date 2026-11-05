@@ -478,6 +478,22 @@ local function sample_sea(px, pz, radius)
 end
 
 
+-- 远采样（海在哪）：由近到远分层扫，哪一层先看到海就用哪一层。
+-- 单一半径不够用：真机第 2 世走了 300+ 格，sea_far 一直是空——
+-- 因为 60 格这个圆环上恰好没有一个点是海，而海其实在 80 格外。
+-- 分层扫描既保住了近处的精度（先扫 24 格），又保住了远处的覆盖（到 160 格）。
+-- 这是"沿海画大圈"的第一步：先得知道海在哪一边，才谈得上朝那边走。
+local function sample_sea_any(px, pz)
+    for _, r in ipairs({ 24.0, 48.0, 96.0, 160.0 }) do
+        local s = safe(function() return sample_sea(px, pz, r) end, nil)
+        if s ~= nil and #s > 0 then
+            return s
+        end
+    end
+    return {}
+end
+
+
 -- 核心配方清单：AI 关心的"可造物"，不是游戏全部配方（那有几百个，每 2 秒
 -- 全查一遍没必要）。每次采样对这些调 CanBuild，把"能造 / 未解锁 / 缺什么料"
 -- 写进 state.json，让上层第一次能**真实知道"现在能造什么"**——而不是靠
@@ -698,7 +714,7 @@ local function sample_state()
     -- 的代码永远不触发，于是"沿海画大圈"一直没跑起来——不是做不了，是
     -- 眼睛太近视，看不见海在哪。补一档远采样，先把海岸线方向告诉上层。
     local sea = sample_sea(px, pz, 8.0)
-    local sea_far = sample_sea(px, pz, 60.0)
+    local sea_far = sample_sea_any(px, pz)
     table.insert(parts, string.format(
         '"ground":{"sea":[%s],"sea_far":[%s]},',
         (sea ~= nil and #sea > 0) and table.concat(sea, ",") or "",
