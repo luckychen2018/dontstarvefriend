@@ -1561,6 +1561,13 @@ def _trace_leg(w: World, target: tuple[float, float], ok: bool,
             "route_len": len(ctx.route) if ctx.route is not None else None,
             "sweep": (None if ctx.sweep_bearing is None
                       else round(math.degrees(ctx.sweep_bearing) % 360, 1)),
+            # ★ 走的是哪条分支 + 该段的海距目标（2026-11-06 23:5x 用户：
+            #   「掉完头直走，你也得修正方向啊，不能真的走向内陆去了」）。
+            #   没有这个字段，就只能靠 cn 猜"是切线漂移还是回岸失败"——
+            #   实测证明猜错了两轮（加大 corr 完全无效，因为被 cap 夹住）。
+            #   落盘 branch 后才能把"离岸发散"归因到具体分支。
+            "branch": getattr(_mode.MODE, "_branch", None),
+            "phase": getattr(_mode.MODE, "phase", None),
         }
         with f.open("a", encoding="utf-8") as fh:
             fh.write(_json.dumps(rec, ensure_ascii=False) + "\n")

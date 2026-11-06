@@ -853,11 +853,35 @@ class Mode:
             # 会打出振荡），且**死区 = 目标±4**而不是带边——corr 若等出带
             # 才启动，切线漂移和修正力在带边打平，平衡点悬在 17~20（离线
             # 超带 100+ 段）；从 target+4 就开始收，平衡点落在 ~14。
+            #
+            # ★★ 用户 2026-11-06 23:5x：「U型掉头也没什么，主要是掉完头
+            #   直走，你也得修正方向啊，不能真的走向内陆去了」。
+            #
+            #   真机归因（新加的 trace.branch 字段，25 段实测）：
+            #   7 处 U 型掉头里 **tangent 分支 5 处**、goal 2 处，
+            #   且 tangent 那几处掉头后离岸不收敛：
+            #     段3  24→24→24→24→24→32（发散）
+            #     段14 24→16→24→16→2→24（振荡）
+            #     段16 24→16→2→24→24→24（振荡）
+            #
+            #   ★ 之前走过一条弯路：以为是 `corr`（修正角）不够大，
+            #     加大它之后连同 git stash 对比指标**一字不差** —— 因为
+            #     corr 算多大，都会被下一行 `_limit_turn(..., cap)` 夹到
+            #     MAX_TURN_WIDE(40°)。真正卡住回岸的是 cap，不是 corr。
+            #
+            #   所以只改 cap：**离岸越远，允许每段转得越多**。
+            #   带内仍是 MAX_TURN(22°) 防抖；出带后按超出量放大到 2 倍
+            #   （最多 80°），让方向真的能被拉回海岸。
             d_c = self._dist_s if self._dist_s is not None else dist
             if d_c > target + 4.0:
-                err = min(2.0, (d_c - target - 4.0) / max(1.0, target))
+                over = d_c - target - 4.0
+                err = min(2.0, over / max(1.0, target))
                 corr = min(COAST_SEA_MAX, math.atan(COAST_SEA_K * err))
-                cap = MAX_TURN_WIDE if dist > band_hi else MAX_TURN
+                if dist > band_hi:
+                    _k = min(1.0, over / (2.0 * target))
+                    cap = MAX_TURN_WIDE * (1.0 + _k)
+                else:
+                    cap = MAX_TURN
             else:
                 corr = 0.0
                 cap = MAX_TURN
