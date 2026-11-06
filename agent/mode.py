@@ -337,7 +337,12 @@ class Mode:
                 self._enter_coast(w, cn)
         elif self.phase == "coast":
             if self.start is None:
-                self.start = tuple(w.pos)   # 恢复/手工重启形态后重新记起点
+                # 恢复/手工重启形态后重新记起点。★ lap_dist 必须一起清零：
+                # 它是"闭合门槛"的累计量，若继承旧值（>420 已达标），人
+                # 绕个半岛回到新起点就被误判"绕完一圈"（真机 08:30：
+                # 实际大陆海岸线还没绕到 1/4）。
+                self.start = tuple(w.pos)
+                self.lap_dist = 0.0
             if (self.lap_dist > MIN_LAP
                     and abs(self.sweep) >= MIN_SWEEP
                     and self.start is not None
