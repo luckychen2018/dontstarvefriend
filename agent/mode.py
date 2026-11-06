@@ -558,9 +558,20 @@ class Mode:
             cap = MAX_TURN_WIDE
         elif dist > 40.0:
             # 已经完全脱线（真机出现过 104 格）：这时候讲"顺着切线"没有
-            # 意义，人根本不在海岸边。直接朝海法线回岸，回到带宽内再
-            # 恢复巡线。这跟之前"在近处对着海直冲到 2 格"是两回事。
-            ang = _limit_turn(self.heading, sea, MAX_TURN_WIDE)
+            # 意义，人根本不在海岸边。★ 折线可用时直接朝**折线上最近的
+            # 岸点**走——真机 08:17 在大海湾里贴着 48 格绕了 16 段弧线才
+            # 收回来，因为海法线有低通滞后；最近岸点才是真最短回岸路径。
+            # 折线不可用才退回海法线。这跟"在近处对着海直冲到 2 格"是
+            # 两回事——那时 dist<4 有 shore_legs 锁定退让接管。
+            back = None
+            if len(self.coast_pts) >= 3:
+                bpt = min(self.coast_pts,
+                          key=lambda q: (q[0] - px) ** 2 + (q[1] - pz) ** 2)
+                if math.hypot(bpt[0] - px, bpt[1] - pz) < 70.0:
+                    back = bpt
+            raw_ang = (math.atan2(back[1] - pz, back[0] - px) % (2 * math.pi)
+                       if back is not None else sea)
+            ang = _limit_turn(self.heading, raw_ang, MAX_TURN_WIDE)
             ang = _avoid_water(ang, sea, sea_dirs, self.heading)
             if self.heading is not None:
                 self.sweep += (ang - self.heading + math.pi) % (2 * math.pi) - math.pi
