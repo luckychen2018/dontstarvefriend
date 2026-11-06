@@ -601,6 +601,23 @@ class Mode:
                 return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
             # 折线还没攒起来（刚起步/热重启后重建）：退回旧方案——
             # 切线 + 距离带修正。
+            if dist > COAST_BAND_HI and not sea_dirs:
+                # ★ 8 格内没有海 = 人不在岸线附近（真机 08:24：离岸 16~24
+                # 恒定 14+ 段，切线+42° 修正让人**背着海平行走**，把饥饿
+                # 全烧在路上）。此时"顺切线慢慢靠"没有意义，直接朝最近
+                # 海方向走——那是回岸最短路；dist 进带内后 pursuit 接管。
+                ang = math.radians(float(cn[0])) % (2 * math.pi)
+                cap = MAX_TURN_WIDE
+                ang = _limit_turn(self.heading, ang, cap)
+                ang = _avoid_water(ang, sea, sea_dirs, self.heading)
+                if (self.heading is not None
+                        and abs(dist - self.target_dist()) <= COAST_TOL * 4):
+                    self.sweep += ((ang - self.heading + math.pi)
+                                   % (2 * math.pi) - math.pi)
+                self.heading = ang
+                self.coast_legs += 1
+                self.lap_dist += leg
+                return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
             if dist > COAST_BAND_HI:
                 err = min(2.0, (dist - band_hi) / max(1.0, target))
                 corr = min(COAST_SEA_MAX, math.atan(COAST_SEA_K * err))
@@ -640,7 +657,10 @@ class Mode:
             d = math.hypot(x - lx, z - lz)
             if d < 0.8:
                 return          # 同一份 state 快照，别堆重复点
-            if d > 12.0:
+            # 阈值随离岸距离放宽：人离岸 24 格时相邻岸点间距天然 ~20，
+            # 固定 12 会把折线饿死（真机 08:24：折线 <3 点、pursuit 失效、
+            # 人背着海平行走了 14+ 段）。
+            if d > max(12.0, dist * 0.8):
                 return          # 跳点：快照漂移或射线噪声，岸点不会瞬移
         if len(pts) >= 4:
             best_i, best_d = 0, 1e18
