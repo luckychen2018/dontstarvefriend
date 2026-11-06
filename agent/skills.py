@@ -1785,7 +1785,24 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
                     or ctx.coast_walk is not None
                     or _mode.MODE.phase in ("approach", "coast"))
         _harvest_passing(ctx, limit=1, heading=heading)
-        _pickup_nearby(ctx, limit=1 if marching else None,
+        # ★ 行军顺手捡的配额（用户 2026-11-06 23:47「路上的燧石、金矿，
+        #   你要捡一下，这些都是建家必备的好东西」）：
+        #   旧版行军时写死 limit=1 —— 一段 8 格路上同时躺着燧石+金块+石头，
+        #   只能捡 1 件，其余走两步就再也够不着（不会回头）。改成分档：
+        #   - 前方 16 格内有**建家命门**（flint/goldnugget）时放宽到 3 件：
+        #     这两样是斧/镐/一本/二本的硬门槛，值得多弯一次腰；
+        #   - 其余情况仍 1 件，避免被"顺路"拽着走碎步。
+        #   判据仍受 _ahead(±34°) 约束，所以不会折返。
+        _vital = ("flint", "goldnugget")
+        _vital_near = any(
+            str(e.get("prefab")) in _vital and float(e.get("dist") or 99) <= 16.0
+            for e in w.dropped()
+        )
+        if marching:
+            pickup_limit = 3 if _vital_near else 1
+        else:
+            pickup_limit = None
+        _pickup_nearby(ctx, limit=pickup_limit,
                        food=hungry, heading=heading)
     w = ctx.refresh()
     if done == 0:
