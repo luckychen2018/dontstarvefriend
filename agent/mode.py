@@ -222,6 +222,11 @@ class Mode:
         # GATHER 空转计数：连续这么久背包总量没涨就提前出门找岸。
         self.gather_idle = 0
         self.gather_inv: int | None = None
+        # ★ 海岸线折线（用户 08:03 定调）：把每次 coast_near 测量换算成
+        # 海岸上的一个估计点，按绕行顺序攒成折线。巡线时沿它的**等距线**
+        # 走（前方 look-ahead 点向内陆偏移 target），岸折目标跟着折、
+        # 岸凹目标跟着凹——离岸距离由构造保证，不再靠"切线+事后修正"。
+        self.coast_pts: list[tuple[float, float]] = []
 
     # ------------------------------------------------------------ 形态推进
     def update(self, w) -> None:
@@ -268,6 +273,10 @@ class Mode:
                         self.sweep = math.radians(float(d.get("sweep_deg") or 0))
                         self.start = (tuple(d["start"])
                                       if d.get("start") else None)
+                        # 海岸线折线跟着恢复：热重启位置没变，折线直接续用
+                        pts = d.get("coast_pts") or []
+                        self.coast_pts = [(float(p[0]), float(p[1]))
+                                          for p in pts][-160:]
                 except (OSError, ValueError, TypeError, KeyError):
                     pass
         self.ticks += 1
@@ -293,6 +302,8 @@ class Mode:
                     "gather_ticks": self.gather_ticks,
                     "heading": self.heading, "last_sea": self.last_sea,
                     "start": list(self.start) if self.start else None,
+                    "coast_pts": [[round(x, 1), round(z, 1)]
+                                  for x, z in self.coast_pts[-160:]],
                 }, ensure_ascii=False), encoding="utf-8")
             except OSError:
                 pass
@@ -412,9 +423,13 @@ class Mode:
         # 连续撞墙时临时把目标距离放大，让修正向量把人往内陆推；
         # 走通一段就归零，回到用户要的五步。
         target = self.target_dist() + min(9.0, self.blocked_legs * 1.8)
-        # 直线 14 格会切过海湾（岸是弯的，弦会落进水里）。缩到 8 格，
-        # 每段重测一次离岸距离，曲线才跟得住、也不容易飘进内陆。
-        leg = min(leg, 8.0)
+        # ★ 高频重采样（用户 08:03：取样取快一点）：8 格一段时海岸一凹
+        # 弦就切进内陆。缩到 4 格，每 4 格重测一次岸形重定方向，跟随
+        # 误差减半、每格转率翻倍。
+        leg = min(leg, 4.0)
+
+        if cn is not None:
+            self._record_coast(px, pz, math.radians(cn[0]), float(cn[1]))
 
         if cn is not None:
             sea = math.radians(cn[0])
@@ -534,7 +549,6 @@ class Mode:
             return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
 
         tangent = _coast_tangent(sea, side)
-        # ★ 距离带：带内只走切线，什么距离修正都不做——这才是"顺着走"。
         # 撞墙时 target 会被临时放大，带宽跟着整体往内陆挪。
         band_lo = max(3.0, COAST_BAND_LO + (target - 5.0))
         band_hi = COAST_BAND_HI + (target - 5.0)
@@ -545,7 +559,7 @@ class Mode:
         elif dist > 40.0:
             # 已经完全脱线（真机出现过 104 格）：这时候讲"顺着切线"没有
             # 意义，人根本不在海岸边。直接朝海法线回岸，回到带宽内再
-            # 恢复纯切线。这跟之前"在近处对着海直冲到 2 格"是两回事。
+            # 恢复巡线。这跟之前"在近处对着海直冲到 2 格"是两回事。
             ang = _limit_turn(self.heading, sea, MAX_TURN_WIDE)
             ang = _avoid_water(ang, sea, sea_dirs, self.heading)
             if self.heading is not None:
@@ -554,15 +568,35 @@ class Mode:
             self.coast_legs += 1
             self.lap_dist += leg
             return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
-        elif dist > COAST_BAND_HI:
-            # 离远了才往海靠，而且最多偏 42°，绝不直冲。
-            # 误差越小修正越弱（接近减速），不会一步冲过头。
-            err = min(2.0, (dist - band_hi) / max(1.0, target))
-            corr = min(COAST_SEA_MAX, math.atan(COAST_SEA_K * err))
-            cap = MAX_TURN_WIDE
         else:
-            corr = 0.0
-            cap = MAX_TURN
+            # ★★ 沿海岸线**等距线**走（用户 08:03 定调："海岸线折你也折，
+            # 它凹你也凹，距离严格保持一致"）。目标点 = 岸线折线上前方
+            # look-ahead 处的点向内陆偏移 target——岸的形状直接进目标，
+            # 不再是"切线+事后距离修正"（后者在岸凹时把弦切进内陆）。
+            goal = self._pursuit_target((px, pz), target)
+            if goal is not None:
+                gx, gz = goal
+                ang = math.atan2(gz - pz, gx - px) % (2 * math.pi)
+                cap = MAX_TURN if dist <= band_hi else MAX_TURN_WIDE
+                ang = _limit_turn(self.heading, ang, cap)
+                ang = _avoid_water(ang, sea, sea_dirs, self.heading)
+                if (self.heading is not None
+                        and abs(dist - self.target_dist()) <= COAST_TOL * 4):
+                    self.sweep += ((ang - self.heading + math.pi)
+                                   % (2 * math.pi) - math.pi)
+                self.heading = ang
+                self.coast_legs += 1
+                self.lap_dist += leg
+                return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
+            # 折线还没攒起来（刚起步/热重启后重建）：退回旧方案——
+            # 切线 + 距离带修正。
+            if dist > COAST_BAND_HI:
+                err = min(2.0, (dist - band_hi) / max(1.0, target))
+                corr = min(COAST_SEA_MAX, math.atan(COAST_SEA_K * err))
+                cap = MAX_TURN_WIDE
+            else:
+                corr = 0.0
+                cap = MAX_TURN
         # -side*corr：side=-1 时 corr>0 → 切线朝海侧转；corr<0 → 朝内陆。
         ang = (tangent - side * corr) % (2 * math.pi)
         ang = _limit_turn(self.heading, ang, cap)
@@ -578,6 +612,81 @@ class Mode:
         self.coast_legs += 1
         self.lap_dist += leg
         return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
+
+    # ------------------------------------------------------------ 海岸线折线
+    def _record_coast(self, px: float, pz: float,
+                      sea_dir: float, dist: float) -> None:
+        """把一次 coast_near 测量换算成海岸线上的估计点，攒成折线。
+
+        折线保持**沿绕行方向单向推进**：人倒退时新点会落回折线中段，
+        此时把那段之后的点删掉再追加——否则 look-ahead 会沿来路回找。
+        """
+        x = px + math.cos(sea_dir) * dist
+        z = pz + math.sin(sea_dir) * dist
+        pts = self.coast_pts
+        if pts:
+            lx, lz = pts[-1]
+            d = math.hypot(x - lx, z - lz)
+            if d < 0.8:
+                return          # 同一份 state 快照，别堆重复点
+            if d > 12.0:
+                return          # 跳点：快照漂移或射线噪声，岸点不会瞬移
+        if len(pts) >= 4:
+            best_i, best_d = 0, 1e18
+            for i, (qx, qz) in enumerate(pts):
+                dd = (qx - x) ** 2 + (qz - z) ** 2
+                if dd < best_d:
+                    best_d, best_i = dd, i
+            # 新点落在折线中段（不在末尾附近）= 在往回走
+            if best_i < len(pts) - 2 and best_d < 36.0:
+                del pts[best_i + 1:]
+        pts.append((x, z))
+        # 只留附近的岸线：太老的点对当前决策无用，还拖慢查找
+        while pts and math.hypot(pts[0][0] - px, pts[0][1] - pz) > 150.0:
+            pts.pop(0)
+        if len(pts) > 320:
+            del pts[:80]
+
+    def _pursuit_target(self, pos: tuple[float, float],
+                        target: float) -> tuple[float, float] | None:
+        """海岸线等距线上的追踪点：折线上前方 look-ahead 处的岸点，
+        向内陆法向偏移 target。折线不可信时返回 None（调用方退回切线）。"""
+        pts = self.coast_pts
+        if len(pts) < 3:
+            return None
+        px, pz = pos
+        best_i, best_d = 0, 1e18
+        for i, (qx, qz) in enumerate(pts):
+            dd = (qx - px) ** 2 + (qz - pz) ** 2
+            if dd < best_d:
+                best_d, best_i = dd, i
+        if best_d > 30.0 ** 2:
+            return None         # 人离折线太远，折线多半过期
+        # 沿折线向前累计弧长到 look-ahead（6 格 ≈ 1.5 段）。太近的目标
+        # 会让人贴着噪声点打转，太远又开始切弯——6 格是段长的 1.5 倍。
+        la = 6.0
+        acc = 0.0
+        j = best_i
+        while acc < la and j + 1 < len(pts):
+            acc += math.hypot(pts[j + 1][0] - pts[j][0],
+                              pts[j + 1][1] - pts[j][1])
+            j += 1
+        if acc < 0.5 or j == best_i:
+            return None
+        # 岸线局部切线：跨两个点取平均方向，抗单点量化噪声
+        k = j - 2 if j - 2 >= best_i else j - 1
+        seg = math.hypot(pts[j][0] - pts[k][0], pts[j][1] - pts[k][1])
+        if seg < 1e-6:
+            return None
+        tx = (pts[j][0] - pts[k][0]) / seg
+        tz = (pts[j][1] - pts[k][1]) / seg
+        side = self.side if self.side is not None else -1
+        # 内陆法向 = 切线旋转 side*90°（与 _coast_tangent 的号约定一致：
+        # side=-1 时切线=海法线-90°，内陆=切线再-90°=海法线-180° ✓）
+        th = side * math.pi / 2
+        nx = tx * math.cos(th) - tz * math.sin(th)
+        nz = tx * math.sin(th) + tz * math.cos(th)
+        return (pts[j][0] + nx * target, pts[j][1] + nz * target)
 
     # ------------------------------------------------------------ 报告
     def summary(self) -> str:
