@@ -1572,6 +1572,15 @@ local function do_gather(kind, radius)
     local target, dist = nearest(function(e)
         local pk = e.components.pickable
         if pk == nil or pk.canbepicked ~= true then return false end
+        -- ★ 必须同时判 caninteractwith（Pickable:Pick 的判据是两者都为真，
+        --   pickable.lua:295）。蘑菇在非 open_time 时段、被采秃正在长的
+        --   草丛，都是 canbepicked=true 但 caninteractwith=false ——
+        --   PICK 会排进队列、引擎拒绝、角色**站着不动**，Python 侧等
+        --   13 秒超时再发一次，永远循环。真机 23:15 铁证：人站在
+        --   1.77 格外的 grass(ready=False) 旁边 25 秒零移动。
+        --   entity_detail 的 ready 字段早就用对了这个判据，这里漏了，
+        --   两处不一致 → Python 知道"采不到"却仍发指令给一个选中它的 mod。
+        if pk.caninteractwith == false then return false end
         if want == nil or want == "" or want == "any" then return true end
         return pk.product == want or e.prefab == want
     end, radius)

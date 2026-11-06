@@ -262,6 +262,10 @@ class Mode:
         # 这么多段（每段 4 格）穿过半岛/小湾，再重新贴岸巡线。
         self.escape_legs = 0
         self.escape_dir: float | None = None
+        # ★ 诊断：上一段的目标点与来源（ahead / offset / rejected）。
+        #   落盘到 mode.json，用来回答"内缩算出的目标到底用没用上"。
+        self.last_goal: tuple[float, float] | None = None
+        self.last_goal_src: str | None = None
 
     # ------------------------------------------------------------ 形态推进
     def update(self, w) -> None:
@@ -360,6 +364,16 @@ class Mode:
                                   for x, z in self.coast_pts[-160:]],
                     "tour_bbox": self.tour_bbox,
                     "escape_legs": self.escape_legs,
+                    # ★ 诊断字段（2026-11-06 23:35，用户："能勾勒出来运行
+                    #   轨迹？我理解如果你能看到海岸线，你应该走的非常稳"）：
+                    #   把这一段的目标点/来源落盘，才能回答"内缩算出的目标
+                    #   到底用没用上"。图里看到轨迹在岸线外侧兜圈时，
+                    #   需要直接对照 goal 落在哪。
+                    "goal": ([round(self.last_goal[0], 1),
+                              round(self.last_goal[1], 1)]
+                             if getattr(self, "last_goal", None) else None),
+                    "goal_src": getattr(self, "last_goal_src", None),
+                    "branch": getattr(self, "_branch", None),
                 }, ensure_ascii=False), encoding="utf-8")
             except OSError:
                 pass
@@ -594,6 +608,7 @@ class Mode:
                 self.sweep = 0.0
                 self.coast_pts = []
                 self._escaping = False
+            self._branch = "escape"
             return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
         # 连续撞墙时临时把目标距离放大，让修正向量把人往内陆推；
         # 走通一段就归零，回到用户要的五步。
@@ -674,6 +689,7 @@ class Mode:
             self.coast_legs += 1
             self.lap_dist += leg
             self._escaping = True
+            self._branch = "cape"
             return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
 
         # ★ 贴到水皮（<=4 格）不是"稍微偏一点"能解决的：射线读数在
@@ -739,6 +755,7 @@ class Mode:
             self.coast_legs += 1
             self.lap_dist += leg
             self._escaping = True
+            self._branch = "escape2"
             return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
 
         tangent = _coast_tangent(sea, side)
@@ -778,6 +795,7 @@ class Mode:
             self.heading = ang
             self.coast_legs += 1
             self.lap_dist += leg
+            self._branch = "offline_back"
             return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
         else:
             # ★★ 沿海岸线**等距线**走（用户 08:03 定调："海岸线折你也折，
@@ -786,10 +804,22 @@ class Mode:
             # 不再是"切线+事后距离修正"（后者在岸凹时把弦切进内陆）。
             # ★ 12:24 用户定调"看清未来两三步"：mod 升级后有 sea_rays
             # （24 方向海距），前瞻目标优先——它拿的是**未来**的岸形；
-            # 折线 pursuit 只有走过的岸，作兜底。mod 未升级时行为不变。
+            # 折线 pursuit 只有走过的岸，作兜底。
+            #
+            # ★★★ 死代码修复（2026-11-06 23:20，用户：「之前说的多边形算法。
+            #   你好像完全没实现的样子。」）：`_pursuit_target` 是**多边形
+            #   内缩**（polygon inward offset）的实现，260+ 行、miter 求交 +
+            #   bevel 限幅 + 自交剪断，但它原来挂在 `self.target_dist() <= 8`
+            #   这个闸后面。COAST_DIST_FINE 被提到 12 之后，12<=8 恒假 ——
+            #   等距线算法在真机上一次都没跑过，全靠 _ahead_goal 的单点
+            #   射线前瞻。用户看到的"根本没实现"就是这条。
+            #   现在改为：只要 _ahead_goal 给不出目标就走内缩折线，
+            #   与 target 距离无关（target 只是偏移量，哪个档都该能偏移）。
             goal = self._ahead_goal(w, target)
-            if goal is None and self.target_dist() <= 8:
+            src = "ahead" if goal is not None else None
+            if goal is None:
                 goal = self._pursuit_target((px, pz), target)
+                src = "offset" if goal is not None else None
             if goal is not None and self.heading is not None:
                 # ★ 前向守卫：目标在身后 >120° = 折线噪声造成的回头路，
                 # 本段宁可走切线也别调头——切线有海法线低通，方向连续；
@@ -799,6 +829,10 @@ class Mode:
                            - self.heading + math.pi) % (2 * math.pi) - math.pi)
                 if rel > math.radians(120):
                     goal = None
+                    src = "rejected"
+            if goal is not None:
+                self.last_goal = goal
+                self.last_goal_src = src
             if goal is not None:
                 gx, gz = goal
                 ang = math.atan2(gz - pz, gx - px) % (2 * math.pi)
@@ -812,6 +846,7 @@ class Mode:
                 self.heading = ang
                 self.coast_legs += 1
                 self.lap_dist += leg
+                self._branch = "goal"
                 return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
             # 折线不可用 / pursuit 停用：切线 + 距离带修正。
             # ★ 死区控制：误差用连续低通 _dist_s（量化桶 16/24 骑在带边
@@ -840,6 +875,7 @@ class Mode:
         self.heading = ang
         self.coast_legs += 1
         self.lap_dist += leg
+        self._branch = "tangent"
         return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
 
     # ------------------------------------------------------------ 海岸线折线

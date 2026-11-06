@@ -58,6 +58,11 @@ class WorldMap:
         # 带时效：角色离开海岸后这些记忆要自动失效，否则会在内陆
         # 也被"这里靠海"的记忆拖着走。存 (角度, monotonic 时间)。
         self.coast: list[tuple[float, float]] = []
+        # ★ 这份记忆属于哪个世界（state.json 的 boot）。
+        #   换世界 = 坐标全部作废（用户 2026-11-06：「换世界就得清理上下文」）。
+        #   地图种子不同，上个世界的岸在这个世界可能是内陆湖，照着走
+        #   就是把角色往错的地方拽。
+        self.boot: int | None = None
 
     # ------------------------------------------------------------ 记录
 
@@ -204,9 +209,16 @@ class WorldMap:
         一次代码，角色就"忘了自己探过哪"，从头再扫一遍，这就是"原地打转"
         的一个来源。存的是跨重启仍有价值的：explored（探图覆盖）和
         resources（资源点），coast 是时效的、visited 是路径点，都不存。
+
+        ★ 但**换世界必须清**（用户 2026-11-06 23:40：「换世界就得清理
+        上下文了」）。这份记忆带一组世界坐标，而这些坐标只在**生成它的
+        那个世界**里成立：新世界地图种子不同，上个世界的"岸"在这个世界
+        可能是内陆湖，照着走就是把人往错的地方拽。
+        所以存盘时记下 boot；load 时 boot 不一致就整份丢弃。
         """
         try:
             data = {
+                "boot": self.boot,
                 "explored": [[int(x), int(z)] for x, z in self.explored],
                 "resources": {k: [[int(x), int(z)] for x, z in v]
                               for k, v in self.resources.items()},
@@ -216,13 +228,23 @@ class WorldMap:
         except Exception:  # noqa: BLE001 - 存档失败不影响决策
             pass
 
-    def load(self, path) -> None:
-        """读回探图成果。文件不存在或坏了就空手回来，不抛异常。"""
+    def load(self, path, boot: int | None = None) -> None:
+        """读回探图成果。文件不存在、坏了、或**不是同一个世界**就空手回来。
+
+        boot 是 mod 每次进世界生成的标识（`state.json` 的 boot 字段）。
+        存档里的 boot 与当前 boot 不同 = 换了世界 → 坐标全部作废，
+        一行都不恢复。boot 缺失（老存档）也按"不可信"处理，宁可从零探。
+        """
         try:
             p = Path(path)
             if not p.exists():
                 return
             data = json.loads(p.read_text(encoding="utf-8"))
+            saved_boot = data.get("boot")
+            if boot is not None and saved_boot != boot:
+                return          # 换世界：旧坐标作废，绝不带过界
+            if boot is not None:
+                self.boot = boot
             self.explored |= {tuple(c) for c in data.get("explored") or []}
             for k, pts in (data.get("resources") or {}).items():
                 self.resources.setdefault(k, set()).update(tuple(c) for c in pts)

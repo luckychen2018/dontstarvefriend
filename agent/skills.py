@@ -206,8 +206,21 @@ class Ctx:
         # 世界地图记忆：哪片区域有什么资源、哪些采空了。这是
         # "缺石头去矿区、缺树枝去树林"的基础——没有它，AI 只会走到哪采到哪。
         self.map = WorldMap()
-        # 读回上次的探图成果（热重启不丢）。存档坏/没有就空手开始。
-        self.map.load(WORLDMAP_STATE)
+        # 读回上次的探图成果（热重启不丢），但**只在同一个世界内**。
+        # ★ 用户 2026-11-06 23:40：「换世界就得清理上下文了」。
+        #   这份记忆全是世界坐标，换世界（地图种子变了）后一行都不能用：
+        #   上个世界的岸在这个世界可能是内陆湖，照着走就是把角色往错的
+        #   地方拽。所以把当前 boot 传进去，存档 boot 不一致就整份丢弃。
+        #   boot 从 state.json 拿；拿不到（游戏没开）就传 None，此时
+        #   load 不校验（首次启动、还没进世界的场景）。
+        _boot = None
+        try:
+            _raw = self.b.ref.read_state(force=False) or {}
+            _boot = int(_raw.get("boot") or 0) or None
+        except Exception:  # noqa: BLE001
+            _boot = None
+        self.map.load(WORLDMAP_STATE, boot=_boot)
+        self._world_boot = _boot
         self._map_save_at = 0.0
         # ★ 引擎迷雾栅格（fog.json）。这是"看还有哪块黑"的唯一依据：
         # 它来自 Map 的 explored 位图，不是我们按视野半径估算的 explored 集合。
@@ -241,6 +254,9 @@ class Ctx:
         self._route_none_pos: tuple[float, float] | None = None
         self._route_none_moved = 0
         self._route_fallback_legs = 0
+        # 非 route 段（gather/flee）移动过人之后，旧 bearing 不可信 ——
+        # 置位后下次重规划清掉 sweep_bearing（换世界时一并复位）。
+        self._route_bearing_stale = False
         # fog_done 置位时位图的 mtime。位图又刷新过就允许重新问一次——
         # 否则"探完"是永久的，新揭开的地再也不会被看。
         self._fog_done_at = 0.0
@@ -271,6 +287,19 @@ class Ctx:
             # 把控制权交回 kernel 主循环（那里才有死亡信封/重试流程）。
             # 复位只在真的复活时发生（hp>0），否则尸体状态会一直按着闸门。
             self.dead = float(w.hp or 0) <= 0
+            # ★ 重生了/换世界了：把上一世的世界坐标记忆全部作废
+            #   （用户 2026-11-06：「换世界就得清理上下文了」）。
+            #   死亡自动重开时 kernel 会新建 Ctx，理论上这里不用管；但
+            #   内核热重启恢复、或同进程内 boot 变了的情况下，Ctx 还是
+            #   同一个对象，必须在这里兜住。只清**世界相关**的那部分，
+            #   不动 persona/stats。
+            _b = int(getattr(w, "boot", 0) or 0) or None
+            if (_b is not None and self._world_boot is not None
+                    and _b != self._world_boot):
+                self._reset_world_state(_b)
+            elif _b is not None and self._world_boot is None:
+                self._world_boot = _b
+                self.map.boot = _b
             # 顺手把视野里的资源记进地图。每次采样都记，set 去重，
             # 探过的区域越多，地图越全，缺料时导航越准。
             self.map.observe(w)
@@ -281,6 +310,55 @@ class Ctx:
                 self.map.save(WORLDMAP_STATE)
                 self._map_save_at = now
         return self.world
+
+    def _reset_world_state(self, boot: int) -> None:
+        """换世界：清掉所有绑着旧世界坐标的探索状态。
+
+        列一遍"为什么每项都必须清"——这些字段全是**世界坐标或旧世界的
+        方向记忆**，带到新世界就是错的（新世界地图种子不同）：
+          - map（WorldMap）：已探格子 + 资源点，坐标全部失效；
+          - fog_target / route / route_i：旧世界的航点；
+          - coast_* / expedition / scan_*：旧世界的走向锁存；
+          - trail / blocked / recent_targets / home / danger：旧位置；
+          - fog 位图：mod 侧换世界会重建，Python 侧这边强制重读。
+        不清的表现：角色朝着旧世界的"岸"走过去，而那里现在是森林。
+        """
+        self.map = WorldMap()
+        self.map.boot = boot
+        self._world_boot = boot
+        self.trail = []
+        self.blocked = []
+        self.recent_targets = []
+        self.home = None
+        self.stuck_streak = 0
+        self.coast_walk = None
+        self.coast_start = None
+        self.coast_dist = 0.0
+        self.expedition = None
+        self.expedition_legs = 0
+        self.expedition_cooldown = 0
+        self.scan_dir = None
+        self.scan_shift = None
+        self.scan_shift_remain = 0.0
+        self.scan_legs = 0
+        self.sea_seen = False
+        self.danger = None
+        self.danger_legs = 0
+        self.last_heading = None
+        self.fog_target = None
+        self.fog_legs = 0
+        self.fog_done = False
+        self.route = None
+        self.route_i = 0
+        self.sweep_bearing = None
+        self._route_none = 0
+        self._route_none_pos = None
+        self._route_bearing_stale = False
+        self._fog_done_at = 0.0
+        try:
+            self.map.save(WORLDMAP_STATE)   # 立刻把"空记忆+新boot"落盘
+        except Exception:  # noqa: BLE001
+            pass
 
     # ---------- 表达 ----------
 
@@ -506,7 +584,17 @@ def gather(ctx: Ctx, product: str = "cutgrass", target: int = 6,
         # 之前固定等 3 秒就重发下一条，人到不了、数量不涨、六轮全空转，
         # 最后报"超时"——真机上表现为"一直在采，背包不增加"。
         # 现在按"数量有没有涨"来等。
+        #
+        # ★★ 还要按"人有没有在动"来判（真机 23:15 卡死铁证）：
+        #   mod 选中了一个 caninteractwith=false 的目标时，PICK 排进队列
+        #   但引擎拒绝，人**站在原地一动不动**，Python 傻等 13 秒再发一次，
+        #   无限循环。用户截图就是"站在草旁边卡住"。
+        #   所以：等的过程里若连续若干快照位置不变（<1.5 格），立刻判定
+        #   这次采集没戏，mark_depleted 那个目标并 break 出去换下一个，
+        #   绝不打满 22 次空等。
         got = False
+        stuck_at = None
+        w2 = w              # 循环体可能一次都没跑就退出，先给个安全值
         for _ in range(22):          # 最多约 13 秒，够走到 60 格外再采一次
             ctx._sleep(0.6)
             w2 = ctx.refresh(force=True)
@@ -518,11 +606,25 @@ def gather(ctx: Ctx, product: str = "cutgrass", target: int = 6,
             if w2 and w2.count(product) > before:
                 got = True
                 break
+            if w2 is not None:
+                if stuck_at is None:
+                    stuck_at = w2.pos
+                elif dist(w2.pos, stuck_at) < 1.5 and _ > 3:
+                    # 已经等了 4 个快照还没挪窝 = 这次 gather 够不到/采不到
+                    break
+                else:
+                    stuck_at = w2.pos if dist(w2.pos, stuck_at) >= 1.5 else stuck_at
         # 顺手捡地上的东西。采浆果的路上有燧石就该弯腰——斧头就等着这颗燧石。
         # 但只捡**掉落的**，不去采植物：采植物会另起一条 gather 指令，
         # 把外面这个循环的目标挤掉。
         _pickup_nearby(ctx, limit=1, food=False)
         if not got:
+            # 这一次没采到：把眼前这个够不到的点标记耗尽，换个地方，
+            # 别在同一格上再打一轮 13 秒空等。
+            for e in (w2.entities if w2 else []):
+                if e.get("product") == product and float(e.get("dist") or 99) < r:
+                    ctx.map.mark_depleted(float(e.get("x") or 0),
+                                          float(e.get("z") or 0))
             ctx.wait(0.4)
             continue
     return False, f"采 {product} 超时"
