@@ -54,6 +54,20 @@ def _stock_high(product: str) -> int:
     return t if t > 0 else RESTOCK_HIGH
 
 
+def _pool_high(product: str) -> int:
+    """补货池里该把这项追到多少（三档需求，用户 2026-11-06 13:08 定调）。
+
+    最低需求（草/枝，出生地一定有）追到知识库囤货档；建家需求
+    （石/燧/金，出生地一般没有 rock）只追到建家档——最好档（囤满
+    一组 40/20）只在顺路（视野内有矿/掉落物）时实现，池子永不
+    专程追它，否则就是"没有石头也不影响探图"的反面。
+    """
+    if product in ("cutgrass", "twigs"):
+        return _stock_high(product)
+    t = strategy.home_target(product)
+    return t if t > 0 else _stock_high(product)
+
+
 @dataclass
 class Option:
     """一个可选动作，以及它"补哪项、值多少"。"""
@@ -214,27 +228,27 @@ class Drive:
         # GATHER 形态必须**有活干**：真机 00:04 出现"采 berries 超时 →
         # 补货进 cooldown → 选项池里只剩 explore → 形态明明还在收集资源，
         # 人却跑去探路"。压低 explore 不够，没有补货选项时它照样是 max。
-        # 所以补一个"缺口最大的那项"的补货选项，让形态真的专心得起来。
+        # 所以补一个补货选项，让形态真的专心得起来。
+        # ★ 资源池（用户 11:13 定调）：不再"采草就光采草"——池子一次带上
+        # 所有欠配额的资源（草/枝/石/燧石），谁近采谁，路过就捡，全采满
+        # 才出门。单项轮流补 = 每一项都走一遍远路，路过的不捡全浪费。
         if _mode.MODE.phase == "gather" and not any(
-                o.skill in ("gather", "chop", "mine", "pickup", "collect")
+                o.skill in ("gather", "gather_pool", "chop", "mine",
+                            "pickup", "collect")
                 for o in opts):
-            # ★ 技能要按物资类型选。真机 00:07 抓到"gather(flint) 超时"：
-            # flint / rocks 是地上的掉落物，只能 collect/pickup，发 gather
-            # 指令引擎根本不认（drive.py:729 的注释早就写过这件事）。
-            # 草和树枝才是采集物。选错技能 = 补货永远失败 = 形态卡到超时。
-            _by_skill = {
-                "cutgrass": ("gather", "product"),
-                "twigs": ("gather", "product"),
-                "flint": ("collect", "kind"),
-                "rocks": ("collect", "kind"),
-            }
             _core, _goals = _mode.CORE_GOALS, _mode.GATHER_GOALS
-            _pick = min(_core, key=lambda q: (w.count(q) / max(1, _goals[q]), q))
-            _skill, _arg = _by_skill.get(_pick, ("gather", "product"))
-            opts.append(Option(
-                _skill, {_arg: _pick, "target": _goals[_pick]},
-                1.0, 0.15,
-                f"形态：在家补货 {_pick}（{w.count(_pick)}/{_goals[_pick]}）"))
+            # ★ 池子要剔除 mode 已放弃的项（rocks 在沼泽里 12 tick 没着落
+            # 还在池子里 = gather_pool 持续被它拽着跑， stocked 判了可出门
+            # 也没用——选项一直存在，形态永远进不去 approach）。
+            _drop = _mode.MODE.abandoned(w)
+            _pool = [[q, _goals[q]] for q in _core
+                     if w.count(q) < _goals[q] and q not in _drop]
+            if _pool:
+                opts.append(Option(
+                    "gather_pool", {"pool": _pool}, 1.0, 0.15,
+                    "形态：在家清资源池（"
+                    + " ".join(f"{q}{w.count(q)}/{_goals[q]}"
+                               for q, _g in _pool) + "）"))
         # 自强化 L0：经验表（refine 归纳、数据驱动）先过一遍——
         # "从未成功"的组合直接跳过，"反复失败"的降权。程序自己就能避开
         # 重踩同一个坑，不需要 AI、不需要改代码。全被跳过才落到下面的
@@ -294,8 +308,9 @@ class Drive:
             # 2 分钟里只在补货 6 次，另外 7 次在打猎/造科技/瞎走——
             # 用户要的是"先在家把资源收完整，收完整了再切形态"。
             # 所以这里把非补货、非保命的选项整体压到地板，只留补货动作。
-            _keep = {"gather", "chop", "mine", "pickup", "collect",
-                     "cook_and_eat", "eat", "ensure_light", "flee", "drop"}
+            _keep = {"gather", "gather_pool", "chop", "mine", "pickup",
+                     "collect", "cook_and_eat", "eat", "ensure_light",
+                     "flee", "drop"}
             for o in opts:
                 if o.skill not in _keep:
                     o.gain = min(o.gain, 0.12)
@@ -309,17 +324,32 @@ class Drive:
             # pickup 全被埋没，人站在原地掉血饿死。两套调整打架时，
             # 保命必须赢。
             _starving = w.hunger < 0.35
+            # ★★ 夜里没光同理（L001 D0 night 铁证）：ensure_light gain
+            # 1.00/cost 0.1 ≈ 0.91，被提权 explore 1.25/0.12 ≈ 1.12 压死，
+            # 人整夜站桩每 0.4 秒重发一条"explore→天黑了不能乱走"，
+            # 被查理摸死。dark 时 explore 不但停止提权，还要压到地板，
+            # 让 ensure_light 稳赢。
+            _dark = w.is_night and not (w.fire() or w.equipped == "torch")
             for o in opts:
                 if o.skill == "explore":
-                    if not _starving:
+                    if _dark:
+                        o.gain = min(o.gain, 0.20)
+                        o.cost += 0.8
+                    elif not _starving and w.is_day:
+                        # 提权只在白天。黄昏提权会把知识库的"黄昏收尾"
+                        # （should_head_home 压 explore 到 0.35）整个盖掉，
+                        # 过夜预算（craft torch 0.86 / campfire 0.88）也
+                        # 全输给它——L001 整个黄昏都在狂奔，一根火把没备，
+                        # 进夜直接黑屏。黄昏赶路走正常评分。
                         o.gain = max(o.gain, 1.25)
                         o.cost = min(o.cost, 0.12)
                 elif o.skill in ("chop", "mine"):
                     # 木头石头不救人，任何时候都别打断巡线去砍挖
                     o.gain = min(o.gain, 0.30)
-                elif o.skill in ("gather", "pickup", "collect"):
-                    # 顺手采集照旧压着（路上 _harvest_passing 会捡）；
-                    # 饥饿时放开——采集食物就是保命动作
+                elif o.skill in ("gather", "gather_pool", "pickup", "collect"):
+                    # 顺手采集照旧压着（路上 _harvest_passing 会捡，巡线
+                    # 中途不许被补货池拽离海岸线）；饥饿时放开——采集
+                    # 食物就是保命动作
                     if not _starving:
                         o.gain = min(o.gain, 0.30)
         elif _ph == "settled":
@@ -364,20 +394,20 @@ class Drive:
         # ---- 光：夜里没光 = 直接死，gain 拉满 ----
         # 只有真正的夜晚（night）才需要点火把/生营火。黄昏天没黑、不会掉血，
         # 用户点破"火把黄昏就点了"——黄昏不触发 ensure_light，留给干正事。
-        if dark:
-            out.append(Option("ensure_light", {}, 1.00, 0.1,
+        # ★ 燃料余量也算"没光"（L002 D2 darkness 铁证）：换上 25% 的备用
+        # 火把只撑 15 秒，下一轮 craft axe / 濒死觅食抢了方向盘，10 秒后
+        # 残渣烧尽黑屏。火把将尽时除了续光什么都别干——草 27 枝 4 完全
+        # 造得起新火把，先保命再觅食。
+        low_flame = (w.is_night and w.equipped == "torch"
+                     and w.hand_fuel is not None and w.hand_fuel < 0.35)
+        if dark or low_flame:
+            out.append(Option("ensure_light", {}, 1.00 if dark else 0.98, 0.05,
                               f"夜里没光（手 {w.equipped or '空'}，包 {w.count('torch')} 火把，"
-                              f"草 {w.count('cutgrass')} 枝 {w.count('twigs')}）"))
-        elif w.is_night and w.equipped == "torch" \
-                and w.hand_fuel is not None and w.hand_fuel < 0.30:
-            # 夜里举着火把、但燃料快烧尽：dark=False（因为 _lit 只认"有火或
-            # 举火把"，不管燃料剩多少），ensure_light 的"没光"分支不触发；
-            # 而 explore 的 hand_fuel<0.30 守卫又拒绝续走——两头都卡，角色
-            # 只能原地空转，等火把烧尽、黑暗扣血（第 31 次死亡 L002 D5 hound
-            # 就是夜里空转、天亮带着 2% 血被猎犬补刀）。在火把烧尽**之前**
-            # 就续光/换火把/生火，别等彻底黑。
-            out.append(Option("ensure_light", {}, 0.92, 0.10,
-                              f"夜里火把快烧尽（燃料 {w.hand_fuel:.0%}），先续光"))
+                              f"草 {w.count('cutgrass')} 枝 {w.count('twigs')}）"
+                              if dark else
+                              f"夜里火把快烧尽（燃料 {w.hand_fuel:.0%}），立刻续光别干别的"))
+        # （旧的 elif hand_fuel<0.30 gain 0.92 分支已并入上面：0.35 门槛
+        #   更早触发，夜里残渣火把时 hunt/gather/craft 全都抢不过它。）
 
         # ---- 威胁：打得过就打，打不过就跑 ----
         if threat is not None:
@@ -394,6 +424,23 @@ class Drive:
                                   f"{name} 追得上我，只有打（血 {w.hp:.0%}）"))
             else:
                 out.append(Option("flee", {}, 0.45 + 0.45 * pd, 0.15, f"{name} 在附近"))
+
+        # ---- 主动打蜘蛛（用户 17:31「要素打蜘蛛获取肉」）----
+        # 蜘蛛掉 monstermeat / silk / spidergland，怪物肉是肉丸的原料。
+        # 上面的 threat 分支只在"已经贴脸且血>=80%"才打，蜘蛛成群时永远
+        # 选 flee；这里给一条独立的"看见了就去打"主线，让打蜘蛛成为
+        # 获取肉的常规手段，而不是被动挨打。
+        # 前提仍是别送死：血太低、夜里没光、手上没武器时不主动招惹。
+        spiders = [e for e in w.entities
+                   if str(e.get("prefab")) in ("spider", "spider_warrior",
+                                              "spiderqueen")
+                   and float(e.get("dist") or 99) <= 14.0]
+        if spiders and w.hp >= 0.55 and (not w.is_night or self._lit(w)):
+            has_weapon = w.equipped in self.WEAPONS or any(
+                w.count(x) for x in self.WEAPONS)
+            if has_weapon:
+                out.append(Option("fight_spiders", {}, 0.62, 0.30,
+                                  f"看见 {len(spiders)} 只蜘蛛，打来取肉（做肉丸）"))
 
         # ---- 食物储备：饱食掉到 60% 就主动补，别等饿到濒死才找 ----
         # 用户点破"没提前准备食物"：之前不饿（饱食>80%）时一颗食物都不采，
@@ -523,11 +570,18 @@ class Drive:
                                       f"理智 {w.sanity:.0%}，吃 {f}（回理智）"))
                     break
             # 造花环已移到通用段（凑够 12 片就造，**不等理智低**）。
-            # 采花目标必须 ≥12：旧版 target=6 永远凑不到花环配方，
-            # 加上清背包又把 <12 的花瓣当垃圾丢，于是真机花环 0 次。
-            out.append(Option("gather", {"product": "petals", "target": 12},
-                              sanity_gain, 0.35,
-                              f"理智 {w.sanity:.0%}，采花攒够 12 片造花环"))
+            # ★ 用户 17:31「花不要捡太多」：target 一律封顶 12，且已有
+            #   花环（或花瓣已够 12）就**不再采**——真机 17:32 背包已有
+            #   flowerhat 还挂着 petals/petals_evil，就是这里无限采。
+            petals_cap = int((strategy.item_info("petals") or {}).get("cap", 12))
+            have_petals = w.count("petals")
+            if (have_petals < petals_cap
+                    and w.equipped != "flowerhat"
+                    and w.count("flowerhat") == 0):
+                out.append(Option("gather", {"product": "petals",
+                                             "target": max(1, petals_cap - have_petals)},
+                                  sanity_gain * 0.6, 0.35,
+                                  f"理智 {w.sanity:.0%}，采花补到 {petals_cap} 片就停"))
             # 附近有绿蘑菇就挖：烤熟吃回 15 理智，是比花瓣更值的好东西。
             # ★ 但只有**绿蘑菇的 open_time（黄昏）** 才能采——白天它缩在地下，
             #   引擎直接拒绝 Pick。这里查策略知识层，别发注定失败的意图
@@ -621,12 +675,22 @@ class Drive:
                     # 黄昏让位给保命（0.86~0.90）；白天 0.80/1.22=0.656 压过
                     # collect flint(0.536) / mine(0.523) / explore(0.477)，
                     # 只有"一本材料齐了"的 tech_up(0.952) 能打断——合理。
-                    high = _stock_high(self.restock)
-                    out.append(Option("gather",
-                                      {"product": self.restock, "target": high},
+                    # ★ 资源池（用户 11:13 定调）：任务一次带上**所有**欠
+                    # 配额的资源（草/枝/燧石/碎石），谁近采谁、路过就捡，
+                    # 全部达标才收工——不再"采草就光采草"，也不为单项
+                    # 资源专门跑一趟远路。触发/冷却记账仍按触发项走。
+                    # ★ 目标分三档（用户 13:08）：草/枝追囤货档，石/燧/金
+                    # 只追建家档（_pool_high）——出生地没有 rock，池子里
+                    # 对石头开 40 的单子就是死磕。
+                    pool = [[q, _pool_high(q)]
+                            for q in ("cutgrass", "twigs", "flint", "rocks")
+                            if w.count(q) < _pool_high(q)]
+                    out.append(Option("gather_pool", {"pool": pool},
                                       0.70 if dusk else 0.80, 0.22,
-                                      f"补货任务：{self.restock} {cur}→{high}"
-                                      "（一次补够，中途不东张西望）"))
+                                      f"补货池：{cur}→{_stock_high(self.restock)}"
+                                      " 触发，全池一起清（"
+                                      + " ".join(f"{q}{w.count(q)}/{h}"
+                                                 for q, h in pool) + "）"))
 
         # ---- 世界交互：能激活的先激活，能锤的锤掉 ----
         # 复活石激活后死一次能原地复活，等于多一条命。看到就先去点。
@@ -737,7 +801,14 @@ class Drive:
         # 没轮到，一本缺 rocks×4，就是这里 gain 太低被采草压死。
         # mine 技能内部会先造镐子（枝+燧石），没燧石就失败降权，回到捡燧石。
         # 石头目标同理：一本只要 4 石，挖到 20 是在同一片矿区多耗五倍时间。
-        # 一本立住之后才按 20 囤（火坑 12 + 二本砖 6）。
+        #
+        # ★ 三档需求（用户 2026-11-06 13:08 定调：「碰到石头地图有很多就
+        #   一直采，没有也不影响探图，不死磕」）：
+        #   - 一本底线 4（最低需求）：有镐就挖，路过矿区抬分插队；
+        #   - 建家档 20：**只有视野内有岩石（rock1/rock2，≈ 石地图）时**
+        #     停一站就地挖满——这时候挖矿效率高、不算打断主线；
+        #   - 荒地（视野内没矿）一律压到 0.15 让位探图：石头靠补货池
+        #     顺路 + 路过矿区再补，绝不为它绕路。
         rocks_target = 4 if self.tech_rank == 0 else 20
         if w.is_day and w.count("rocks") < rocks_target:
             # cost 0.45→0.30：光抬 gain 不够，0.68/1.45=0.47 还是输给
@@ -750,11 +821,23 @@ class Drive:
             #   挖矿这条根本走不通，得把位子让给 explore（发现燧石的手段）
             #   和 collect flint。判定用"手边/背包有没有镐子"，而不是猜。
             has_pick = w.count("pickaxe") > 0 or w.equipped == "pickaxe"
-            mine_gain = 0.68 if has_pick else 0.25
+            boulders = w.rock_boulders(18.0)
+            if has_pick and boulders:
+                # 矿区就在眼前：一本档 1.30（1.0 分）、建家档 1.50
+                # （1.15 分），都压过白天提权 explore（~1.12）——顺路
+                # 停一站挖满，正是"碰到石地图就一直采"。
+                mine_gain = 1.30 if self.tech_rank == 0 else 1.50
+            else:
+                # 没镐子 / 这里不是石地图：让位（同 collect flint 的
+                # "视野内没有就压下去"，扫图本身就是遇见矿的手段）。
+                mine_gain = 0.68 if has_pick else 0.25
+                if not boulders:
+                    mine_gain = min(mine_gain, 0.15)
             out.append(Option("mine", {"kind": "rocks", "target": rocks_target}, mine_gain, 0.30,
                               f"石头 {w.count('rocks')}/{rocks_target}"
                               + ("（一本要 4）" if self.tech_rank == 0 else "（火坑12+二本砖6）")
-                              + ("" if has_pick else "（还没镐子，先找燧石）")))
+                              + (f"（视野内 {len(boulders)} 块矿，就地挖）" if boulders and has_pick
+                                 else "" if has_pick else "（还没镐子，先找燧石）")))
 
         # ---- 资源储备：燧石。斧头/镐子的命门 ----
         # 燧石是"镐子"的原料（枝+燧石），镐子是"挖石头"的前提，石头是
@@ -773,25 +856,33 @@ class Drive:
         # 归零），夜里黑暗/spider 收场。视野内没有 flint 时 collect 必败，该把
         # gain 压到 explore 之下——扫图（explore）本身就是发现 flint 的手段，
         # 让它去"路过发现"而不是"原地死磕"。
-        if w.is_day and w.count("flint") < 4:
+        #
+        # ★ 目标 4→8（建家档，用户 13:08 三档定调）：4 是镐斧底线（最低
+        # 需求），8 是出门充裕量；囤到 20 属于最好档，只靠路过矿区挖
+        # rock1 顺手掉、永不专程追。眼前没有燧石时同样压 0.15 让位探图。
+        flint_home = strategy.home_target("flint") or 8
+        if w.is_day and w.count("flint") < flint_home:
             has_flint_nearby = bool(w.dropped("flint"))
             flint_gain = 0.75 if has_flint_nearby else 0.15
-            out.append(Option("collect", {"kind": "flint", "target": 4}, flint_gain, 0.40,
-                              f"常备底仓：燧石 {w.count('flint')}/4（镐子斧头都要它）"))
+            out.append(Option("collect", {"kind": "flint", "target": flint_home},
+                              flint_gain, 0.40,
+                              f"常备底仓：燧石 {w.count('flint')}/{flint_home}（镐子斧头都要它）"))
 
         # ---- 天没黑就把手上的火把收起来（day + dusk）----
         # 火把装备在手上就持续烧燃料（一根只烧 75 秒）。黄昏造出来时引擎
         # 会自动装备，若不主动收，一整个下午/黄昏白烧掉大半根。
         #
-        # ★ 旧版这条 gain 只有 0.22 / score 0.21，压不过 explore(0.62)、
-        # 补货(0.80)、捡燧石(0.75)——几乎永远选不上，正是用户看到的
-        # 「火把从来不会主动收起来」。收火把代价近乎为零、收益是省下一整根
-        # 燃料，给到 0.95 / cost 0.02（score 0.93）压过一切囤料与探索。
+        # ★ 旧版这条 gain 只有 0.22 → 后来 0.95，仍输给白天提权的 explore：
+        # score = gain/(1+cost)，unequip 0.95/1.02=0.93 < explore
+        # 1.25/1.12=1.12——整个白天一根白烧，用户 11:43 又抓到一次。
+        # 收火把是零风险单动作（一轮完成、省 75 秒燃料），gain 给 1.40：
+        # 1.40/1.02=1.37 > 白天提权 explore 1.13，稳赢一轮后 equipped=None
+        # 选项自动消失，巡线无缝续上。
         # 夜里没光那条 1.00 只在 is_night 触发，两者条件互斥不冲突。
         # 范围用 not is_night：黄昏天也没黑，同样不需要光。
         if not w.is_night and w.equipped == "torch":
             fuel = f"（燃料剩 {w.hand_fuel:.0%}）" if w.hand_fuel is not None else ""
-            out.append(Option("unequip", {}, 0.95, 0.02,
+            out.append(Option("unequip", {}, 1.40, 0.02,
                               f"{w.phase} 天没黑，火把收进包别白烧{fuel}"))
 
         # ---- 生火堆：夜里既能照明又能烤东西，是"能生火"这个目标的落点 ----
@@ -828,6 +919,42 @@ class Drive:
         # 烤食纯赚（饱食 +33%、还回理智），火已经在烧，不烤就是浪费这堆火。
         if w.fire() and any(strategy.cook_to(x) is not None for x in w.bag_food()):
             out.append(Option("cook", {}, 0.30, 0.10, "火在烧，把生食烤了"))
+
+        # ---- 怪物肉 → 锅 → 肉丸（用户 17:31「打蜘蛛获取肉，做肉丸吃」）----
+        # 怪物肉生吃 -20血-15智、烤熟仍掉理智，唯一正确吃法是下 cookpot。
+        # 肉丸是锅的烹饪产物（preparedfoods.lua:148），不是 craft 配方。
+        # 有锅在附近就投料；没有锅则把"造锅"推成科技目标（需一本）。
+        if strategy.needs_cookpot(w.counts):
+            pot_near = any(str(e.get("prefab")) == "cookpot"
+                           and float(e.get("dist") or 99) <= 12.0
+                           for e in w.entities)
+            if pot_near:
+                ing = strategy.meatball_ingredients(w.counts)
+                if ing:
+                    out.append(Option("cook_meatballs", {"slots": ",".join(ing)},
+                                      0.72, 0.15,
+                                      f"有怪物肉，下锅做肉丸（{'+'.join(ing)}）"))
+            elif self.tech_rank >= 1:
+                out.append(Option("ensure", {"name": "cookpot"}, 0.58, 0.45,
+                                  "有怪物肉但没锅，先造一口 cookpot 做肉丸"))
+        # 锅煮好了就收（stewer.done）：不收的话食材一直占着锅，下一轮
+        # needs_cookpot 还会推 cook_meatballs，形成空转。
+        if any(str(e.get("prefab")) == "cookpot"
+               and e.get("done") for e in w.entities):
+            out.append(Option("harvest_pot", {}, 0.70, 0.10,
+                              "锅煮好了，收肉丸"))
+
+        # ---- 造长矛 / 草甲：别拿斧头挨打（用户 17:31「不会造长矛」）----
+        # WEAPONS 里列了 spear 却从来没有"造长矛"的 Option，真机一直
+        # 拿 axe 当武器，D5 hp21% 掉十几秒不回升。长矛需 SCIENCE_ONE，
+        # 所以必须先有一本；材料 2枝+1绳+1燧（base.json）。
+        if (self.tech_rank >= 1 and w.count("spear") == 0
+                and w.equipped != "spear" and not w.is_night):
+            out.append(Option("craft", {"name": "spear"}, 0.60, 0.20,
+                              "造长矛：打蜘蛛/猎犬比斧头疼得多"))
+        if w.count("spear") > 0 and w.equipped != "spear":
+            out.append(Option("equip", {"name": "spear"}, 0.55, 0.10,
+                              "把长矛装上，别空手挨打"))
 
         # ---- 物品用途：攒够材料就该把它变成装备 ----
         # 知识在 strategy.CRAFT_FROM / ITEM_VALUE，不在这里硬编码"花环干嘛用"。
@@ -1057,8 +1184,10 @@ class Drive:
                 explore_gain *= 0.6
             # ★ 段数按当前时段剩余时间缩（strategy.phase_seconds）：
             #   一段约 15 秒，夜里只有 60 秒 → 最多 3 段，别把人扔在
-            #   天黑后的野地里。白天 300 秒 → 6 段不打折。
-            legs = 6 if phase_budget >= 240.0 else max(2, int(phase_budget / 20.0))
+            #   天黑后的野地里。白天 300 秒 → 8 段：用户 11:06 定调
+            #   "边走边规划，脚步不要停"——每段方向本来就逐段重算
+            #   （mode 逐段给目标），plan 级重规划越少，纯赶路占比越高。
+            legs = 8 if phase_budget >= 240.0 else max(2, int(phase_budget / 20.0))
             out.append(Option("explore", {"legs": legs}, explore_gain, explore_cost,
                               f"去把地图推开（{w.phase} 限 {legs} 段，顺便找燧石/金矿）"))
 

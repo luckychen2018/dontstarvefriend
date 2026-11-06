@@ -162,7 +162,8 @@ def main() -> int:
     })
     p5 = b5.think(world)
     print(f"[6] 返回体缺 choices -> {p5.skill}（应退回规则）")
-    if p5.skill not in ("gather", "explore", "ensure_light", "rest", "eat", "cook_and_eat"):
+    if p5.skill not in ("gather", "gather_pool", "explore", "ensure_light",
+                        "rest", "eat", "cook_and_eat"):
         failures.append("异常返回没有兜底到合法技能")
 
     server.shutdown()

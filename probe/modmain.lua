@@ -438,6 +438,13 @@ local function entity_detail(e)
 
     if c.cooker ~= nil then d.cooker = true end
     if c.cookable ~= nil then d.cookable = true end
+    -- 锅（stewer）：煮好没？上层靠它决定"收成品"还是"投料"。
+    -- 没有这个字段，drive 会一直推 cook_meatballs 空转。
+    if c.stewer ~= nil then
+        d.stewer = true
+        if c.stewer.done then d.done = true end
+        if c.stewer.cooking then d.cooking = true end
+    end
 
     if c.fuel ~= nil and c.fuel.fuel ~= nil then d.fuel = c.fuel.fuel end
     if c.perishable ~= nil and c.perishable.perishremainingtime ~= nil then
@@ -545,7 +552,7 @@ local function coast_json(px, pz)
     local ground = gv("GROUND")
     if map == nil or ground == nil then
         return string.format(
-            '{"sea":[],"sea_far":[],"coast_near":null,"map_ok":%s,'
+            '{"sea":[],"sea_far":[],"sea_rays":[],"coast_near":null,"map_ok":%s,'
             .. '"ground_ok":%s,"tiles":[]}',
             (map ~= nil) and "true" or "false",
             (ground ~= nil) and "true" or "false")
@@ -557,11 +564,19 @@ local function coast_json(px, pz)
     -- 注意：改这里必须**重启游戏进程**，运行时重开世界不会重载 modmain.lua。
     local radii = { 2, 4, 6, 8, 12, 16, 24, 32, 48, 72, 104, 144, 200, 264, 340 }
     local near, far, tiles = {}, {}, {}
+    -- ★ 24 方向各自"第一块海的距离"（0 = 该方向 340 格内没海）。旧版只输出
+    -- coast_near 全局最近一个点，前方岸线的形状信息全在循环里拿到、全扔掉——
+    -- Python 端的巡线只能"走一截看一截"（用户 12:24 点破：小凸起收回去时
+    -- 人物平走着忽然 90° 拐进内陆，走出去好远才发现要折返）。有了每方向的
+    -- 海距，Python 能重建**前方**海岸线（dist≤40 的射线投影误差 ≤10 格），
+    -- 把未来 2~3 步的岸形拼进等距线，提前预弯而不是走到凸包顶点才掉头。
+    local rays = {}
     local best_deg, best_r = nil, nil
     for i = 0, 23 do
         local deg = i * 15
         local a = deg * 3.14159265 / 180.0
         local ca, sa = math.cos(a), math.sin(a)
+        local ray_r = 0
         for _, r in ipairs(radii) do
             local tile = safe(function()
                 return map:GetTileAtPoint(px + ca * r, 0, pz + sa * r)
@@ -571,6 +586,7 @@ local function coast_json(px, pz)
                     deg, r, tostring(tile)))
             end
             if tile ~= nil and tile == imp then
+                ray_r = r
                 if r <= 8 then table.insert(near, deg) end
                 table.insert(far, deg)
                 if best_r == nil or r < best_r then
@@ -579,17 +595,19 @@ local function coast_json(px, pz)
                 break
             end
         end
+        rays[#rays + 1] = ray_r
     end
     local near_s = (#near > 0) and table.concat(near, ",") or ""
     local far_s = (#far > 0) and table.concat(far, ",") or ""
+    local rays_s = table.concat(rays, ",")
     local cn = "null"
     if best_deg ~= nil then
         cn = string.format('{"dir":%d,"dist":%d}', best_deg, math.floor(best_r))
     end
     return string.format(
-        '{"sea":[%s],"sea_far":[%s],"coast_near":%s,'
+        '{"sea":[%s],"sea_far":[%s],"sea_rays":[%s],"coast_near":%s,'
         .. '"map_ok":true,"ground_ok":true,"tiles":[%s]}',
-        near_s, far_s, cn, (#tiles > 0) and table.concat(tiles, ",") or "")
+        near_s, far_s, rays_s, cn, (#tiles > 0) and table.concat(tiles, ",") or "")
 end
 
 
@@ -868,6 +886,9 @@ local function sample_state()
         if d.dropped ~= nil then table.insert(extra, '"dropped":true') end
         if d.cooker ~= nil then table.insert(extra, '"cooker":true') end
         if d.cookable ~= nil then table.insert(extra, '"cookable":true') end
+        if d.stewer ~= nil then table.insert(extra, '"stewer":true') end
+        if d.done ~= nil then table.insert(extra, '"done":true') end
+        if d.cooking ~= nil then table.insert(extra, '"cooking":true') end
         if d.fuel ~= nil then table.insert(extra, '"fuel":' .. num(d.fuel, 1)) end
         if d.fresh ~= nil then table.insert(extra, '"fresh":' .. num(d.fresh, 0)) end
         if d.food ~= nil then table.insert(extra, '"food":true') end
@@ -1660,6 +1681,118 @@ local function do_craft(name, count)
     return true, string.format("开始造 %s x%d（走引擎建造动作）", tostring(name), started)
 end
 
+local function do_cookpot(kind, radius)
+    -- ★ 锅（cookpot）≠ 火堆（campfire/firepit）：
+    --   火堆有 cooker 组件，ACTIONS.COOK 走 CookItem(单个)→直接出熟食；
+    --   锅是 stewer 组件（cookpot.lua:240 只有 container.type="cooker"），
+    --   要先把 4 格食材 STORE 进 container，再 ACTIONS.COOK 触发
+    --   Stewer:StartCooking()（actions.lua:500），最后 HARVEST 收成品。
+    --   旧 do_cook 的 nearest(cooker~=nil) 永远找不到锅，肉丸因此做不出来。
+    -- 合规：全程走 BufferedAction，与玩家点鼠标同一条路，不直调组件。
+    local pot = nearest(function(e)
+        return e.components.stewer ~= nil
+    end, radius or 12)
+    if pot == nil then
+        return false, "附近没有锅（cookpot），先造一口"
+    end
+    local st = pot.components.stewer
+    if st.cooking or st.done then
+        return false, "锅正在煮 / 已煮好，先 HARVEST"
+    end
+    local inv = get_inv(player)
+    if inv == nil then return false, "背包不可用" end
+    local items = safe(function()
+        return inv:GetItems(function() return true end)
+    end, nil) or {}
+    -- 允许上层指定 4 格食材（逗号分隔的 prefab 名）；没给就按"能下锅的"
+    -- 顺序自动挑（Python 侧 strategy.meatball_ingredients 已经算好）。
+    local wanted = {}
+    if kind ~= nil and kind ~= "" and kind ~= "any" then
+        for name in string.gmatch(kind, "[^,]+") do
+            wanted[#wanted + 1] = name
+        end
+    end
+    local picks = {}
+    if #wanted > 0 then
+        -- wanted 里允许重复名字（如 monstermeat,berries,berries,berries）。
+        -- ★ 每格都**重新查一次背包**：STORE 会把整堆（或 1 个）从 owner
+        --   移除，上一格用过的实体引用下一格可能已失效（entityscript.lua
+        --   的 RemoveFromOwner）。重新 GetItems 才能拿到还剩下的那份。
+        for _, name in ipairs(wanted) do
+            local cur = safe(function()
+                return inv:GetItems(function() return true end)
+            end, nil) or {}
+            for _, it in pairs(cur) do
+                if it ~= nil and it.prefab == name then
+                    picks[#picks + 1] = it
+                    break
+                end
+            end
+        end
+        if #picks < #wanted then
+            -- 背包实际凑不齐 4 格也允许（肉丸 test 只要求 ≥1 肉），
+            -- 有多少投多少，别因为少一格就整个失败。
+            log("cookpot：指定 %d 格，实际只凑到 %d 格", #wanted, #picks)
+        end
+    else
+        -- 没指定：挑可烹饪的 / 肉 / 常见填充物，最多 4 格
+        for _, it in pairs(items) do
+            if it ~= nil and (it.components.cookable ~= nil
+                    or it.components.edible ~= nil) then
+                picks[#picks + 1] = it
+                if #picks >= 4 then break end
+            end
+        end
+    end
+    if #picks == 0 then
+        return false, "背包里没有可下锅的食材"
+    end
+    -- ★ 4 格必须**分帧**投：loco:PushAction 每次都 self:Clear() 清掉
+    --   上一个动作（locomotor.lua:258），player:PushBufferedAction 也会
+    --   Fail 掉前一个 bufferedaction（entityscript.lua:891）。同一 tick
+    --   连发 4 次 STORE 只有最后一次生效，锅投不满 → CanCook() 为假。
+    --   用 DoTaskInTime 串成一条 0.12s 间隔的链（与 start_chop_loop 同款），
+    --   最后再 COOK。全程走 BufferedAction，不直调 stewer 组件。
+    -- ★ 每一格都**按名字重新查背包**：STORE 会把食材从 owner 移除，
+    --   之前缓存的实体引用到下一帧已经失效（尤其同名的 3 份 berries）。
+    local names = {}
+    for _, it in ipairs(picks) do names[#names + 1] = tostring(it.prefab) end
+    local i = 0
+    local function store_next()
+        i = i + 1
+        if i <= #names then
+            local cur = safe(function()
+                return inv:GetItems(function() return true end)
+            end, nil) or {}
+            local it = nil
+            for _, e2 in pairs(cur) do
+                if e2 ~= nil and e2.prefab == names[i] then it = e2 break end
+            end
+            if it ~= nil then
+                perform(G.BufferedAction(player, pot, G.ACTIONS.STORE, it))
+            end
+            player:DoTaskInTime(0.12, store_next)
+        else
+            -- 格子都投完了，触发 Stewer:StartCooking()（引擎校验数量、算配方）
+            perform(G.BufferedAction(player, pot, G.ACTIONS.COOK))
+        end
+    end
+    store_next()
+    return true, string.format("锅开始投 %d 份食材（分帧）并会自动开煮（%s）",
+        #picks, table.concat(names, "+"))
+end
+
+local function do_harvest_pot(radius)
+    -- 煮好后收成品（肉丸）。ACTIONS.HARVEST 走 Stewer:Harvest()，
+    -- 引擎 SpawnPrefab(product) 并给玩家，不自己造物。
+    local pot = nearest(function(e)
+        return e.components.stewer ~= nil and e.components.stewer.done
+    end, radius or 12)
+    if pot == nil then return false, "附近没有煮好的锅" end
+    perform(G.BufferedAction(player, pot, G.ACTIONS.HARVEST))
+    return true, "收了锅里的成品"
+end
+
 local function do_cook(kind, radius)
     local fire, fdist = nearest(function(e) return e.components.cooker ~= nil end, radius or 12)
     if fire == nil then
@@ -2165,6 +2298,12 @@ local function execute_command(c)
 
     elseif cmd == "cook" then
         return do_cook(c.kind, tonumber(c.radius) or 12)
+
+    elseif cmd == "cookpot" then
+        return do_cookpot(c.kind, tonumber(c.radius) or 12)
+
+    elseif cmd == "harvestpot" then
+        return do_harvest_pot(tonumber(c.radius) or 12)
 
     elseif cmd == "eat" then
         return do_eat(c.kind, c.allow_harm)

@@ -528,6 +528,123 @@ def gather(ctx: Ctx, product: str = "cutgrass", target: int = 6,
     return False, f"采 {product} 超时"
 
 
+# 掉落物类资源：发 gather 指令引擎不认（drive.py:221 教训），要走 collect。
+POOL_COLLECT = ("flint", "rocks", "nitre", "goldnugget")
+
+
+@skill
+def gather_pool(ctx: Ctx, pool=None, rounds: int = 8) -> tuple[bool, str]:
+    """资源池采集（用户 2026-11-06 11:13 定调）。
+
+    旧补货任务一次只认一个 product（"采草就光采草"），路上的树枝/
+    碎石/燧石明明就在手边也视而不见，等下一个任务再专门跑一趟——
+    有些路走过去了就错过了。池子化：pool = [[product, target], ...]，
+    每轮挑**最近**的欠账资源下手（谁近采谁，不认死单项），采到达标
+    或采秃换下一个；全部达标 / 背包满 / 轮次用完收工。每采完一项
+    顺手捡地上掉落物。植物发 gather、掉落物发 collect。
+
+    导航上限 60 格（单产品 gather 是 200）：池子任务多为巡线中途的
+    补货，跑 200 格到大陆腹地再走回海岸线，一来一回把巡线烧穿——
+    用户 11:13 点名批评过"捡物资走远了容易跑到大陆中间去"。
+
+    ★ 三档需求（用户 2026-11-06 13:08 定调：「出生地一般没有 rock，
+    碰到石头地图有很多就一直采，没有也不影响探图，不死磕」）：
+    建家档（石/燧/金）只追**眼前**的东西——视野内的掉落物，或可挖的
+    源矿（rock1/rock2 挖了才掉，不在 pickables 里，必须单独看）；地图
+    记忆层"记得 60 格内有"只对最低需求（草/枝）生效，对建家档禁用，
+    否则矿区记忆会把人从海岸线拽进大陆腹地。
+    """
+    # 建家档：没有也不影响探图的那几样（home 字段在 strategy.ITEM_VALUE）
+    HOME_TIER = {"rocks", "flint", "goldnugget"}
+    # 建家档的"源矿"：挖了才掉对应产物，不在 pickables/掉落物里
+    ROCKY = {"rocks": ("rock1", "rock2", "rock_ice"),
+             "flint": ("rock1",),          # 挖普通石头掉燧石
+             "goldnugget": ("rock2",)}
+    quota: dict[str, int] = {}
+    for item in (pool or []):
+        try:
+            p, t = str(item[0]), int(item[1])
+        except Exception:
+            continue
+        if t > 0:
+            quota[p] = t
+    if not quota:
+        return False, "池子是空的"
+
+    detail: list[str] = []
+    for _ in range(max(1, rounds)):
+        w = ctx.refresh()
+        if not w:
+            return False, "读不到状态"
+        if w.is_full:
+            ctx.say(ctx.persona.line("bag_full"))
+            return True, "背包满了，池子收工（" + " ".join(detail[-3:]) + "）"
+        todo = [(p, t) for p, t in quota.items() if w.count(p) < t]
+        if not todo:
+            ctx.reflex(w)
+            return True, "池子采满（" + " ".join(detail[-3:]) + "）"
+        # 挑最近的欠账资源：可采实体看 pickables；掉落物看 entities；
+        # 建家档再看一眼可挖源矿（矿区在眼前 = "碰到石地图"，就地采）；
+        # 都没有但地图 60 格内记得有 → 距离+20 降权参与竞争（值得专程
+        # 跑，但让位给眼前的）——**此路只对最低需求开放**，建家档不追。
+        best = None      # (dist, product, kind)
+        for p, _t in todo:
+            near = None
+            kind = "collect" if p in POOL_COLLECT else "gather"
+            es = w.pickables(p)
+            if es:
+                near = min(float(e.get("dist") or 99) for e in es)
+            else:
+                drops = [e for e in (w.entities or [])
+                         if e.get("product") == p or e.get("prefab") == p]
+                if drops:
+                    near = min(float(e.get("dist") or 99) for e in drops)
+                elif p in HOME_TIER:
+                    # 眼前没有现成的：建家档再看源矿，但**不走地图记忆**——
+                    # 碰不到就不参与这轮竞争（没有也不影响探图）。
+                    for e in (w.entities or []):
+                        if str(e.get("prefab")) in ROCKY.get(p, ()):
+                            d = float(e.get("dist") or 99)
+                            # 挖矿比捡贵（连挥站桩），+5 轻微降权
+                            near = min(near, d + 5.0) if near is not None else d + 5.0
+                else:
+                    dest = ctx.map.find(p, w.pos, max_dist=60.0)
+                    if dest is not None:
+                        near = dist(dest, w.pos) + 20.0
+            if near is not None and (best is None or near < best[0]):
+                best = (near, p, kind)
+        if best is None:
+            # 池子里哪项都够不着：让第一项的单产品 gather 自己兜底
+            # （扩半径/地图导航/探索一步），记下结果看下一轮。
+            # ★ 建家档第一项时不兜底——gather 会跑 200 格追地图记忆，
+            # 正是"没有石头也死磕"的反面；如实退出，路上再碰。
+            p = todo[0][0]
+            if p in HOME_TIER:
+                ctx.reflex(w)
+                return True, ("附近没有" + "/".join(sorted(HOME_TIER & quota.keys()))
+                              + "（建家档不追，探图不受影响）")
+            ok, msg = gather(ctx, product=p, target=quota[p])
+            detail.append(f"{p} {msg}")
+            if not ok:
+                break
+            continue
+        _d, p, kind = best
+        if kind == "collect":
+            ok, msg = collect(ctx, kind=p, target=quota[p])
+        else:
+            ok, msg = gather(ctx, product=p, target=quota[p])
+        detail.append(f"{p}:{msg}")
+        # 每采完一项顺手捡地上的掉落物（燧石/碎石常躺在草丛边）。
+        _pickup_nearby(ctx, limit=2, food=False)
+    w = ctx.refresh()
+    if w is None:
+        return False, "读不到状态"
+    left = [f"{p}{w.count(p)}/{t}" for p, t in quota.items() if w.count(p) < t]
+    if not left:
+        return True, "池子采满（" + " ".join(detail[-3:]) + "）"
+    return False, "池子未采满，还差 " + ",".join(left)
+
+
 def _torch_conflict(w: World) -> str | None:
     """举着火把且非白天时，手上没有工具位，返回冲突原因；否则 None。
 
@@ -787,6 +904,14 @@ def _route_next(ctx: Ctx, pos: tuple[float, float]) -> tuple[float, float] | Non
     """
     route = ctx.route
     if not route:
+        return None
+    # ★ route_i 可能被外部置成负数（真机 trace 里出现过 route=-3），
+    #   直接 route[负数] 会取到末尾元素、或 route_i 超长时抛
+    #   IndexError: list index out of range（内核日志里反复出现）。
+    #   统一夹到 [0, len-1]，越界就当路线耗尽重新规划。
+    if ctx.route_i < 0:
+        ctx.route_i = 0
+    if ctx.route_i >= len(route):
         return None
     while ctx.route_i < len(route):
         wx, wz = route[ctx.route_i][0], route[ctx.route_i][1]
@@ -1470,7 +1595,13 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
         # 还会把死锁保护刷成误判。上限 30 秒兜住异常大的间距。
         hop = dist(w.pos, (tx, tz))
         timeout = min(30.0, max(12.0, hop / 5.0 + 5.0))
-        ok, detail = ctx.goto(tx, tz, timeout=timeout)
+        # ★ 形态步进的段短（6 格），默认 arrive=2.0 会把实际位移截到
+        # ~4 格还拖长到达判定（走到 2 格内就算到）。收紧到 1.2：位移
+        # +20%、每段少耗 ~0.5s——用户 11:41 看到的"走一步卡一步"，
+        # 一半是 arrive 截短、一半是段间固定开销，这里解一半。
+        # fog 航点等其他路径保持 2.0 不动（大步长，2.0 影响小）。
+        _arrive = 1.2 if _mstep is not None else 2.0
+        ok, detail = ctx.goto(tx, tz, timeout=timeout, arrive=_arrive)
         # 形态机要知道这一脚踩没踩实：连续"卡住"多半是贴岸太紧、
         # 直线切过了海湾，让它临时把目标离岸距离放大，往内陆退一点。
         if _mode.MODE.phase in ("approach", "coast"):
@@ -2348,27 +2479,40 @@ def ensure_light(ctx: Ctx) -> tuple[bool, str]:
 
     # 背包里有备用的就先换上：换只需要一个动作，重造要好几个。
     # 但同样只在需要光的时候换——白天备着就行。
+    # ★★ 2026-11-06 用户点破：「背包里有好几个火把，你还会造新的」——
+    # 旧版夜里"材料够绝不换备用"（L002 残渣教训）矫枉过正：换备用被跳过、
+    # 造新被 count<2 挡住、营火被 log<2 挡住，三条路全死 → 落到"摸黑捡
+    # 材料"最差一条路（夜里乱走乱捡 + 白烧材料造第 4 根）。真机铁证：
+    # D1 night「手空，包 3 火把，草 35 枝 27」→ 摸黑捡材料造新的。
+    # 现在换备用是安全的：drive 有 low_flame 硬保命（夜里 hand_fuel<0.35
+    # → ensure_light 0.98 抢过一切），换上残渣 10 秒内就会被抓回来续光，
+    # 不会再像 L002 那样举着残渣烧到黑屏。换上后当轮验货，残渣当场顶掉。
     spare = w.count("torch") - (1 if w.equipped == "torch" else 0)
     if spare > 0 and not daytime:
         ok, _ = ctx.act("equip", name="torch")
         if ok:
-            # 换完要验货：换上的这根如果也是残渣（燃料还是 <25%），那换是
-            # 无效的——继续留着会下一轮又判 low、又回来换，两根残渣火把
-            # 在手里和背包之间来回切，角色被钉在原地空转换火把（第 35 次
-            # 死亡：夜里 22 秒原地换了 30+ 次火把，既没走也没找吃，天亮
-            # 饱 36% 出去找食被猎犬带走）。换完燃料没涨就往下走，去生营火
-            # 或造新火把，别在这个分支上打转。
             w2 = ctx.refresh(force=True) or w
-            new_fuel = w2.hand_fuel
-            if new_fuel is None or new_fuel >= 0.25:
-                return True, "换上备用火把"
-            # 备用也是残渣，无效换，落回下面造新火把/生营火。
+            fuel = w2.hand_fuel
+            if fuel is not None and fuel >= 0.50:
+                return True, f"换上备用火把（燃料 {fuel:.0%}）"
+            # 备用是残渣（<50%）：有材料就立刻造新的顶掉它。这不算囤积——
+            # 走到这里说明刚换上的全是残渣，新火把是"替换"不是"库存"。
+            # 没材料才落回下面的摸黑捡材料。
+            if w2.count("cutgrass") >= 2 and w2.count("twigs") >= 2:
+                ok2, _ = ctx.act("craft", name="torch")
+                if ok2:
+                    ctx.memory.event("light", "造了火把", w2.day)
+                    w3 = ctx.refresh(force=True) or w2
+                    if (w3.equipped != "torch"
+                            or (w3.hand_fuel is not None
+                                and w3.hand_fuel < 0.30)):
+                        ctx.act("equip", name="torch")
+                    ctx.say("火把。光。安全感。")
+                    return True, "备用火把是残渣，造了新的顶上"
+            return False, "备用火把也是残渣，且材料不够造新的"
 
-    # 火把不堆叠，一把占一格。囤到 3 把就是白白吃掉 3 格背包——真机第 2 世
-    # 包里 twigs/cutgrass/axe/seeds/petals/red_cap/log/pinecone/flint + torch×3，
-    # 15 格塞满后石头金块全捡不进来。留两把（手里一把、备用一把）足够。
-    if (w.count("cutgrass") >= 2 and w.count("twigs") >= 2
-            and w.count("torch") < 2):
+    # 手空且没有备用：材料够就直接造（造完引擎自动装备）。
+    if (w.count("cutgrass") >= 2 and w.count("twigs") >= 2):
         ok, _ = ctx.act("craft", name="torch")
         if ok:
             ctx.memory.event("light", "造了火把", w.day)
@@ -2662,6 +2806,91 @@ def hunt(ctx: Ctx, radius: float = 14.0, max_kills: int = 2) -> tuple[bool, str]
     if killed == 0:
         return False, "没猎到（猎物跑了/没打中）"
     return True, f"猎到 {killed} 只，得肉"
+
+
+@skill
+def fight_spiders(ctx: Ctx, radius: float = 12.0,
+                  retreat_at: float = 0.45) -> tuple[bool, str]:
+    """主动打蜘蛛取肉（用户 17:31「要素打蜘蛛获取肉，然后做肉丸」）。
+
+    蜘蛛是 hostile，`kite` 指令会打1走1；这里只负责：
+      1. 挑最近的一只蜘蛛（不误伤别的敌对怪）；
+      2. 发 kite 循环，血低于阈值就撤；
+      3. 打完把掉落物（monstermeat / silk / spidergland）**捡干净**——
+         怪物肉是肉丸的原料，漏捡等于白打。
+
+    为什么不用通用 fight()：它打"最近任何威胁"，在蜘蛛巢边上很容易
+    被猎犬/触手带偏；而且打完不捡特定掉落物。
+    """
+    w = ctx.refresh()
+    if not w:
+        return False, "读不到状态"
+    if _torch_conflict(w):
+        return False, f"{_torch_conflict(w)}，先不打"
+
+    def spiders() -> list[dict]:
+        return [e for e in w.entities
+                if str(e.get("prefab")) in ("spider", "spider_warrior",
+                                            "spiderqueen")
+                and float(e.get("dist") or 99) <= radius]
+
+    if not spiders():
+        return True, "附近没有蜘蛛"
+    before = w.count("monstermeat")
+    ok, detail = ctx.act("kite", radius=radius, wait=1.0)
+    if not ok:
+        return False, detail
+    # 监控：血低就撤、蜘蛛清完就收工
+    for _ in range(50):
+        w = ctx.refresh()
+        if not w:
+            continue
+        if w.hp < retreat_at:
+            flee(ctx)
+            return False, f"血 {w.hp:.0%}，先撤"
+        if not spiders():
+            break
+        ctx.wait(0.6)
+    # 把掉落物捡干净：怪物肉优先，其次蛛丝/蛛腺
+    for kind in ("monstermeat", "silk", "spidergland"):
+        _pickup_kind(ctx, kind, max_dist=radius, budget=6)
+    w2 = ctx.refresh()
+    got = (w2.count("monstermeat") if w2 else before) - before
+    return True, f"打了蜘蛛，捡到怪物肉 ×{max(0, got)}（下锅做肉丸）"
+
+
+@skill
+def cook_meatballs(ctx: Ctx, slots: str = "") -> tuple[bool, str]:
+    """有锅时投 4 格食材做肉丸（怪物肉是主料）。
+
+    肉丸不是 craft 配方，是 cookpot 的 stewer 产物：
+    preparedfoods.lua:148 `tags.meat and not tags.inedible`。
+    mod 的 cookpot 指令负责 STORE 4 格 + COOK；这里只算投料并下发。
+    """
+    w = ctx.refresh()
+    if not w:
+        return False, "读不到状态"
+    if not slots:
+        ing = strategy.meatball_ingredients(w.counts)
+        if not ing:
+            return False, "背包里凑不出一份肉（打蜘蛛得 monstermeat）"
+        slots = ",".join(ing)
+    ok, detail = ctx.act("cookpot", kind=slots, wait=2.0)
+    if not ok:
+        return False, detail
+    return True, f"下锅：{slots.replace(',', '+')}"
+
+
+@skill
+def harvest_pot(ctx: Ctx) -> tuple[bool, str]:
+    """收锅里煮好的成品（肉丸）。"""
+    w = ctx.refresh()
+    if not w:
+        return False, "读不到状态"
+    ok, detail = ctx.act("harvestpot", wait=2.0)
+    if not ok:
+        return False, detail
+    return True, "收了锅里的成品"
 
 
 @skill

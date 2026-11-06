@@ -466,6 +466,9 @@ def _run_life(args, bridge: FileBridge, persona, life: int, lessons_path: Path) 
                 raise
             except Exception as e:  # noqa: BLE001 - 单个技能炸了不能拖垮整场直播
                 print(f"  !! 技能异常 {plan.skill}: {type(e).__name__}: {e}")
+                # 反复出现的 IndexError 只打类型找不到根因，把栈打出来
+                import traceback
+                traceback.print_exc()
                 brain.note_result(plan.skill, False)
                 time.sleep(0.5)
 

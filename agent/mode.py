@@ -47,25 +47,37 @@ STATE_PATH = ROOT / "logs" / "mode.json"
 
 # ---------------------------------------------------------------- 参数
 
-# 用户给的"上限"。一组 = 20（和 agent/strategy.py 的 ITEM_VALUE 对齐：
-# 草/枝/石各两组 40，碎石/金子各一组 20）。改知识库时这里要同步。
-# 金子开局往往一块都没有，所以只作顺手目标，不阻塞形态切换。
+# ★ 需求三档（用户 2026-11-06 13:08 定调：「出生地一般没有 rock。探图
+#   碰到石头地图有很多就一直采，没有也不影响探图。分清最低需求、建家
+#   需求、最好需求，不定非得死磕」）：
+#   - 最低需求 = 草/枝（火把/绳/工具，保命），出生地一定有，GATHER 死磕；
+#   - 建家需求 = 石/燧/金，出生地一般没有 rock——降到"一本+火坑底线"
+#     的充裕量，没有时靠 _gather_zero 放弃出门，碰到石地图顺路挖满；
+#   - 最好需求 = 囤满一组（ITEM_VALUE 的 target 40/20），纯顺路实现，
+#     永不作为出门/补货的门槛（drive 的池子、mine 选项分档查询 strategy
+#     .home_target）。
+# 一组 = 20（和 agent/strategy.py 的 ITEM_VALUE 对齐）。改知识库时这里要同步。
 GATHER_GOALS = {
-    "cutgrass": 40,     # 两组草
-    "twigs": 40,        # 两组树枝
-    "rocks": 40,        # 两组石头
-    "flint": 20,        # 一组碎石
-    "goldnugget": 20,   # 一组金子（不阻塞）
+    "cutgrass": 40,     # 最低需求：两组草
+    "twigs": 40,        # 最低需求：两组树枝
+    "rocks": 8,         # 建家需求：一本4+火坑2+余量（原 40 = 最好档死磕）
+    "flint": 8,         # 建家需求：镐斧底线4+余量
+    "goldnugget": 2,    # 建家需求：一本 1 块+余量（不阻塞）
 }
 CORE_GOALS = ("cutgrass", "twigs", "rocks", "flint")
 # 真机每轮 gather 约 10 秒（4 轮 × 等产物入包），160 轮 = 27 分钟才肯
 # 出门，太久了。50 轮 ≈ 8 分钟封顶；资源提前达标就立刻切形态。
-GATHER_MAX_TICKS = 50
+GATHER_MAX_TICKS = 30
 
 # 目标离岸距离（世界格）。旧 mod 的射线最小档只有 8，测不出 5；
-# 细采样（2/4/6）部署并重启游戏后会自动切到 5。
+# 细采样（2/4/6）部署并重启游戏后会自动切到细档目标。
+# ★ 用户 11:10 定调：目标是探路，不是贴岸——"离海边有一段较长的间隔，
+# 正好忽略掉锯齿地形"。等距线偏移量一大，锯齿小湾在几何上被直接抹平
+# （折线偏移本身就是低通滤波：深度 < 偏移量的凹凸滑过去），也不再频繁
+# 触发贴水退让/岬角锁定（真机 11:05 一直卡在锯齿边缘，dist 2↔8 反复）。
+# 目标 12：锯齿深度一般 4~8 格，偏移 12 刚好滑过；带内 = 目标-4 ~ +6。
 COAST_DIST_COARSE = 8
-COAST_DIST_FINE = 5
+COAST_DIST_FINE = 12
 COAST_TOL = 2               # 死区：±2 格内不做修正，避免贴着阈值抖
 # ★ 距离控制：显式角度 P 控制，不是"向量合成 + 一刀切 clamp"。
 # 旧版把 err clamp 到 ±1.5，合成方向最多朝海偏 48°，再被 22° 限幅，
@@ -76,22 +88,27 @@ COAST_TOL = 2               # 死区：±2 格内不做修正，避免贴着阈�
 # 往海靠，带内什么都不做、只走切线。上一版 err 不封顶（corr 能到 79°）
 # 等于对着海直冲，一步从 24 格冲到 2 格贴水皮，来回摆 2↔24。
 # 带宽要够宽：射线是 24 方向 × 离散档位（2/4/6/8/12/16/24/…），
-# 海岸本身也有曲率，一步 8 格就能让读数变 4~6 格。带子太窄（4~10）
+# 海岸本身也有曲率，一步 8 格就能让读数变 4~6 格。带子太窄
 # 会变成每段都在"太近→退 / 太远→靠"的来回摆，正是用户说的锯齿。
-# 用户要的是"距离海一段距离顺着走"，不是精确钉在 5 格上。
-COAST_BAND_LO = 4.0         # 低于这个才明确朝内陆退（别贴水皮）
-# 真机第 2 世 00:32：带宽 4~20 时贴水 0 次、最大转角 20°、0 掉头，
-# 但平均离岸 25 格、出现过 48 格——回岸太慢，还是偏离了"一段距离"。
-COAST_BAND_HI = 14.0        # 高于这个就往海靠（别飘到内陆去）
+COAST_BAND_LO = 4.0         # 低于这个才锁定退让（这是水皮，不是"偏近"）
 COAST_SEA_MAX = math.radians(42)   # 回岸力度加大，仍不许直冲
 COAST_LAND_MAX = math.radians(42)  # 太贴水时朝内陆退的偏角
-COAST_SEA_K = 0.45          # 往海靠的 P 系数（接近时自动减速）
+COAST_SEA_K = 2.0           # 往海靠的 P 系数（目标 12 时代加大：出带 6 格
+                            # 要 3~4 段内收回，0.45 在波浪岸收不动）
 SEA_SMOOTH = 0.25           # 海法线低通：dir 逐帧跳会带着切线一起跳
 MAX_TURN = math.radians(22)  # 带内相邻段限幅
 MAX_TURN_WIDE = math.radians(40)  # 出带时限幅
 MIN_LAP = 420               # 走够这么远才允许判"绕完一圈"
 MIN_SWEEP = math.radians(340)  # 还要真的转满一圈，不能只靠"路过起点"
 LAP_TOL = 42                # 回到起点的容差
+# ★ 绕行包络跨度门槛（2026-11-06 真机 10:51 教训）：三条件（距离/转角/
+#   回起点）全部满足却只是绕着出生点的小湾/小半岛转了一圈（1052 格、
+#   sweep 521°、轨迹全程落在 120 格跨度里）——拓扑上"绕了一段封闭岸
+#   线"，但用户要的是**绕整张地图**。绕全图一圈的包络对角线几百格，
+#   局地特征远达不到。跨度不够时判"小圈"，触发穿越脱圈。
+MIN_TOUR_SPAN = 320.0
+# 穿越脱圈的直行段数：4 格/段 × 20 = 80 格，足够穿过窄半岛/小湾。
+ESCAPE_LEGS = 20
 
 # ★ 贴水退让的方向阶梯：第一轮走陆地扇区中心（切角平分线），一轮退不
 # 出去（blocked ≥2）就 ±30°、∓30°、±60°… 换着角度侧移，绕开挡路的障碍。
@@ -182,6 +199,10 @@ class Mode:
         self.boot: int | None = None
         self.ticks = 0
         self.gather_ticks = 0
+        # 单项没涨的连续 tick 数（stocked 的"单项放弃"依据）
+        self._gather_zero: dict[str, int] = {}
+        # 上轮各核心物资的库存（"没涨"判据的基准，见 update 的 gather 分支）
+        self._gather_last: dict[str, int] = {}
         self.fine = False
         # COAST 的锁存状态
         self.side: int | None = None     # -1 海在右手 / +1 海在左手
@@ -191,6 +212,11 @@ class Mode:
         self.heading: float | None = None
         self.last_sea: float | None = None
         self.last_dist: float | None = None
+        # 离岸距离低通（海法线低通的搭档）：量化档位 8/12/16/24 跳档时
+        # 原始 dist 每段跳 4~8，投影岸点跟着跳——折线记录被跳点阈值
+        # 整体拒收（真机 11:05 目标 12 后折线冻结 pts=17、pursuit 失效、
+        # dist 16↔24 打乒乓）。平滑后的 dist 投出来的岸点是连续的。
+        self._dist_s: float | None = None
         self.coast_legs = 0
         self._restored = False
         # 连续 goto 失败次数：贴岸太紧、直线切过海湾时会被挡。失败越多，
@@ -227,6 +253,15 @@ class Mode:
         # 走（前方 look-ahead 点向内陆偏移 target），岸折目标跟着折、
         # 岸凹目标跟着凹——离岸距离由构造保证，不再靠"切线+事后修正"。
         self.coast_pts: list[tuple[float, float]] = []
+        # ★ 绕行包络（bbox）：本世巡线轨迹的外接矩形。闭合判定用它区分
+        # "绕全图一圈"和"绕出生点的小湾一圈"——三条件 + 回起点对局部
+        # 封闭岸线同样成立（真机 10:51 误判过），跨度才是硬区别。
+        # 热重启恢复时从 coast_pts 重建近似包络，比丢失好。
+        self.tour_bbox: list[float] | None = None
+        # 穿越脱圈：小圈绕满被判"不是主海岸"后，朝陆地扇区中心直走
+        # 这么多段（每段 4 格）穿过半岛/小湾，再重新贴岸巡线。
+        self.escape_legs = 0
+        self.escape_dir: float | None = None
 
     # ------------------------------------------------------------ 形态推进
     def update(self, w) -> None:
@@ -277,13 +312,32 @@ class Mode:
                         pts = d.get("coast_pts") or []
                         self.coast_pts = [(float(p[0]), float(p[1]))
                                           for p in pts][-160:]
+                        # 包络从存档恢复（比 coast_pts 重建更准），没有
+                        # 存的才从折线近似重建：热重启不该把"绕过多大
+                        # 范围"的记忆丢掉，否则小圈误判会重演。
+                        tb = d.get("tour_bbox")
+                        if (isinstance(tb, (list, tuple)) and len(tb) == 4):
+                            self.tour_bbox = [float(v) for v in tb]
+                        elif self.coast_pts:
+                            xs = [p[0] for p in self.coast_pts]
+                            zs = [p[1] for p in self.coast_pts]
+                            self.tour_bbox = [min(xs), min(zs),
+                                              max(xs), max(zs)]
                 except (OSError, ValueError, TypeError, KeyError):
                     pass
         self.ticks += 1
 
+        # 绕行包络每 tick 跟着人长：approach/coast 都是"探图"轨迹。
+        # 把人和海岸点一起收进来——岸点比人更贴岸形，包络更接近真实
+        # 绕过的大陆轮廓。
+        if self.phase in ("approach", "coast"):
+            self._grow_bbox(w.pos)
+            for q in self.coast_pts[-4:]:
+                self._grow_bbox(q)
+
         cn = w.coast_near
         if cn is not None and cn[1] <= 6:
-            self.fine = True        # 细采样档位生效了，可以用 5 格目标
+            self.fine = True        # 细采样档位生效了，可以用 12 格目标
         # 形态写盘：自检报告、我复盘、面板都能直接看到"现在在哪个形态、
         # 锁了哪个旋向、走了多远"。内核和面板是两个进程，内存读不到。
         if self.ticks % 5 == 0:
@@ -304,12 +358,25 @@ class Mode:
                     "start": list(self.start) if self.start else None,
                     "coast_pts": [[round(x, 1), round(z, 1)]
                                   for x, z in self.coast_pts[-160:]],
+                    "tour_bbox": self.tour_bbox,
+                    "escape_legs": self.escape_legs,
                 }, ensure_ascii=False), encoding="utf-8")
             except OSError:
                 pass
 
         if self.phase == "gather":
             self.gather_ticks += 1
+            # 单项为 0 计数（stocked 的"单项放弃"依据，见其 docstring）。
+            # ★ 判据是"没涨"不是"为 0"（用户 13:08 三档定调）：出生地零星
+            # 捡到 1 块石头就把计数清零，1/8 欠账永不豁免——又变成死磕。
+            # 连续 12 tick 库存没涨 = 这一带就这么多，出门路上再碰。
+            for p in CORE_GOALS:
+                cur = w.count(p)
+                if cur > self._gather_last.get(p, 0):
+                    self._gather_zero[p] = 0
+                else:
+                    self._gather_zero[p] = self._gather_zero.get(p, 0) + 1
+                self._gather_last[p] = cur
             # ★ 空转出口：背包核心物资总量连续 12 个 tick 一点没涨 = 这
             # 一带（多半是沼泽/沙滩）收不着东西。与其干等 50 轮超时、让
             # fog 航点在内陆来回折返，不如现在就去找岸开巡，路上顺手补。
@@ -348,18 +415,71 @@ class Mode:
                     and self.start is not None
                     and math.hypot(w.pos[0] - self.start[0],
                                    w.pos[1] - self.start[1]) < LAP_TOL):
-                self.laps += 1
-                self.phase = "settled"
+                span = self._tour_span()
+                if span >= MIN_TOUR_SPAN:
+                    self.laps += 1
+                    self.phase = "settled"
+                elif self.escape_legs <= 0:
+                    # ★ 小圈（真机 10:51）：距离/转角/回起点全达标，但包络
+                    # 跨度只有 ~120 格——绕的是出生点附近的小湾/小半岛。
+                    # 继续沿着折线走只会原地绕同一圈（look-ahead 的回走
+                    # 截断会把折线剪到当前位置）。判"这段岸线不是主海岸"，
+                    # 朝陆地扇区中心直穿出去，贴到别的岸再重新巡。
+                    sea_dirs = getattr(w, "sea_dirs", None) or []
+                    self.escape_dir = (_land_center(sea_dirs)
+                                       or self.heading or 0.0)
+                    self.escape_legs = ESCAPE_LEGS
+                    self._escaping = True
+                    self.start = None
+                    self.lap_dist = 0.0
+                    self.sweep = 0.0
+                    self.coast_pts = []
+                    self.shore_legs = 0
+                    self.cape_legs = 0
+                    self.ridge_legs = 0
 
     def stocked(self, w) -> bool:
-        """核心物资是不是都到上限了。"""
+        """核心物资是不是都到上限了。
+
+        ★ 单项放弃（真机 12:38 出生沼泽铁证）：rocks 0/40 这一带根本
+        没有石头，twigs 慢慢涨 → 总量在涨 → idle 出口永不触发 → 人卡
+        在沼泽里被触手反复打断，11 分钟没出门（黄昏了还在采草）。某项
+        连续 12 个 tick 一根没攒到 = 这一带没有它，出门路上捡；
+        剩余缺口 ≤1 项即视为补货完成（四项全满从来不是探路的合理代价）。
+
+        ★ 三档定调（用户 2026-11-06 13:08）：判据从"为 0"放宽为"没涨"——
+        零星捡到 1 块石头不该把放弃计数清零（1/8 欠账永不豁免 = 死磕
+        换了个马甲）。建家档目标本身已降（见 GATHER_GOALS 注释），
+        这里兜底"视野里真没有"的最后防线。
+        """
         try:
-            return all(w.count(p) >= GATHER_GOALS[p] for p in CORE_GOALS)
+            zero_stalled = {p for p, n in self._gather_zero.items()
+                            if n >= GATHER_IDLE_TICKS}
+            lack = [p for p in CORE_GOALS
+                    if w.count(p) < GATHER_GOALS[p]
+                    and p not in zero_stalled]
+            return len(lack) <= 1
         except Exception:  # noqa: BLE001
             return False
 
+    def abandoned(self, w) -> set[str]:
+        """补货放弃项：连续 12 tick 库存没涨的欠账项（判据同 stocked）。
+
+        drive 的 gather_pool 用它构建池子——放弃项留在池子里会让
+        gather_pool 持续追"这一带根本没有"的资源（真机 rocks 0/40
+        在沼泽里把人拽来拽去），即使 stocked 已判可出门。
+        """
+        return {p for p, n in self._gather_zero.items()
+                if n >= GATHER_IDLE_TICKS and w.count(p) < GATHER_GOALS.get(p, 0)}
+
     def target_dist(self) -> int:
         return COAST_DIST_FINE if self.fine else COAST_DIST_COARSE
+
+    def _record_gate(self) -> float:
+        """折线记录的距离门控：冷启动放宽、攒够收紧（见调用处注释）。"""
+        if len(self.coast_pts) < 5:
+            return self.target_dist() * 4.0
+        return self.target_dist() + 14.0
 
     def _enter_coast(self, w, cn: tuple[int, int]) -> None:
         self.phase = "coast"
@@ -376,6 +496,24 @@ class Mode:
         self.heading = _coast_tangent(sea, self.side)
         self.last_sea = sea
         self.last_dist = float(cn[1])
+
+    def _grow_bbox(self, p: tuple[float, float]) -> None:
+        """把一个点收进绕行包络。"""
+        if self.tour_bbox is None:
+            self.tour_bbox = [p[0], p[1], p[0], p[1]]
+            return
+        b = self.tour_bbox
+        b[0] = min(b[0], p[0])
+        b[1] = min(b[1], p[1])
+        b[2] = max(b[2], p[0])
+        b[3] = max(b[3], p[1])
+
+    def _tour_span(self) -> float:
+        """绕行包络的对角线长度。没数据算 0。"""
+        if self.tour_bbox is None:
+            return 0.0
+        b = self.tour_bbox
+        return math.hypot(b[2] - b[0], b[3] - b[1])
 
     # ------------------------------------------------------------ 撞墙反馈
     def note_ok(self) -> None:
@@ -425,16 +563,48 @@ class Mode:
         px, pz = w.pos
         cn = w.coast_near
         side = self.side if self.side is not None else -1
+        # ★ 穿越脱圈（小圈误判的出口）：锁一个方向直走 80 格穿过半岛/
+        # 小湾。直走期间不做贴水校验（_avoid_water 会把人推回圈里），
+        # 也不重新判岬角/贴水；撞海导致 goto 失败时 blocked_legs 会把
+        # 步长拉大，硬穿。走完回正常巡线（start/lap/sweep 已清零，
+        # bbox 保留累积——它是"本世探过多大范围"的硬记忆）。
+        if self.escape_legs > 0:
+            self.escape_legs -= 1
+            # 折线记录：同正常分支的分级门控（escape 期间沿用平滑值投影）。
+            if cn is not None and cn[1] <= self._record_gate():
+                s_dir = self.last_sea if self.last_sea is not None \
+                    else math.radians(cn[0])
+                s_d = self._dist_s if self._dist_s is not None else float(cn[1])
+                self._record_coast(px, pz, s_dir, s_d)
+            ang = self.escape_dir
+            if ang is None:
+                ang = self.heading or 0.0
+            # 只有 escape_dir 还在指着水时才换向（走之前已经算过
+            # land_center，单帧海方向跳档不改道）。
+            ang = _limit_turn(self.heading, ang, math.radians(60))
+            if self.heading is not None:
+                self.sweep += (ang - self.heading + math.pi) % (2 * math.pi) - math.pi
+            self.heading = ang
+            self.coast_legs += 1
+            self.lap_dist += leg
+            if self.escape_legs == 0:
+                # 穿越结束：重新记起点巡线。bbox 不清——它是跨圈的。
+                self.start = None
+                self.lap_dist = 0.0
+                self.sweep = 0.0
+                self.coast_pts = []
+                self._escaping = False
+            return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
         # 连续撞墙时临时把目标距离放大，让修正向量把人往内陆推；
         # 走通一段就归零，回到用户要的五步。
         target = self.target_dist() + min(9.0, self.blocked_legs * 1.8)
-        # ★ 高频重采样（用户 08:03：取样取快一点）：8 格一段时海岸一凹
-        # 弦就切进内陆。缩到 4 格，每 4 格重测一次岸形重定方向，跟随
-        # 误差减半、每格转率翻倍。
-        leg = min(leg, 4.0)
-
-        if cn is not None:
-            self._record_coast(px, pz, math.radians(cn[0]), float(cn[1]))
+        # ★ 高频重采样 vs 决策开销的平衡：4 格太碎（goto 每段固定开销
+        # ~1.5s，arrive 截短后净速 0.8 格/秒，"走一步卡一步"），6 格提速
+        # 2.4 倍后仍显慢（用户 12:24"跑得很慢"）。前瞻等距线（sea_rays
+        # 看 12~18 格外的岸形）给了提前量，段长可以拉到 8：方向前瞻
+        # 弯曲，不会像纯切线 8 格那样在凹岸切弦。pursuit 目标在 2~3 段
+        # 外，段内方向一致性也更高。
+        leg = min(leg, 8.0)
 
         if cn is not None:
             sea = math.radians(cn[0])
@@ -451,7 +621,25 @@ class Mode:
                 # 真实大拐弯跟得上，单帧噪声也抖不动。
                 dsea = max(-math.radians(60), min(math.radians(60), dsea))
                 sea = (self.last_sea + SEA_SMOOTH * dsea) % (2 * math.pi)
+            # ★ 离岸距离低通：量化档 8/12/16/24 跳档时原始 dist 每段跳
+            # 4~8 格，投影岸点跟着瞬移，折线记录被跳点阈值整体拒收
+            # （真机 11:05 目标 12 后折线冻结 pts=17、pursuit 失效、
+            # dist 16↔24 打乒乓）。平滑值投出的岸点才连续。
+            if self._dist_s is None or abs(dist - self._dist_s) > 24.0:
+                self._dist_s = dist     # 冷启动/真跳海岸：直接跟上
+            else:
+                self._dist_s += SEA_SMOOTH * (dist - self._dist_s)
             self.last_sea, self.last_dist = sea, dist
+            # 折线记录门控（分级）：只记"够近"的测量。旧门控 ≤ 目标+6
+            # （12+6=18）在目标 12 下是**死锁**——量化桶序列 8/12/16/24，
+            # 真机实测恒为 24，永远进不了门 → 折线饿死 pts=2 → pursuit
+            # 永远退回切线 → 方向逐段摆 → "走一步卡一步"+锯齿贴边。
+            # 分级：折线还没攒起来（<5 点，冷启动/热重启）放宽到 ×4，
+            # 桶 24/48 都能进——投影误差大（dist=48 时横误差 ≤12 格）
+            # 但 pursuit 有 look-ahead 平滑，先让折线活起来要紧；
+            # 攒够了收紧到 目标+14（26），桶 24 能进、48+ 的远测量拒收。
+            if dist <= self._record_gate():
+                self._record_coast(px, pz, sea, self._dist_s)
         else:
             # 这一帧射线没扫到海（海湾拐角 / 短暂离岸太远）。
             # 不许因此重选旋向，也不许掉头：沿上一次的海法线继续走，
@@ -555,8 +743,11 @@ class Mode:
 
         tangent = _coast_tangent(sea, side)
         # 撞墙时 target 会被临时放大，带宽跟着整体往内陆挪。
-        band_lo = max(3.0, COAST_BAND_LO + (target - 5.0))
-        band_hi = COAST_BAND_HI + (target - 5.0)
+        # ★ 带宽相对目标定义（目标 12，旧公式按 5 基线硬编码会算出怪带）：
+        # 带内 = 目标-4 ~ 目标+6（12 → 8~18）。锯齿小湾深 4~8 格，
+        # 带 lo=8 意味着滑过锯齿时根本不触发修正。
+        band_lo = max(COAST_BAND_LO + 1.0, target - 4.0)
+        band_hi = target + 6.0
         if dist < band_lo:
             # 兜底：上面锁定段刚走完、还没退够时继续朝内陆。
             corr = -COAST_LAND_MAX
@@ -568,11 +759,15 @@ class Mode:
             # 收回来，因为海法线有低通滞后；最近岸点才是真最短回岸路径。
             # 折线不可用才退回海法线。这跟"在近处对着海直冲到 2 格"是
             # 两回事——那时 dist<4 有 shore_legs 锁定退让接管。
+            # ★ 半径 70→150（用户 11:13：捡物资跑远了要回到离开海岸线的
+            # 位置重新边界探索）：折线本身保留 150 半径，守卫半径跟上，
+            # 否则补货池跑远一趟回来，折线明明记得岸却判"不可用"，人
+            # 只能朝海方向瞎摸。
             back = None
             if len(self.coast_pts) >= 3:
                 bpt = min(self.coast_pts,
                           key=lambda q: (q[0] - px) ** 2 + (q[1] - pz) ** 2)
-                if math.hypot(bpt[0] - px, bpt[1] - pz) < 70.0:
+                if math.hypot(bpt[0] - px, bpt[1] - pz) < 150.0:
                     back = bpt
             raw_ang = (math.atan2(back[1] - pz, back[0] - px) % (2 * math.pi)
                        if back is not None else sea)
@@ -589,7 +784,21 @@ class Mode:
             # 它凹你也凹，距离严格保持一致"）。目标点 = 岸线折线上前方
             # look-ahead 处的点向内陆偏移 target——岸的形状直接进目标，
             # 不再是"切线+事后距离修正"（后者在岸凹时把弦切进内陆）。
-            goal = self._pursuit_target((px, pz), target)
+            # ★ 12:24 用户定调"看清未来两三步"：mod 升级后有 sea_rays
+            # （24 方向海距），前瞻目标优先——它拿的是**未来**的岸形；
+            # 折线 pursuit 只有走过的岸，作兜底。mod 未升级时行为不变。
+            goal = self._ahead_goal(w, target)
+            if goal is None and self.target_dist() <= 8:
+                goal = self._pursuit_target((px, pz), target)
+            if goal is not None and self.heading is not None:
+                # ★ 前向守卫：目标在身后 >120° = 折线噪声造成的回头路，
+                # 本段宁可走切线也别调头——切线有海法线低通，方向连续；
+                # 真机 11:05 东西向来回折返（每轮 15 秒净进度≈0、
+                # sweep 419°/312 格全是无效摆动）就是目标逐轮翻面。
+                rel = abs((math.atan2(goal[1] - pz, goal[0] - px)
+                           - self.heading + math.pi) % (2 * math.pi) - math.pi)
+                if rel > math.radians(120):
+                    goal = None
             if goal is not None:
                 gx, gz = goal
                 ang = math.atan2(gz - pz, gx - px) % (2 * math.pi)
@@ -604,29 +813,16 @@ class Mode:
                 self.coast_legs += 1
                 self.lap_dist += leg
                 return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
-            # 折线还没攒起来（刚起步/热重启后重建）：退回旧方案——
-            # 切线 + 距离带修正。
-            if dist > COAST_BAND_HI and not sea_dirs:
-                # ★ 8 格内没有海 = 人不在岸线附近（真机 08:24：离岸 16~24
-                # 恒定 14+ 段，切线+42° 修正让人**背着海平行走**，把饥饿
-                # 全烧在路上）。此时"顺切线慢慢靠"没有意义，直接朝最近
-                # 海方向走——那是回岸最短路；dist 进带内后 pursuit 接管。
-                ang = math.radians(float(cn[0])) % (2 * math.pi)
-                cap = MAX_TURN_WIDE
-                ang = _limit_turn(self.heading, ang, cap)
-                ang = _avoid_water(ang, sea, sea_dirs, self.heading)
-                if (self.heading is not None
-                        and abs(dist - self.target_dist()) <= COAST_TOL * 4):
-                    self.sweep += ((ang - self.heading + math.pi)
-                                   % (2 * math.pi) - math.pi)
-                self.heading = ang
-                self.coast_legs += 1
-                self.lap_dist += leg
-                return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
-            if dist > COAST_BAND_HI:
-                err = min(2.0, (dist - band_hi) / max(1.0, target))
+            # 折线不可用 / pursuit 停用：切线 + 距离带修正。
+            # ★ 死区控制：误差用连续低通 _dist_s（量化桶 16/24 骑在带边
+            # 会打出振荡），且**死区 = 目标±4**而不是带边——corr 若等出带
+            # 才启动，切线漂移和修正力在带边打平，平衡点悬在 17~20（离线
+            # 超带 100+ 段）；从 target+4 就开始收，平衡点落在 ~14。
+            d_c = self._dist_s if self._dist_s is not None else dist
+            if d_c > target + 4.0:
+                err = min(2.0, (d_c - target - 4.0) / max(1.0, target))
                 corr = min(COAST_SEA_MAX, math.atan(COAST_SEA_K * err))
-                cap = MAX_TURN_WIDE
+                cap = MAX_TURN_WIDE if dist > band_hi else MAX_TURN
             else:
                 corr = 0.0
                 cap = MAX_TURN
@@ -662,20 +858,53 @@ class Mode:
             d = math.hypot(x - lx, z - lz)
             if d < 0.8:
                 return          # 同一份 state 快照，别堆重复点
-            # 阈值随离岸距离放宽：人离岸 24 格时相邻岸点间距天然 ~20，
-            # 固定 12 会把折线饿死（真机 08:24：折线 <3 点、pursuit 失效、
-            # 人背着海平行走了 14+ 段）。
-            if d > max(12.0, dist * 0.8):
+            # 阈值随离岸距离放宽：量化档位步长（8/12/16/24）加上人每段
+            # 走 4 格，投影岸点单段最多动 ~14；目标 12 时代固定 12 会把
+            # 正常记录整体拒收（折线冻结、pursuit 失效）。1.2×dist 上限
+            # 仍然拦得住"岸点瞬移"级别的真噪声。
+            if d > max(16.0, dist * 1.4):
                 return          # 跳点：快照漂移或射线噪声，岸点不会瞬移
+            # ★ 前向单调检查（用户 11:10：目标是探路，锯齿地形要忽略）：
+            # 贴岸走时海岸曲率每段（4 格）最多转几十度，新点方向相对上
+            # 一段倒退 >100° = 射线跳档造成的折返噪声（真机 11:05 折线
+            # 尾部来回横跳的来源）。直接丢弃——折线跟宏观趋势，不跟锯齿，
+            # 这正是"等距线偏移抹平锯齿"在数据源头的另一半。
+            if len(pts) >= 2 and d >= 1.5:
+                ax, az = pts[-2]
+                seg_ang = math.atan2(lz - az, lx - ax)
+                new_ang = math.atan2(z - lz, x - lx)
+                if (abs((new_ang - seg_ang + math.pi) % (2 * math.pi)
+                        - math.pi) > math.radians(100)):
+                    return
         if len(pts) >= 4:
             best_i, best_d = 0, 1e18
             for i, (qx, qz) in enumerate(pts):
                 dd = (qx - x) ** 2 + (qz - z) ** 2
                 if dd < best_d:
                     best_d, best_i = dd, i
-            # 新点落在折线中段（不在末尾附近）= 在往回走
-            if best_i < len(pts) - 2 and best_d < 36.0:
-                del pts[best_i + 1:]
+            # 新点落在折线中段（不在末尾附近）= 在往回走。
+            # ★ 离末点 ≤8 格的新点永远当"前进"处理：绕岛时海方向 24
+            # 档跳档会让新岸点偶然落回前面某点 6 格内（量化噪声），旧
+            # 条件一触发就把半条折线剪秃（离线抓到 pts 24→3），look-
+            # ahead 窗口跟着缩、方向噪声放大。真回走时新点离末点至少
+            # 几步远，8 格门槛不伤真截断。
+            if (best_i < len(pts) - 2 and best_d < 36.0 and d > 8.0):
+                # ★ 方向验证（真机 12:52：79 段才 6 个点）。锯齿岸 + dist
+                # 桶跳让新投影点**偶然靠近中段**——只看距离就截断，折线
+                # 被剪成 2~3 个点的秃尾巴，pursuit 永远没米下锅。真回走
+                # 的几何特征：新点朝"最近点→末点"的**后方**偏（人在往
+                # 回走）。用新点相对该方向的投影判：负 = 回走才剪；正 =
+                # 只是靠近中段的正常前进点，照常追加。
+                fx = pts[-1][0] - pts[best_i][0]
+                fz = pts[-1][1] - pts[best_i][1]
+                L = math.hypot(fx, fz)
+                trunc = False
+                if L > 4.0:
+                    dot = ((x - pts[-1][0]) * fx
+                           + (z - pts[-1][1]) * fz) / (L * (d + 1e-6))
+                    trunc = dot < -0.2     # 新点明显朝折线后方 = 真回走
+                if trunc:
+                    del pts[best_i + 1:]
         pts.append((x, z))
         # 只留附近的岸线：太老的点对当前决策无用，还拖慢查找
         while pts and math.hypot(pts[0][0] - px, pts[0][1] - pz) > 150.0:
@@ -683,10 +912,73 @@ class Mode:
         if len(pts) > 320:
             del pts[:80]
 
+    def _ahead_goal(self, w, target: float) -> tuple[float, float] | None:
+        """前瞻等距线目标：用 sea_rays（24 方向海距）重建**前方**岸线。
+
+        用户 12:24 定调："并不是走当前的路就看不到未来的路，刚开始就
+        能看清楚未来两三步——在这步内折返时，就能预见到接下来要折返
+        回去。"数据基础：mod 每 2 秒的射线扫描本来就算出每方向第一块
+        海的距离，旧版扔掉只留 coast_near 最近一个，Python 只能"走一截
+        看一截"——小凸起收回去时（前方射线距离骤增）人平走着忽然 90°
+        拐进内陆，走出去好远才发现要折返。
+
+        实现：射线上的等距线点 = 人 + ray × (r - target)（岸点沿射线
+        往回缩 target，因为射线近似垂直岸线）。候选按**与切线的夹角**
+        打分（越贴切线越好）——切线由 _coast_tangent(sea, side) 给出，
+        绕行语义天然正确，不依赖"sweep 累计符号"这种间接推断（真机
+        12:52 曾用 rel*sign 过滤把"指向海的回带目标"全部拒掉，前瞻
+        恒 None 退回切线，折线饿死 + sweep 翻正）。
+
+        mod 未升级（sea_rays 空）返回 None，调用方退回折线 pursuit，
+        行为与旧版完全一致。
+        """
+        rays = getattr(w, "sea_rays", None)
+        if not rays or len(rays) < 8:
+            return None
+        px, pz = w.pos
+        sea = self.last_sea
+        if sea is None or self.heading is None:
+            return None
+        side = self.side if self.side is not None else -1
+        tangent = _coast_tangent(sea, side)
+        best = None
+        for deg, r in rays.items():
+            # 岸在脚下（r-target 无意义）或太远（15° 弧误差被距离放大
+            # 到 >15 格）的射线不收；等距线点至少要在人前方 4 格。
+            if r < target + 4.0 or r > 60.0:
+                continue
+            a = math.radians(deg)
+            gx = px + math.cos(a) * (r - target)
+            gz = pz + math.sin(a) * (r - target)
+            # 与切线夹角小（±60°）= 沿岸方向的候选；与 heading 夹角
+            # >110° = 身后，不选（掉头由守卫拒绝，这里也不给它机会）。
+            ga = math.atan2(gz - pz, gx - px)
+            rel_t = abs((ga - tangent + math.pi) % (2 * math.pi) - math.pi)
+            rel_h = (ga - self.heading + math.pi) % (2 * math.pi) - math.pi
+            # 与 heading 夹角 >75° 也拒：小岛（R=24）的"对面岸"候选会
+            # 从人脚下横穿岛心（rel_h~90°），不挡它人就被吸进岛心贴水
+            # （离线小岛 19% 贴水 149 的成因）。
+            if rel_t > math.radians(60) or abs(rel_h) > math.radians(75):
+                continue
+            if best is None or rel_t < best[0]:
+                best = (rel_t, gx, gz)
+        if best is None:
+            return None
+        return (best[1], best[2])
+
     def _pursuit_target(self, pos: tuple[float, float],
                         target: float) -> tuple[float, float] | None:
-        """海岸线等距线上的追踪点：折线上前方 look-ahead 处的岸点，
-        向内陆法向偏移 target。折线不可信时返回 None（调用方退回切线）。"""
+        """海岸线**等距线**上的追踪点（多边形内缩的开放折线版）。
+
+        用户 09:00 定调：「不规则多边形内部如何画一个等比例缩小的新
+        多边形，沿海岸线走就是走在这个缩小多边形的边上。」这正是计算
+        几何的 polygon inward offset：对海岸折线**逐段**做内陆侧平行
+        偏移，相邻偏移线求交点（miter join）串成偏移折线——岸折目标
+        跟着折、岸凹目标跟着凹，尖角处 miter 自动外推保持距离。旧版
+        只对 look-ahead 单点做法向偏移，折线一拐弯那个法向就过时了。
+        miter 长度限幅 2.5d：超过就退化成 bevel（两偏移端点的中点），
+        防止量化噪声造成的锐角把交点推到天边。折线不可信返回 None。
+        """
         pts = self.coast_pts
         if len(pts) < 3:
             return None
@@ -698,31 +990,158 @@ class Mode:
                 best_d, best_i = dd, i
         if best_d > 30.0 ** 2:
             return None         # 人离折线太远，折线多半过期
-        # 沿折线向前累计弧长到 look-ahead（6 格 ≈ 1.5 段）。太近的目标
-        # 会让人贴着噪声点打转，太远又开始切弯——6 格是段长的 1.5 倍。
-        la = 6.0
+        # ★ 先估投影点附近的平均点距（24 方向跳档时点距可达 ~10 格）：
+        # look-ahead 与窗口预算都按它自适应，保证窗口弧长恒覆盖
+        # want = s_pre + la（旧版固定 18 格预算在点距大时不够，插值
+        # 恒落窗外、目标逐帧跳到窗口末端，方向跟着摆）。
+        pavg = 6.0
+        segs = []
+        for k in range(best_i, min(len(pts) - 1, best_i + 3)):
+            segs.append(math.hypot(pts[k + 1][0] - pts[k][0],
+                                   pts[k + 1][1] - pts[k][1]))
+        if segs:
+            pavg = max(1.0, sum(segs) / len(segs))
+        # ★ look-ahead 自适应（用户 12:24："至少能看清楚未来两三步"）：
+        # 旧版 6 格 = 1 段，凸起收回去时目标刚过凸包顶点，人已经拐进
+        # 内陆了。拉到 2~3 段（12~18 格）：目标点提前落在凸起**之后**
+        # 的等距线上，方向提前预弯；miter/bevel 在偏移线里已把尖角
+        # 圆滑化，la 长一点反而更稳（目标被多段平均）。
+        la = max(12.0, min(18.0, 2.2 * pavg))
+        # 偏移窗口：从人投影点往前退 2 个点（保证当前所在段的偏移线
+        # 覆盖到人脚下），按"投影前弧长上限 2 点距 + la + 余量"推进。
+        i0 = max(0, best_i - 2)
         acc = 0.0
-        j = best_i
-        while acc < la and j + 1 < len(pts):
+        j = i0
+        while acc < 2.0 * pavg + la + 4.0 and j + 1 < len(pts):
             acc += math.hypot(pts[j + 1][0] - pts[j][0],
                               pts[j + 1][1] - pts[j][1])
             j += 1
-        if acc < 0.5 or j == best_i:
+        if j <= i0:
             return None
-        # 岸线局部切线：跨两个点取平均方向，抗单点量化噪声
-        k = j - 2 if j - 2 >= best_i else j - 1
-        seg = math.hypot(pts[j][0] - pts[k][0], pts[j][1] - pts[k][1])
-        if seg < 1e-6:
+        win = pts[i0:j + 1]
+        off = self._offset_polyline(win, target)
+        if off is None or len(off) < 2:
             return None
-        tx = (pts[j][0] - pts[k][0]) / seg
-        tz = (pts[j][1] - pts[k][1]) / seg
+        # ★ look-ahead 从**人的投影点**起算，不从窗口起点：窗口比投影
+        # 提前 2 个点是为了让偏移线覆盖人脚下，若从窗口起点累计弧长，
+        # 目标点会落后约 2 个点距（离岸远时点距 ~8 格），弯道必然内割。
+        # 投影点在偏移折线上的对应弧长 = 原折线 i0→best_i 的弧长
+        # （凹侧偏移线略短、凸侧略长，6 格 look-ahead 下误差可忽略）。
+        s_pre = 0.0
+        for k in range(i0, min(best_i, j)):
+            s_pre += math.hypot(pts[k + 1][0] - pts[k][0],
+                                pts[k + 1][1] - pts[k][1])
+        want = s_pre + la
+        acc = 0.0
+        for i in range(len(off) - 1):
+            seg = math.hypot(off[i + 1][0] - off[i][0],
+                             off[i + 1][1] - off[i][1])
+            if acc + seg >= want:
+                if seg < 1e-6:
+                    return off[i]
+                t = (want - acc) / seg
+                return (off[i][0] + (off[i + 1][0] - off[i][0]) * t,
+                        off[i][1] + (off[i + 1][1] - off[i][1]) * t)
+            acc += seg
+        # ★ 折线前方未知（look-ahead 超出已知岸点：湾底起步岸线退让、
+        # 或跳点丢弃留下空洞）：沿 offset 末段方向**外推**到 want。
+        # 方向连续不跳变、保留法向信息；返回 None 退切线会在弯道走弦
+        # （离线：正常海岸 98%→84% 蛇形回潮），返回窗口末端则逐帧跳。
+        if len(off) >= 2 and want > acc:
+            dx = off[-1][0] - off[-2][0]
+            dz = off[-1][1] - off[-2][1]
+            L = math.hypot(dx, dz)
+            if L > 1e-6:
+                ext = min(want - acc, la)
+                return (off[-1][0] + dx / L * ext,
+                        off[-1][1] + dz / L * ext)
+        return None
+
+    def _offset_polyline(self, pts: list[tuple[float, float]],
+                         d: float) -> list[tuple[float, float]] | None:
+        """把折线向内陆侧平行偏移 d：逐段偏移线 + 相邻求交（miter）。
+
+        这是"多边形等距内缩"在开放折线上的实现。返回与 pts 等长的
+        偏移点列；零长段被剔除，法向全部无效时返回 None。
+        """
+        n = len(pts)
+        if n < 2:
+            return None
         side = self.side if self.side is not None else -1
-        # 内陆法向 = 切线旋转 side*90°（与 _coast_tangent 的号约定一致：
-        # side=-1 时切线=海法线-90°，内陆=切线再-90°=海法线-180° ✓）
-        th = side * math.pi / 2
-        nx = tx * math.cos(th) - tz * math.sin(th)
-        nz = tx * math.sin(th) + tz * math.cos(th)
-        return (pts[j][0] + nx * target, pts[j][1] + nz * target)
+        th = side * math.pi / 2      # 内陆法向的旋转角（与切线约定一致）
+        # 每段的单位内陆法向（零长段记 None，取点时跳过）
+        norms: list[tuple[float, float] | None] = []
+        for i in range(n - 1):
+            dx = pts[i + 1][0] - pts[i][0]
+            dz = pts[i + 1][1] - pts[i][1]
+            L = math.hypot(dx, dz)
+            if L < 1e-6:
+                norms.append(None)
+                continue
+            tx, tz = dx / L, dz / L
+            norms.append((tx * math.cos(th) - tz * math.sin(th),
+                          tx * math.sin(th) + tz * math.cos(th)))
+        if all(v is None for v in norms):
+            return None
+
+        def shifted(i: int) -> tuple[float, float] | None:
+            """段 i 的偏移线：起点 pts[i]+d*n_i（None=零长段）。"""
+            nv = norms[i]
+            return None if nv is None else (
+                pts[i][0] + nv[0] * d, pts[i][1] + nv[1] * d)
+
+        out: list[tuple[float, float]] = []
+        for i in range(n):
+            # 顶点 i 的偏移 = 左侧最近有效段的偏移线 与 右侧最近有效段
+            # 的偏移线 的交点；端点没有一侧时直接用另一侧的法向。
+            li = next((k for k in range(i - 1, -1, -1) if norms[k]), None)
+            ri = next((k for k in range(i, n - 1) if norms[k]), None)
+            if li is None and ri is None:
+                continue
+            if li is None:
+                nv = norms[ri]
+                out.append((pts[i][0] + nv[0] * d, pts[i][1] + nv[1] * d))
+                continue
+            if ri is None:
+                nv = norms[li]
+                out.append((pts[i][0] + nv[0] * d, pts[i][1] + nv[1] * d))
+                continue
+            # 线1 过 A=pts[li]+d*n_li 方向 t_li；线2 过 B=pts[i]+d*n_ri
+            # 方向 t_ri。解 A + s*t_li = B + u*t_ri。
+            nv1, nv2 = norms[li], norms[ri]
+            ax, az = pts[li][0] + nv1[0] * d, pts[li][1] + nv1[1] * d
+            bx, bz = pts[i][0] + nv2[0] * d, pts[i][1] + nv2[1] * d
+            dx1 = pts[li + 1][0] - pts[li][0]
+            dz1 = pts[li + 1][1] - pts[li][1]
+            dx2 = pts[ri + 1][0] - pts[ri][0]
+            dz2 = pts[ri + 1][1] - pts[ri][1]
+            det = dx1 * (-dz2) - (-dx2) * dz1   # cross(t1, t2) 的 z 分量
+            if abs(det) < 1e-9:
+                # 近平行：bevel 中点，别让 miter 飞出去
+                mx = (ax + bx) / 2
+                mz = (az + bz) / 2
+            else:
+                s = ((bx - ax) * (-dz2) - (bz - az) * (-dx2)) / det
+                mx, mz = ax + dx1 * s, az + dz1 * s
+                # miter 限幅：交点离原顶点太远 = 尖角，退化成 bevel
+                if math.hypot(mx - pts[i][0], mz - pts[i][1]) > 2.5 * d:
+                    mx, mz = (ax + bx) / 2, (az + bz) / 2
+            # ★ 前进性检查（Clipper 处理自交的最简近似）：凹湾曲率半径
+            # 小于偏移距离时，等距线在数学上自交出现尖点，目标点会跳到
+            # 人身后，pursuit 从此原地打转（急湾离线 240 段扫出 2226°）。
+            # 窗口内相邻 offset 点必须沿原折线前进方向单调推进，倒退的
+            # 点 clamp 到"贴着前点沿原方向半格"，等距线在窄处剪断重接。
+            # （i=0 是窗口端点，没有前点，跳过。）
+            if out and i > 0:
+                qx, qz = out[-1]
+                fwd = (pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1])
+                L = math.hypot(*fwd)
+                if L > 1e-6:
+                    fx, fz = fwd[0] / L, fwd[1] / L
+                    if (mx - qx) * fx + (mz - qz) * fz < 0.0:
+                        mx, mz = qx + fx * 0.5, qz + fz * 0.5
+            out.append((mx, mz))
+        return out if len(out) >= 2 else None
 
     # ------------------------------------------------------------ 报告
     def summary(self) -> str:
@@ -731,9 +1150,10 @@ class Mode:
                                                                 self.phase)
         if self.phase == "coast":
             turn = "逆时针" if self.side == -1 else "顺时针"
+            t = self.target_dist()
             return (f"{name} · 锁定{turn} · 保持离岸 "
-                    f"{COAST_BAND_LO:.0f}~{COAST_BAND_HI:.0f} 格"
-                    f"（实测 {self.last_dist}）/ 已走 {self.lap_dist:.0f} 格"
+                    f"{max(COAST_BAND_LO + 1.0, t - 4.0):.0f}~{t + 6.0:.0f} 格"
+                    f"（目标 {t}，实测 {self.last_dist}）/ 已走 {self.lap_dist:.0f} 格"
                     f" / 累计转角 {math.degrees(self.sweep):.0f}°"
                     f" / 完成 {self.laps} 圈")
         return name

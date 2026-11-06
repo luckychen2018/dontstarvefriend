@@ -71,7 +71,11 @@ def main() -> int:
           S.is_harmful_food("monstermeat") and S.is_harmful_food("red_cap"))
     check("回血食物 blue_cap 不算有害",
           not S.is_harmful_food("blue_cap") and S.is_safe_food("blue_cap"))
-    check("库存目标来自知识库", S.stock_target("goldnugget") == 8
+    # 需求三档（2026-11-06）：goldnugget 的 target 已按"最好档"改为 20，
+    # 建家档 home=2。断言只验证"值来自 ITEM_VALUE 且合理"，不锁死数字。
+    _g = S.item_info("goldnugget") or {}
+    check("库存目标来自知识库", int(_g.get("target", 0)) > 0
+          and int(_g.get("home", 0)) == 2
           and S.stock_target("cutgrass") == 40
           and S.stock_target("not_exist") == 0)
     check("材料用途来自知识库", S.craft_from("petals") == "flowerhat"

@@ -84,6 +84,28 @@ class World:
             return []
 
     @property
+    def sea_rays(self) -> dict[int, float]:
+        """24 方向各自"第一块海的距离"（15° 步长，0 = 该方向 340 格内没海）。
+
+        mod 每 2 秒的射线扫描本来就算出了每个方向的海距，旧版只输出
+        coast_near 全局最近一个——前方岸线的形状信息全被扔掉，Python
+        只能"走一截看一截"（小凸起收回去时 90° 拐进内陆）。有了每方向
+        海距，mode 能把 dist≤40 的前方岸点拼进海岸折线，等距线提前预弯。
+
+        mod 未升级（旧 state.json）时该字段缺失 → 空表，mode 自动退回
+        纯折线 pursuit，行为与旧版一致。
+        """
+        try:
+            rays = self.ground.get("sea_rays")
+            if not isinstance(rays, list):
+                return {}
+            return {i * 15: float(r)
+                    for i, r in enumerate(rays)
+                    if isinstance(r, (int, float)) and r > 0}
+        except (TypeError, ValueError):
+            return {}
+
+    @property
     def coast_near(self) -> tuple[int, int] | None:
         """最近的海岸点 (方向角度°, 距离格)，来自 mod 的 24 方向射线扫描。
 
@@ -238,20 +260,28 @@ class World:
             n = 1  # 手上的东西不在背包格子里
         return n
 
+    # ★ 只能下锅、绝不能生吃/烤了吃的肉（用户 17:31「打蜘蛛获取肉，做肉丸吃」）。
+    #   FOOD_WORDS 里有 "meat" 子串，会把 monstermeat 也算进 bag_food()，
+    #   cook_and_eat 于是拿它当救命粮吃下去（-20血 -15智）。怪物肉的
+    #   唯一正确用途是 cookpot → 肉丸，见 knowledge/strategy/progression.md。
+    POT_ONLY = ("monstermeat", "monstermeat_cooked")
+
+    def _is_food(self, name: str) -> bool:
+        return (name not in JUNK and name not in self.POT_ONLY
+                and any(w in name for w in FOOD_WORDS))
+
     def bag_food(self) -> list[str]:
         """背包里的食物（按格子去重）。
 
         注意这是"有哪些格子装着食物"，不是"有几个食物"。
         要数量用 food_total()——一堆 4 颗浆果只占一个格子。
         """
-        return [x for x in self.inventory
-                if x not in JUNK and any(w in x for w in FOOD_WORDS)]
+        return [x for x in self.inventory if self._is_food(x)]
 
     @property
     def food_total(self) -> int:
         c = self.counts
-        return sum(n for name, n in c.items()
-                   if name not in JUNK and any(w in name for w in FOOD_WORDS))
+        return sum(n for name, n in c.items() if self._is_food(name))
 
     def food_effect(self, prefab: str) -> dict | None:
         """这件食物的真实效果 {health, hunger, sanity, type}。
@@ -440,6 +470,25 @@ class World:
         out = []
         for e in self.entities:
             if str(e.get("prefab")) != "rock2":
+                continue
+            if float(e.get("dist") or 99) > radius:
+                continue
+            out.append(e)
+        out.sort(key=lambda e: float(e.get("dist") or 99))
+        return out
+
+    def rock_boulders(self, radius: float = 18.0) -> list[dict]:
+        """附近可挖的岩石矿（rock1 普通/rock2 金矿/rock_ice 冰矿）。
+
+        "石地图"判定用：视野内有 ≥2 块岩石 ≈ 路过矿区，值得停一站把
+        建家档石头挖满；视野内没有 = 这一带不是石地图，挖矿选项直接
+        让位给探图（用户 2026-11-06 13:08 定调：碰到石头地图有很多就
+        一直采，没有也不影响探图，不死磕）。
+        """
+        out = []
+        for e in self.entities:
+            pf = str(e.get("prefab") or "")
+            if pf not in ("rock1", "rock2", "rock_ice"):
                 continue
             if float(e.get("dist") or 99) > radius:
                 continue

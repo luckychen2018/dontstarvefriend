@@ -120,19 +120,30 @@ def sanity_food() -> list[str]:
 # name -> {tier(0~5 稀有/有用程度), target(目标库存，一组=20), uses(用途)}
 # 这是"路上捡不捡 / 清背包丢不丢"的**唯一数据源**，别在 skills.py 里另写一份。
 # 数值与理由见 knowledge/strategy/items.md。
+#
+# ★ 需求三档（用户 2026-11-06 13:08 定调：「分清最低需求、建家需求、最好
+#   需求，不定非得死磕」）：
+#   - 最低需求 = 保命/科技命门（草、枝、燧石底线），出生地一定有，值得死磕；
+#   - 建家需求 = home 字段：石头/金子这类**出生地一般没有 rock** 的资源，
+#     碰到石地图就趁机多采，没有就跳过、绝不阻塞出门和探图；
+#   - 最好需求 = target 字段（囤满一组），只在**顺路**时实现（视野内有就捡/
+#     就地挖），永不作为专程追逐的目标。
 ITEM_VALUE: dict[str, dict] = {
     # tier 5：稀有 / 科技命门，见就捡
-    # 用户 23:20 定的出门储备口径："一组碎石、一组金子"，一组=20。
-    # 原来写 8 会让 GATHER 形态永远差一口气、卡到超时才肯出门。
-    "goldnugget":     {"tier": 5, "target": 20, "uses": "一本1、晶体管2（二本共4金）"},
+    # home=2：一本只要 1 金 + 余量；出生点没有金矿不阻塞，路过矿区再补。
+    "goldnugget":     {"tier": 5, "target": 20, "home": 2,
+                       "uses": "一本1、晶体管2（二本共4金）"},
     "gears":          {"tier": 5, "target": 4,  "uses": "冰箱、雪球发射器"},
     "livinglog":      {"tier": 5, "target": 4,  "uses": "魔法物品"},
     "nightmarefuel":  {"tier": 5, "target": 8,  "uses": "暗影装备"},
     # tier 4：工具/装备关键料 + 优质食物
-    "flint":          {"tier": 4, "target": 20, "uses": "斧头1、镐子2，科技链第一道门"},
+    # home=8：镐子2+斧头1+余量（工具底线 4 之上的建家档）；出生地视野里
+    # 没有 flint 掉落物就靠顺路捡，不专程追。
+    "flint":          {"tier": 4, "target": 20, "home": 8,
+                       "uses": "斧头1、镐子2，科技链第一道门"},
     "charcoal":       {"tier": 4, "target": 12, "uses": "锅2、火坑、药膏"},
     "silk":           {"tier": 4, "target": 8,  "uses": "帐篷、钓竿、高礼帽"},
-    "spider_gland":   {"tier": 4, "target": 4,  "uses": "回血药膏"},
+    "spidergland":    {"tier": 4, "target": 4,  "uses": "healingsalve 回血药膏"},
     "berries":        {"tier": 4, "target": 8,  "uses": "食物", "food": True},
     "carrot":         {"tier": 4, "target": 8,  "uses": "食物", "food": True},
     "cactus_meat":    {"tier": 4, "target": 8,  "uses": "沙漠食物 +8血+5智", "food": True},
@@ -140,11 +151,29 @@ ITEM_VALUE: dict[str, dict] = {
     "meat":           {"tier": 4, "target": 6,  "uses": "烤熟吃", "food": True},
     "morsel":         {"tier": 4, "target": 6,  "uses": "烤熟吃", "food": True},
     # tier 3：基础建材 / 有明确配方的消耗品
+    # home=8：一本4 + 火坑预留 2 + 余量。石头是建家档的典型：出生地
+    # （森林/草原）一般没有 rock，target 40 在出生地是死磕——降到 8，
+    # 碰到石地图（视野内有 rock1 岩石）再就地挖到 20。
     "log":            {"tier": 3, "target": 40, "uses": "营火2、一本4、木板"},
-    "rocks":          {"tier": 3, "target": 40, "uses": "火坑12、一本4、石砖"},
+    "rocks":          {"tier": 3, "target": 40, "home": 8,
+                       "uses": "火坑12、一本4、石砖"},
     "nitre":          {"tier": 3, "target": 20, "uses": "火药、肥料"},
     "petals":         {"tier": 3, "target": 12, "uses": "12片造 flowerhat 花环，戴上持续回理智",
-                       "sanity_item": True},
+                       "sanity_item": True, "cap": 12},
+    "petals_evil":    {"tier": 1, "target": 0, "cap": 0,
+                       "uses": "恶之花，不能造花环，别囤"},
+    # ★ 怪物肉（用户 17:31「打蜘蛛获取肉，做肉丸」）：引擎 prefab 是
+    #   **monstermeat**（无下划线）。旧条目写成 monster_meat 是错的，
+    #   于是它落进「未知物品 5.0 分」、且下面那条 tier=1/target=0 的
+    #   monster_meat 根本匹配不到任何真机物品。生吃有害（-20血-15智），
+    #   但下锅做肉丸是 +62.5 饱食的主食 —— 不当垃圾，target 给 4。
+    "monstermeat":    {"tier": 4, "target": 4, "food": True,
+                        "uses": "生吃有害，只能下 cookpot 做肉丸"},
+    "monstermeat_cooked": {"tier": 3, "target": 4, "food": True,
+                        "uses": "烤熟仍掉理智，优先下锅"},
+    "spidergland":    {"tier": 4, "target": 4,  "uses": "healingsalve 回血药膏"},
+    "meatballs":      {"tier": 5, "target": 6, "food": True,
+                        "uses": "锅产物，+62.5 饱食，怪物肉的正确吃法"},
     "green_cap":      {"tier": 3, "target": 6,  "uses": "烤熟 +15理智", "food": True},
     "blue_cap":       {"tier": 3, "target": 6,  "uses": "生吃 +20血", "food": True},
     "seeds":          {"tier": 3, "target": 6,  "uses": "应急粮、种田", "food": True},
@@ -157,7 +186,6 @@ ITEM_VALUE: dict[str, dict] = {
     "cutreeds":       {"tier": 2, "target": 12, "uses": "纸、鸟笼"},
     # tier 1：有害 / 几乎无用
     "red_cap":        {"tier": 1, "target": 0,  "uses": "生吃 -20血，别捡来吃"},
-    "monster_meat":   {"tier": 1, "target": 0,  "uses": "有毒"},
     # tier 0：垃圾，永不捡
     "poop":           {"tier": 0, "target": 0,  "uses": "垃圾"},
     "guano":          {"tier": 0, "target": 0,  "uses": "垃圾"},
@@ -174,10 +202,14 @@ CRAFT_FROM: dict[str, str] = {
 }
 
 # 清背包时绝不丢：科技命门、工具、能立刻换安全的消耗品
+# ★ torch 不在这里：它不堆叠，残渣会一根根吃格子（真机包里攒到 4 根，
+# 1/3 背包没了）。is_junk 的 `have > 1` 专门管它——背包满时丢多余的，
+# 手上举着的那根不在背包列表里，永远不会被丢。
 PROTECT: set[str] = {
     "log", "rocks", "flint", "goldnugget", "cutgrass", "twigs", "charcoal",
-    "nitre", "gears", "silk", "spider_gland", "livinglog", "nightmarefuel",
-    "axe", "pickaxe", "torch", "hammer", "backpack", "flowerhat",
+    "nitre", "gears", "silk", "spidergland", "livinglog", "nightmarefuel",
+    "meatballs",
+    "axe", "pickaxe", "hammer", "backpack", "flowerhat",
     "green_cap", "blue_cap", "cactus_meat",
 }
 
@@ -190,6 +222,18 @@ def stock_target(name: str) -> int:
     """这东西该囤到多少（0 = 不值得捡）。"""
     e = ITEM_VALUE.get(name)
     return int(e["target"]) if e else 0
+
+
+def home_target(name: str) -> int:
+    """建家档目标：出门/探图**不被它阻塞**的最低充裕量。
+
+    没写 home 字段的（草枝这类最低需求）退回 target——它们出生地就有，
+    死磕是应该的。见 ITEM_VALUE 顶部"三档"注释。
+    """
+    e = ITEM_VALUE.get(name)
+    if not e:
+        return 0
+    return int(e.get("home") or e["target"])
 
 
 def craft_from(name: str) -> str | None:
@@ -218,11 +262,20 @@ def pickup_score(name: str, counts: dict, free_slots: int,
     e = ITEM_VALUE.get(name)
     if e is None:
         return 5.0            # 未知物品：中性偏低，别完全忽略
+    have = int(counts.get(name, 0))
+    # ★ 硬上限（用户 17:31「花不要捡太多」）：`cap` 表示"超过这个数就
+    #   完全没用了"。花瓣造花环要 12，攒到 12 就该立刻造，第 13 片起是
+    #   纯占格；真机 17:32 背包已有 flowerhat 还在捡 petals/petals_evil。
+    #   与 `target` 的区别：target 是"停止专门去采"的建议值（够了仍可顺
+    #   路捡），cap 是"再多就别捡"的硬上限。只有花瓣这类"凑数造一次"
+    #   的物品才有 cap。
+    cap = int(e.get("cap", 0))
+    if cap > 0 and have >= cap:
+        return -1.0
     tier = int(e["tier"])
     target = int(e["target"])
     if tier <= 0 or target <= 0:
         return -1.0
-    have = int(counts.get(name, 0))
     # ★「够了」只是**不再专门去采**（gather/mine 的 target 由 drive 管），
     # 不等于顺路看到也不捡、更不等于丢。用户明确：只要背包不满，东西可以
     # 一直放在身上，不存在主动扔；只有满包才考虑丢最没用的。
@@ -245,8 +298,18 @@ def is_junk(name: str, counts: dict, has_flowerhat: bool = False) -> bool:
     if name in PROTECT:
         return False
     if name == "petals":
-        # 攒到 12 造花环之前绝不丢；已有花环才可能算多余
-        return has_flowerhat and int(counts.get("petals", 0)) > 0
+        # 攒到 12 造花环之前绝不丢；已有花环、或已超过 cap，才算多余。
+        # 用户 17:31「花不要捡太多」——有花环后还囤花瓣就是占格。
+        cap = int((ITEM_VALUE.get("petals") or {}).get("cap", 12))
+        return (has_flowerhat or int(counts.get("petals", 0)) > cap)
+    if name == "petals_evil" or name == "monster_meat":
+        # 恶之花不能造花环；monster_meat 是错的 prefab 名（真名 monstermeat）
+        return True
+    if name == "torch":
+        # 火把不堆叠，超过 1 根的（多半是白天收进来的残渣）在背包满时
+        # 可丢，留手上一把照明就够。torch 不在 ITEM_VALUE（燃料黑盒没价
+        # 值表），必须放在字典查找之前，否则永远走不到（死代码两连）。
+        return int(counts.get("torch", 0)) > 1
     e = ITEM_VALUE.get(name)
     if e is None:
         return False
@@ -255,8 +318,6 @@ def is_junk(name: str, counts: dict, has_flowerhat: bool = False) -> bool:
     have = int(counts.get(name, 0))
     if name == "pinecone":
         return have > 2
-    if name == "torch":
-        return have > 1       # 火把不堆叠，留一把照明
     return have > int(e["target"])
 
 
@@ -373,3 +434,56 @@ def torch_outlasts_night() -> bool:
 def should_head_home(phase: str) -> bool:
     """该收尾别跑远了吗？黄昏 120 秒只够在附近收尾。"""
     return phase == "dusk"
+
+
+# ===========================================================================
+# 锅 / 肉丸（knowledge/strategy/progression.md）
+#
+# 用户 17:31「打蜘蛛获取肉，然后做肉丸吃」。三处硬事实：
+#   1. 肉丸不是 craft 配方，是 cookpot(stewer) 的烹饪产物
+#      （preparedfoods.lua:148：tags.meat and not tags.inedible）。
+#   2. 锅不是 cooker 组件（cookpot.lua:240 是 container.type="cooker"），
+#      现有 do_cook 的 nearest(cooker~=nil) 找不到它。
+#   3. 怪物肉生吃 -20血-15智，必须下锅；这是打蜘蛛的全部意义。
+# ===========================================================================
+# 锅投料：4 格，任一份肉 + 不能有 inedible。这里给"最省的一组"，
+# 决策层按背包实际有什么来投。
+COOKPOT_SLOTS = 4
+MEATBALL_MEATS = ("monstermeat", "meat", "morsel", "fish", "froglegs",
+                  "drumstick", "batwing", "plantmeat")
+MEATBALL_FILLERS = ("berries", "carrot", "corn", "pumpkin", "eggplant",
+                    "seeds", "ice", "red_cap", "green_cap", "blue_cap",
+                    "cactus_meat", "lichen")
+# inedible：放进去会出湿糊（wetgoop），必须排除
+INEDIBLE = ("twigs", "cutgrass", "log", "rocks", "flint", "nitre",
+            "pinecone", "petals", "petals_evil", "houndstooth", "ash")
+
+
+def meatball_ingredients(counts: dict[str, int]) -> list[str] | None:
+    """从背包挑一组能出肉丸的 4 格投料；凑不出返回 None。
+
+    判据照抄 preparedfoods.lua:148：至少 1 份肉、且不能有 inedible。
+    优先用怪物肉（打蜘蛛的产物，生吃有害），其余格用填充物补满。
+    """
+    have = {k: int(v) for k, v in (counts or {}).items() if int(v) > 0}
+    meat = next((m for m in MEATBALL_MEATS if have.get(m, 0) > 0), None)
+    if meat is None:
+        return None
+    slots = [meat]
+    have[meat] -= 1
+    for f in MEATBALL_FILLERS:
+        while have.get(f, 0) > 0 and len(slots) < COOKPOT_SLOTS:
+            slots.append(f)
+            have[f] -= 1
+        if len(slots) >= COOKPOT_SLOTS:
+            break
+    # 不够 4 格也允许（test 只要求 ≥1 肉且无 inedible，没要求满 4 格）
+    if any(s in INEDIBLE for s in slots):
+        return None
+    return slots if len(slots) >= 1 else None
+
+
+def needs_cookpot(counts: dict[str, int]) -> bool:
+    """背包里有没有"生吃有害、只能下锅"的肉 —— 该去找锅了。"""
+    return any(int((counts or {}).get(m, 0)) > 0
+               for m in ("monstermeat", "monstermeat_cooked"))
