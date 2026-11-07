@@ -834,6 +834,26 @@ class Mode:
             return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
 
         tangent = _coast_tangent(sea, side)
+        # ★★★ 位置驱动的等距修正（用户 2026-11-07 13:2x 定调，推翻了
+        #   之前所有"算角度"的做法）：
+        #   「你想来想去全是角度角度，这就是死路一条。你要足够频繁地调整，
+        #     离边缘远了就靠近一点，离近了就远一点。」
+        #   旧做法是"用 P 控制算一个 corr 角度，再叠到切线上"——角度是个
+        #   中间量，叠加后方向对不对要再经过三重限幅（cap / _avoid_water /
+        #   _limit_turn），每层都会改掉它的本意，最后走出来是什么全看运气。
+        #   新做法直接给**目标位置**：当前离岸 dist，想站在 target 处，
+        #   差多少就沿"海法线"方向移动多少格。方向由位置差自然决定，
+        #   不需要任何角度控制律。
+        #   因为调用频率是每段一次（≈1 秒，steer 已接到 goto 里），
+        #   这个修正天然是"足够频繁"的：dist 每变一格，目标点就跟着挪一格。
+        _pos_goal = None
+        if dist is not None and self._dist_s is not None:
+            _err = self._dist_s - float(target)      # >0 太远(该往海靠) <0 太近(该往内陆退)
+            if abs(_err) > COAST_TOL:                # 死区：±2 格内不动，避免抖
+                _mv = max(-leg, min(leg, _err))      # 单段最多挪一段的距离
+                # 沿"朝海"方向移动 _mv 格：_err>0 往海走，<0 往内陆走
+                _pos_goal = (px + math.cos(sea) * _mv,
+                             pz + math.sin(sea) * _mv)
         # 撞墙时 target 会被临时放大，带宽跟着整体往内陆挪。
         # ★ 带宽相对目标定义（目标 12，旧公式按 5 基线硬编码会算出怪带）：
         # 带内 = 目标-4 ~ 目标+6（12 → 8~18）。锯齿小湾深 4~8 格，
@@ -906,6 +926,15 @@ class Mode:
                     goal = None
                     src = "rejected"
             if goal is not None:
+                # ★★★ 位置修正叠加（用户 2026-11-07 13:2x：远离就靠近、
+                #   太近就退开、要足够频繁地调）。look-ahead 目标本身未必
+                #   落在"离岸 target 格"那条线上，这里按当前实测离岸距离
+                #   差，把目标点沿海法线方向挪过去——位置对了，方向自然对。
+                if _pos_goal is not None:
+                    _gx, _gz = goal
+                    _mv = _pos_goal[0] - px, _pos_goal[1] - pz
+                    goal = (_gx + _mv[0] * 0.5, _gz + _mv[1] * 0.5)
+                    src = (src or "") + "+pos"
                 self.last_goal = goal
                 self.last_goal_src = src
             if goal is not None:
