@@ -652,15 +652,28 @@ class Mode:
                     w.pos[1] + math.sin(ang) * step)
         if self.phase != "coast":
             return None
-        # 边缘驱动是唯一主路径；射线数据不够（老 mod / 主菜单）才退回
-        # 旧的折线内缩（_coast_step 保底，不再作为主路径）。
         _target = self.target_dist() + min(9.0, self.blocked_legs * 1.8)
+        # ★★ 分层主路径（用户 2026-11-07 13:46：「多边形一般研究凸的，我们
+        #   实际是凹的」）：
+        #   1. 海岸折线攒够（≥3 点）→ _pursuit_target 做**凹多边形内缩**
+        #      （miter/bevel/自交剪断），这是"沿海岸等距线走"的正解；
+        #   2. 折线还不够 → _edge_track_step 冷启动，边走边攒海岸点；
+        #   3. 都没有（老 mod）→ _coast_step 兜底。
+        #   之前把 edge 设为唯一主路径，_pursuit_target 被短路，折线也饿死
+        #   —— 凹多边形内缩从没真正跑过。现在按数据成熟度切换。
+        if len(self.coast_pts) >= 3:
+            _p = self._pursuit_target(w.pos, _target)
+            if _p is not None:
+                self._branch = "offset"
+                self.coast_legs += 1
+                self.lap_dist += leg
+                self.last_move = (_p[0] - w.pos[0], _p[1] - w.pos[1])
+                return _p
         ed = self._edge_track_step(w, leg, _target)
         if ed is not None:
             self._branch = "edge"
             self.coast_legs += 1
             self.lap_dist += leg
-            # 记下本段实际位移方向（位置记忆，供下一段的切向惯性用）。
             self.last_move = (ed[0] - w.pos[0], ed[1] - w.pos[1])
             return ed
         return self._coast_step(w, leg)
@@ -764,6 +777,16 @@ class Mode:
         # 5. 合成：径向（调距离）+ 切向（前进）
         gx = px + _nx * radial + _tx * tang
         gz = pz + _nz * radial + _tz * tang
+
+        # ★★ 记录海岸折线（凹多边形内缩的数据源，用户 2026-11-07 13:46
+        #   「多边形一般研究凸的，我们实际是凹的」）。
+        #   之前 edge 驱动只返回目标点、从不记录 coast_pts —— 折线饿死，
+        #   _pursuit_target/_offset_polyline（真正的 polygon inward offset）
+        #   永远返回 None。这里补上：海质心方向 _nx,_nz 就是"朝海方向"，
+        #   最近海距离 dist 就是"离岸距离"，岸点 = 人 + 质心方向*dist。
+        #   记录后，凹多边形的内缩折线就能逐步积累，供 offset 使用。
+        if dist <= self._record_gate():
+            self._record_coast(px, pz, math.atan2(_nz, _nx), dist)
         return (gx, gz)
 
     def _coast_step(self, w, leg: float) -> tuple[float, float]:
