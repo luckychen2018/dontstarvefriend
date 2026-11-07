@@ -97,13 +97,21 @@ function pushLine(text, cls){
 const es = new EventSource('/api/stream/sse?since=0');
 es.onmessage = ev => {
   let e; try{ e = JSON.parse(ev.data); }catch(_){ return; }
-  if(e.kind === 'decision'){
+  // 与控制台严格统一（用户 2026-11-07 要求"日志天生就应该一样"）：
+  // kernel 的 _Tee 把 agent.log 每一行都 emit 成 kind=log 事件，这里原样
+  // 渲染——web 看到的输出和控制台逐行一致。decision/result/death 是
+  // 结构化事件，保持原有醒目样式；其余 kind 也显示，不再静默丢弃。
+  if(e.kind === 'log'){
+    pushLine(e.text || '');
+  }else if(e.kind === 'decision'){
     const a = e.args && Object.keys(e.args).length ? `(${JSON.stringify(e.args)})` : '()';
     pushLine(`${new Date(e.ts*1000).toLocaleTimeString()} 计划 ${e.skill}${a} —— ${e.why||''}`);
   }else if(e.kind === 'result'){
     pushLine(`    -> ${e.ok?'完成':'未完成'} ${e.detail||''}`, e.ok?'ok':'bad');
   }else if(e.kind === 'death'){
     pushLine(`☠ 死亡：${e.cause||''}`, 'bad');
+  }else{
+    pushLine(JSON.stringify(e).slice(0, 160));
   }
 };
 es.onerror = () => { document.getElementById('beat').textContent = '事件流断开'; };

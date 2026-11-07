@@ -219,6 +219,12 @@ class _Tee:
     输出都堆在里面，排查某一次死亡要靠 grep 捞"第 N 世"分界、还常被 life
     计数器（每个内核进程重启都从 1 重新数）搅混。给每一世落一份独立日志，
     "每死一次 → 一份干净完整的轨迹"，和 death_L*.json 死亡信封一一对应。
+
+    ★ 第三个去向（2026-11-07 用户要求"web 与控制台日志严格统一"）：每一行
+    同时 emit 成 events.jsonl 的 "log" 事件。web 观察台订阅 SSE 渲染全部
+    kind——这样 web 和 tkinter 面板看到的就是同一份输出，天生一致，不再
+    出现"web 只有 decision/result、台词/走向/反射全看不到"的割裂。
+    emit 只写文件不打印，不会递归；写入失败内部吞掉，不影响主流程。
     """
 
     def __init__(self, primary, secondary):
@@ -232,6 +238,14 @@ class _Tee:
         # 退出一起丢。日志量不大（每轮几条），每次 flush 的开销可忽略。
         self.secondary.write(data)
         self.secondary.flush()
+        # 同步进统一事件流。只发非空内容；print 的零散片段（无换行的半行）
+        # 也原样透传，web 端按行拼。异常绝不外抛——观测链路坏不能带走决策。
+        try:
+            import events as _events
+            if data.strip():
+                _events.emit("log", text=data.rstrip("\n"))
+        except Exception:
+            pass
 
     def flush(self):
         self.primary.flush()
