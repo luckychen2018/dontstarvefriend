@@ -63,7 +63,7 @@ PAGE = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
 <h1>AI 饥荒 · 观察台 <span id="beat" class="k">连接中…</span></h1>
 <div class="card"><div id="state">—</div></div>
 <div class="card"><div class="k">异常</div><pre id="warn">—</pre></div>
-<div class="card"><div class="k">最近决策</div><pre id="log">—</pre></div>
+<div class="card"><div class="k">日志（最新在底部，同操作台）</div><pre id="log" style="max-height:420px;overflow-y:auto"></pre></div>
 <script>
 // 两路数据：状态每 2 秒取一次快照（它是"当前值"，天然适合轮询）；
 // 事件走 SSE——它是"流水"，服务器有新事件就推，页面不用轮询。
@@ -90,8 +90,12 @@ function pushLine(text, cls){
   const line = document.createElement('div');
   if(cls) line.className = cls;
   line.textContent = text;
-  box.insertBefore(line, box.firstChild);
-  while(box.childNodes.length > 80) box.removeChild(box.lastChild);
+  // 与操作台一致（用户 2026-11-07 要求布局也统一）：新行追加到底部、
+  // 自动滚到底——旧版 insertBefore(firstChild) 是倒序（新行在顶），读日志
+  // 得从下往上倒着看。超出上限删最旧的行（顶部）。
+  box.appendChild(line);
+  while(box.childNodes.length > 200) box.removeChild(box.firstChild);
+  box.scrollTop = box.scrollHeight;
 }
 // 事件流水：一条连接，服务器推什么就显示什么
 const es = new EventSource('/api/stream/sse?since=tail');
