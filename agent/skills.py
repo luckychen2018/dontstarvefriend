@@ -69,6 +69,12 @@ EXPEDITION_SHIFT = REVEAL * 2
 # 5 段约 20 秒，正好跟得上；又不会退化成"每段重规划"的锯齿老路。
 ROUTE_REPLAN_LEGS = 5
 
+# 「这一带已经探明了」的判据（用户 2026-11-07 00:04：探明了就去未探明的地方）。
+# fog.route_step 给出最近未探边界的距离；>= 这个格数才认为脚下这片探完了、
+# 该由 fog 接管去找新地方。取得比巡线段长（8 格）大一档：近处的边界
+# 巡线本身就会扫到，不必为了它抢走方向（那会重现"翻转来翻转去"）。
+FOG_SEEK_DIST = 24
+
 # 位图这么久没更新过就别再死守旧路线：可能卡住了、也可能换了世界。
 ROUTE_MAX_PLAN_AGE = 90.0
 
@@ -1650,9 +1656,43 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
         # 而不是现在这样翻转来翻转去。" 真机抓到 59 段里 fog 重规划把旋向
         # 翻了 14 次——那正是这里必须短路掉的东西。
         # 迷雾位图仍然刷新、仍然进自检报告，只是不再指挥脚往哪迈。
+        #
+        # ★★ 但用户 2026-11-07 00:04 又提了一条：「如果这片地区已经探明了，
+        #   可以去未探明的地方去」。上面那条短路让 coast 形态**永远**只沿
+        #   当前海岸绕，哪怕这一带早已探明、旁边还有大片黑区。两条要求要
+        #   调和：默认仍走巡线（保"不翻转"），只有当脚下这片**确实探完了**
+        #   （fog 指出最近未探边界不在附近）时，才让 fog 接管去找新地方。
+        #   判据用 fog.route_step 给出的目标距离：>FOG_SEEK_DIST 格才认为
+        #   "这一带探完了，该换地方"——近处的边界巡线本身就会扫到，不必抢方向。
+        _phase = _mode.MODE.phase
+        _fog_seek = None
+        # ★ 只有「这一带确实探完了」才让 fog 接管去找新地方。
+        #   判据用 mode 自己的圈地进度：已经绕满一圈（laps>0 或 phase 变
+        #   settled）说明这块大陆的主海岸走完了，该去未探区。
+        #   ★ 不用「距离猜」：实测那样会把已有的航点路线打断，
+        #     test_explore_route 的"航点连续"从 20/22 掉到 15/22。
+        if (_phase in ("approach", "coast") and ctx.fog is not None
+                and not ctx.route
+                and getattr(_mode.MODE, "laps", 0) > 0):
+            try:
+                if ctx.fog.usable(time.time()):
+                    _h = ctx.fog.route_step(*w.pos)
+                    if _h is not None:
+                        _fog_seek = _h
+            except Exception:  # noqa: BLE001 - 位图异常不影响巡线
+                _fog_seek = None
         _mstep = (_mode.MODE.step(w, leg_dist)
-                  if _mode.MODE.phase in ("approach", "coast") else None)
-        if _mstep is not None:
+                  if _phase in ("approach", "coast") else None)
+        if _fog_seek is not None:
+            # 这一带已探完：朝最近的未探边界走，别再沿着旧海岸空转。
+            tx, tz = _fog_seek[0], _fog_seek[1]
+            ctx.route = None
+            ctx.route_i = 0
+            ctx.fog_done = False
+            ctx.sea_seen = True
+            if _mode.MODE.heading is not None:
+                ctx.last_heading = _mode.MODE.heading
+        elif _mstep is not None:
             tx, tz = _mstep
             # 旧三套方向状态 + fog 航点全部清干净，别在下一段抢方向。
             ctx.route = None
@@ -2906,7 +2946,20 @@ def hunt(ctx: Ctx, radius: float = 14.0, max_kills: int = 2) -> tuple[bool, str]
     robin/crow/rabbit 掉 morsel（肉）。这地图常规食物（浆果/胡萝卜）稀少，
     打鸟是最可靠的肉来源——之前 attack 只打 hostile，角色饿死在知更鸟旁边
     也不会动手。mod 的 attack 加 hunt=1 参数后，才能打"无害可猎"目标。
+
+    ★★ 空手不打猎（用户 2026-11-07 00:04：「你连武器都没有，就想去打怪」）。
+    真机日志：饱食 7% 反复 hunt()，`攻击 crow（距离 11.5，血 25）` 打空，
+    然后 `半径内没有可猎的动物`，循环十几轮耗光 dusk。
+    空手伤害 10、crow 血 25 —— 要 3 下才死，而鸟受惊就飞走（受击后
+    大概率直接消失），所以**没有武器时打猎成功率极低**，纯粹浪费时间。
+    有武器（axe 也算，17 伤）才打；没有就先让路给采集/找吃的。
     """
+    w0 = ctx.refresh()
+    if w0 is None:
+        return False, "读不到状态"
+    _WEAPONS = ("axe", "spear", "pickaxe", "hammer", "nightsword", "batbat")
+    if w0.equipped not in _WEAPONS and not any(w0.count(x) for x in _WEAPONS):
+        return False, "手上没武器（空手打鸟打不死，先造斧头/长矛或去采吃的）"
     killed = 0
     for _ in range(10):
         w = ctx.refresh()

@@ -451,7 +451,7 @@ class Drive:
                 out.append(Option("gather", {"product": near[0], "target": 6},
                                   0.42, 0.35,
                                   f"饱食 {w.hunger:.0%}，顺手采 {near[0]} 囤着（食物 {w.food_total}）"))
-            elif w.nearest_huntable(14.0) is not None:
+            elif self._armed(w) and w.nearest_huntable(14.0) is not None:
                 out.append(Option("hunt", {}, 0.42, 0.35, "有猎物，打点肉囤着"))
 
         # ---- 饥饿 ----
@@ -461,8 +461,10 @@ class Drive:
             # 还有可能追上，远了就放弃，把时间留给砍树挖矿推科技。
             # 但兔子（rabbit）不会飞、能追上，14 格内都值得打——这是温带
             # 稀疏地图最可靠的肉源，别和鸟一刀切只认 8 格。
-            if w.nearest_huntable(8.0) is not None or \
-                    any(str(e.get("prefab")) == "rabbit" for e in w.huntables(14.0)):
+            if self._armed(w) and (
+                    w.nearest_huntable(8.0) is not None or
+                    any(str(e.get("prefab")) == "rabbit"
+                        for e in w.huntables(14.0))):
                 out.append(Option("hunt", {}, 0.55 + 0.35 * hd, 0.35,
                                   f"饱食 {w.hunger:.0%}，猎物就在跟前，打来吃"))
             # 只把"能安全吃下"的食物算作可吃的库存。food_total 把红蘑菇、
@@ -525,7 +527,7 @@ class Drive:
                         # 6 格阈值等于永远够不着，人站在三只蝴蝶中间饿死。
                         # 鸟（robin/crow）受惊即飞的老教训仍在：hunt 技能
                         # 追丢一次只费一 tick，比站着饿死强。
-                        if w.nearest_huntable(12.0) is not None:
+                        if self._armed(w) and w.nearest_huntable(12.0) is not None:
                             out.append(Option("hunt", {}, 0.82 + 0.50 * hd, 0.40,
                                               f"饱食 {w.hunger:.0%} 濒死，猎物就在跟前，打来吃"))
                         out.append(Option("gather", {"product": "berries", "target": 4},
@@ -542,7 +544,7 @@ class Drive:
                         # 有就打，别傻乎乎乱走等饿死。
                         rabbits = [e for e in w.huntables(14.0)
                                    if str(e.get("prefab")) == "rabbit"]
-                        if rabbits:
+                        if rabbits and self._armed(w):
                             out.append(Option("hunt", {}, 0.66 + 0.50 * hd, 0.40,
                                               f"饱食 {w.hunger:.0%}，附近有兔子，打来吃"))
                         out.append(Option("explore", {"legs": 2},
@@ -1319,6 +1321,18 @@ class Drive:
     def _lit(self, w: World) -> bool:
         """夜里举着火把才算有光——背包里的火把不发光。"""
         return bool(w.fire()) or w.equipped == "torch"
+
+    def _armed(self, w: World) -> bool:
+        """手上有武器吗（用户 2026-11-07 00:04：「你连武器都没有，就想打怪」）。
+
+        空手伤害 10、crow 血 25 —— 要 3 下才打死，而鸟受击后大概率直接飞走，
+        没有武器时打猎成功率极低，纯耗时间。真机日志实锤：饱食 7% 反复
+        hunt()，`攻击 crow（距离 11.5，血 25）` 打空 → `半径内没有可猎的动物`
+        → 再走向同一个点 → 循环十几轮耗光 dusk，最后还是饿死。
+        所以 hunt 选项必须过这道闸：没武器时让位给采集/找食物。
+        """
+        return (w.equipped in self.WEAPONS
+                or any(w.count(x) for x in self.WEAPONS))
 
     def _my_speed(self) -> float:
         try:
