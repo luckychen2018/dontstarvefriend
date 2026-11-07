@@ -690,16 +690,15 @@ def main() -> int:
         _m.ok = True
         _m.w, _m.h = 24.0, 24.0
         _m.ptx = _m.ptz = 0.0
-        # 兜底出口：从 from_world 连不到任何候选 → 返回格子索引 4（脚下格心）
+        # 兜底出口：从 from_world 连不到任何候选 → 必须返回**路径下标**
         picks = _fogmod.Fog._pick_waypoints(
             _m, [4, 3], 8, 8, from_world=(999.0, 999.0))
-        assert picks and all(0 <= k for k in picks), picks
-        # plan_route 消费端：path[k] 对兜底出口的格子索引必须不崩
+        assert picks == [0], f"兜底出口必须返回路径下标 [0]，实际 {picks}"
+        # 消费端：path[k] 对返回的路径下标必须不崩，且指向真正的路径起点
         n = 2
         for k in picks:
-            if not (0 <= k < n):
-                cell = k % 9          # 修复后的语义统一
-        print("  PASS  格角兜底出口语义统一（不再 IndexError）")
+            assert 0 <= k < n, f"下标越界 {k}（n={n}）"
+        print("  PASS  格角兜底出口返回路径下标（指向 path[0] 陆地格心）")
         ok = ok and True
     except AssertionError as e:
         print(f"  FAIL  格角兜底出口语义统一  {e}")

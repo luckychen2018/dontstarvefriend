@@ -526,13 +526,17 @@ class Fog:
                 j -= 1          # 切角会过海：退到更近的一格再试
             if i == 0 and from_world is not None \
                     and not self._line_ok_world(from_world, path[j]):
-                # 连最近的一个候选都连不过去：说明玩家正站在本格的角上，
-                # 从那个角出发的直线会蹭到海。先让他走到**本格格心**
-                # （格内移动永远安全），下一轮规划位置正确了自然就通了。
-                # ★ 必须返回一个真实航点，不能返回空列表/None：空列表会让
-                # 调用方当成「没路可走」，None 更是「探尽」的终止信号。
-                scx, scz = self.world_to_cell(*from_world)
-                return [scz * self.gw + scx]
+                # 连最近的一个候选都连不过去：说明玩家正站在本格的角上
+                # （或本格是海、_start_cell 借了邻格），从那个角出发的直线
+                # 会蹭到海。先让他走到**路径起点 path[0] 的格心**——那是
+                # BFS 借来的、已证可走的陆地格，下一轮从格心规划就通了。
+                # ★ 返回契约（2026-11-07 挑刺修复）：本函数所有出口一律返回
+                #   **路径下标**（0~len(path)-1），绝不返回格子索引。旧版这里
+                #   返回 `scz*gw+scx`（脚下格索引，且脚下可能是海格！），
+                #   消费端当 path[k] 用直接 IndexError → 静默吞掉 → fog 带路
+                #   瘫痪 → 重复走已探区。也**不能返回空**：空列表会被当成
+                #   「没路可走」，None 更是「探尽」终止信号。
+                return [0]
             picks.append(j)
             i = j
         # 路径最后一段也要能直线走过去；实在不行就落在最后一个可证安全的格
@@ -821,21 +825,14 @@ class Fog:
         n = len(path)
         route: list[tuple[float, float, int]] = []
         for k in picks:
-            # ★ 语义统一（用户 2026-11-07 18:01 真机铁证：「重复走已探区」）：
-            # _pick_waypoints 的兜底出口（玩家站格角、从真实位置连不到任何
-            # 路径候选时）返回的是**格子索引**（scz*gw+scx），而正常出口返回
-            # 的是**路径下标**。plan_route 统一当下标用 path[k] → 贴岸时
-            # k=1114 ≥ len(path)=4 → IndexError → 技能层 except 吞掉 →
-            # route 永远为空 → fog 带路整条链路瘫痪 → edge 在已探区打转
-            # （真机 40 段 724 格、净位移 15.7、效率 2.2%）。
-            # 修法：两种语义都接——k < n 是路径下标；否则视为格子索引
-            # （脚下的格心），直接生成航点。
-            if 0 <= k < n:
-                cell = path[k]
-                remaining = n - 1 - k
-            else:
-                cell = k % (self.gw * self.gh)
-                remaining = 1
+            # ★ 契约（2026-11-07 挑刺后统一）：_pick_waypoints 所有出口都返回
+            # **路径下标**。这里保留范围守卫纯粹是纵深防御：万一未来某个出口
+            # 又混进格子索引，宁可跳过也不让整个规划器崩（静默 except 曾让
+            # 这个 bug 存活多世）。正常情况下 k 恒在 0~n-1。
+            if not (0 <= k < n):
+                continue
+            cell = path[k]
+            remaining = n - 1 - k
             gx, gz = cell % self.gw, cell // self.gw
             cx, cz = self.cell_to_world(gx, gz)
             route.append((cx, cz, remaining))
