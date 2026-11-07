@@ -155,4 +155,19 @@ class FileBridge:
     def _atomic_write(path: Path, text: str) -> None:
         tmp = path.with_suffix(path.suffix + ".tmp")
         tmp.write_text(text, encoding="utf-8")
-        os.replace(tmp, path)
+        # ★★ 重试 os.replace（用户 2026-11-07 14:05 真机铁证）：
+        #   PermissionError: [WinError 5] 拒绝访问 cmd.json —— 游戏进程
+        #   （mod 侧）读到一半时 Windows 会短暂锁住文件，os.replace 撞上
+        #   就抛异常，技能中断。这是瞬态竞态，重试几次即可，不该让单条
+        #   goto 失败拖垮整个决策。
+        for _ in range(5):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                time.sleep(0.05)
+        # 重试 5 次还不行：直接覆盖写（去掉原子性换取不中断）
+        try:
+            path.write_text(text, encoding="utf-8")
+        except PermissionError:
+            raise

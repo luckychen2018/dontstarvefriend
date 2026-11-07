@@ -670,11 +670,34 @@ class Mode:
             _p = self._pursuit_target(w.pos, _target)
             if _p is not None and math.hypot(_p[0] - w.pos[0],
                                              _p[1] - w.pos[1]) > 3.0:
-                self._branch = "offset"
-                self.coast_legs += 1
-                self.lap_dist += leg
-                self.last_move = (_p[0] - w.pos[0], _p[1] - w.pos[1])
-                return _p
+                # ★★ 方向一致性守卫（用户 2026-11-07 14:05 真机铁证）：
+                #   offset 和 edge 两个分支在**抢方向**，目标点在 (8.9,-411.5)
+                #   和 (10.8,-402.4) 之间来回跳 9.3 格，人卡死在两点之间。
+                #   同位置实测：_pursuit_target 方向 -55°、_edge_track_step
+                #   方向 164°，**相差 219°（约 180°）**。
+                #   根因：offset 依赖 coast_pts（历史轨迹，方向朝东南），
+                #   edge 依赖当前 sea_rays（海在北+西）——折线过期时两者
+                #   给出相反答案。守卫：先算 edge 目标，若与 offset 目标
+                #   方向差 >120°，说明折线过期，清空折线让 edge 重新积累。
+                _ed = self._edge_track_step(w, leg, _target)
+                if _ed is not None:
+                    _pa = math.atan2(_p[1] - w.pos[1], _p[0] - w.pos[0])
+                    _ea = math.atan2(_ed[1] - w.pos[1], _ed[0] - w.pos[0])
+                    _diff = abs((_ea - _pa + math.pi) % (2 * math.pi) - math.pi)
+                    if _diff > math.radians(120):
+                        self.coast_pts = []     # 折线过期，重攒
+                    else:
+                        self._branch = "offset"
+                        self.coast_legs += 1
+                        self.lap_dist += leg
+                        self.last_move = (_p[0] - w.pos[0], _p[1] - w.pos[1])
+                        return _p
+                else:
+                    self._branch = "offset"
+                    self.coast_legs += 1
+                    self.lap_dist += leg
+                    self.last_move = (_p[0] - w.pos[0], _p[1] - w.pos[1])
+                    return _p
         ed = self._edge_track_step(w, leg, _target)
         if ed is not None:
             self._branch = "edge"
