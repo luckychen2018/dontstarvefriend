@@ -791,8 +791,19 @@ class Mode:
 
         # 2. 径向修正：把离岸距离校正到 target
         err = dist - target
-        radial = max(-leg, min(leg, err))        # +朝海 -朝内陆，单步限幅
-
+        # ★★ 死区（用户 2026-11-07 14:11 真机铁证：方向在 -74°(内陆) 和
+        #   +166°(海岸) 之间反复 180° 翻转，就是"离岸 6↔16 格小幅波动
+        #   → err 符号翻转 → radial 符号翻转 → 方向 180° 翻转"）。
+        #   离岸距离是量化档（6/8/12/16/24），本身就 ±2~4 格抖动；
+        #   不设死区，任何微小误差都立刻产生径向修正，方向就跟着翻。
+        #   _coast_step 里有 COAST_TOL=2 死区，edge 却漏了。补上：
+        #   |err| <= COAST_TOL 时不修正（保持沿岸走），只放大偏差才纠。
+        if abs(err) <= COAST_TOL:
+            radial = 0.0
+        else:
+            # 死区外按剩余偏差修正，避免一步冲过头再反向
+            err2 = err - math.copysign(COAST_TOL, err)
+            radial = max(-leg, min(leg, err2))
         # 3. 沿岸前进：贴边时全速，偏离越远越先修正距离
         tang = leg * max(0.0, 1.0 - abs(err) / max(target, 1.0))
 
