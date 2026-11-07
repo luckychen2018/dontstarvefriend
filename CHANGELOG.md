@@ -8,6 +8,11 @@
 
 **全自动闭环 + 死亡复盘**：
 
+0. **清理（2026-11-07）**：删除 Go 外置壳全部残留——`supervisor/`（main.go/bridge.go/
+   process.go/web）、`start-shell.bat`、`docs/shell.md` 及本地构建产物 `ai-shell.exe`。
+   早期"Go 管进程 + 8080 独立面板"方案已被 `tools/console.py`（AI 饥荒操作台，
+   8765 内嵌 web）完全取代，且两套日志视图互相不一致，留着重构误导。唯一主入口：
+   `start-console.bat` → 面板 + `http://127.0.0.1:8765/`。
 1. **Lua（probe/modmain.lua，需重启游戏生效）**：
    - 新增 `loadgame` 命令：`StartNextInstance(LOAD_SLOT, save_slot=N)` 加载指定存档，
      不删档、不新建（区别于 newgame 的"删档重建"），用于冷启动停在主菜单时自动进世界。

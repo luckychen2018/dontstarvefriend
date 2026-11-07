@@ -212,8 +212,8 @@ def _roll_events(life: int) -> None:
 
 
 class _Tee:
-    """把 stdout 同时写到两个流：原始 stdout（→ agent.log，面板/observe/serve/
-    supervisor 都从它读）和本世专属日志文件（→ logs/lives/agent_L{life}_{stamp}.log）。
+    """把 stdout 同时写到两个流：原始 stdout（→ agent.log，面板/observe/serve
+    都从它读）和本世专属日志文件（→ logs/lives/agent_L{life}_{stamp}.log）。
 
     动机：agent.log 是全项目共用的 append 日志，所有内核会话、所有世代的
     输出都堆在里面，排查某一次死亡要靠 grep 捞"第 N 世"分界、还常被 life
