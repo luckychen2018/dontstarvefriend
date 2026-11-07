@@ -36,13 +36,27 @@ p_comp = body.find('HasTag("companion")')
 p_hlth = body.find('e.components.health')
 check("伙伴排除在最前（早于血量/战斗判定）", 0 <= p_comp < p_hlth,
       f"companion@{p_comp} health@{p_hlth}")
+# mod 上报 tags（唯一真源）
+check("mod 随实体上报 companion 标签",
+      'table.insert(tags, "companion")' in lua)
+check("mod 随实体上报 chester 标签",
+      'table.insert(tags, "chester")' in lua)
 
 COMPANIONS = ("chester", "ro_bin", "packim", "glommer",
               "abigail", "beefalo", "smallbird", "doydoy")
 for n in COMPANIONS:
-    check(f"is_companion({n})", S.is_companion(n))
+    check(f"旧mod降级 is_companion({n})", S.is_companion(n))
 for n in ("crow", "robin", "rabbit", "spider", "hound"):
     check(f"非伙伴 {n} 不被误保护", not S.is_companion(n))
+# ★ 唯一真源：新 mod 上报 tags 后，标签优先、名单不再覆盖
+check("新mod tags=[companion] → 伙伴", S.is_companion("chester", ["companion"]))
+check("新mod tags=[chester] → 伙伴", S.is_companion("anything", ["chester"]))
+check("新mod 未知名字带标签 → 伙伴（不用维护名单）",
+      S.is_companion("brand_new_pet", ["companion"]))
+check("新mod tags=[] → 明确非伙伴（名单不覆盖）",
+      not S.is_companion("chester", []))
+check("新mod tags=[] 普通猎物 → 非伙伴",
+      not S.is_companion("crow", []))
 
 world_src = (ROOT / "agent" / "world.py").read_text(encoding="utf-8")
 j = world_src.find("def huntables(")

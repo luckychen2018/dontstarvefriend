@@ -430,20 +430,29 @@ HUNTABLE: set[str] = {
 }
 
 
-def is_companion(prefab: str) -> bool:
+def is_companion(prefab: str, entity_tags: list | tuple | set | None = None) -> bool:
     """这是跟随者/伙伴吗（一律不打、不当猎物）。
 
-    依据引擎 tags=companion / chester（knowledge/game/hamlet.json 的 prefab
-    定义）：chester、ro_bin、packim、glommer、abigail、beefalo、smallbird、
-    doydoy。它们都有 combat 组件但无 hostile 标签——mod 的 hunt=1
+    ★ 唯一真源 = **引擎标签**（2026-11-07 挑刺修正）：mod 现在把每个实体的
+      tags 里关心的 companion/chester 随 state.json 上报，这里优先读它——
+      任何 DLC、任何新增伙伴自动受保护，与 Lua 侧的 HasTag 完全同源。
+    降级路径（旧 mod 无 tags 字段时）：
+      1. COMPANION_PREFABS 名单（会过时，仅兜底）
+      2. knowledge.prefab() 查当前 DLC 的 prefab 标签
+    背景：它们都有 combat 组件但无 hostile 标签——mod 的 hunt=1
     「非 hostile 就打」会把最近的 Chester 当猎物砍（用户 2026-11-07：
-    「彻斯特，是伙伴，不要打他」）。用标签名而非维护一份会过时的 prefab
-    名单：引擎里任何带 companion 标签的实体自动受保护。
+    「彻斯特，是伙伴，不要打他」）。
     """
+    # 1) 引擎实况标签（mod 上报的，唯一真源）。区分 None 与 []：
+    #    None = 旧 mod 没这个字段 → 走降级；[] = 新 mod 明确上报"无伙伴
+    #    标签" → 直接判非伙伴，不再让过时的名单覆盖（chor 挑刺实测：
+    #    is_companion('chester', []) 曾误返回 True）。
+    if entity_tags is not None:
+        return bool({"companion", "chester"} & set(entity_tags))
+    # 2) 旧 mod：名单 + 知识层兜底
     name = prefab.lower()
     if name in COMPANION_PREFABS:
         return True
-    # 知识层兜底：prefabs 表里 tags 带 companion/chester 的也算
     try:
         import knowledge
         info = knowledge.prefab(name)

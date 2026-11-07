@@ -473,7 +473,7 @@ class World:
             #   「非 hostile 就打」会砍最近的 Chester（真机 2.13 格、450血
             #   打不死、不掉肉 → hunt 循环空转）。引擎标签 companion/chester
             #   是唯一真源，与 mod 侧保护判据同源。
-            if strategy.is_companion(name):
+            if strategy.is_companion(name, e.get("tags")):
                 continue
             if not strategy.is_huntable(name):
                 continue

@@ -485,6 +485,15 @@ local function collect_entities(px, pz)
                 local caps = entity_capabilities(e)
                 if #caps > 0 then
                     local detail = entity_detail(e)
+                    -- ★ 上报引擎标签（用户 2026-11-07 挑刺）：伙伴保护此前
+                    --   在 Python 侧靠维护 prefab 名单，而 DLC/新伙伴会让名单
+                    --   过时。引擎标签 companion/chester 才是唯一真源——把
+                    --   它随实体上报，Python 直接读 tags 判伙伴，名单降级为
+                    --   旧 mod（无 tags 字段）的兜底。只报这两个关心的标签，
+                    --   不整包序列化（省 2s 采样的带宽）。
+                    local tags = {}
+                    if e:HasTag("companion") then table.insert(tags, "companion") end
+                    if e:HasTag("chester") then table.insert(tags, "chester") end
                     local rec = {
                         prefab = e.prefab or "?",
                         dist = dist,
@@ -492,6 +501,7 @@ local function collect_entities(px, pz)
                         z = pos[3],
                         caps = caps,
                         detail = detail,
+                        tags = tags,
                     }
                     if has(caps, "attack") then
                         table.insert(creatures, rec)
