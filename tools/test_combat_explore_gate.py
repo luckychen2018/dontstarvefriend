@@ -90,15 +90,23 @@ def main() -> int:
     print("\n[3] 探完一圈 -> 让 fog 去未探区")
     esrc = inspect.getsource(skills.explore)
     check("explore 有 _fog_seek", "_fog_seek" in esrc)
-    check("判据用 laps（真的绕完一圈）",
-          'getattr(_mode.MODE, "laps", 0) > 0' in esrc,
-          "用距离猜会打断航点路线（实测 20/22→15/22）")
+    # ★ 判据演进（两次踩坑，都记在这里防回退）：
+    #   ① 用"距离猜最近航点"→ 打断已有航点路线，20/22 掉到 15/22；
+    #   ② 用 MODE.laps>0 → MIN_TOUR_SPAN 提到 760 后 laps 永达不到，
+    #      fog 探路被永久禁用，人一直在已探区绕（真机 lap 3008 格、
+    #      转 4.2 圈而 fog 覆盖率 5.3% 一格没涨）；
+    #   ③ 现在：fog 覆盖率连续 6 段不涨（在原地绕已探区）才接管。
+    check("判据用 fog 覆盖率停滞（_fog_stale）",
+          "_fog_stale" in esrc,
+          "不能用 laps>0（会死锁）也不能用距离猜（会打断航点）")
+    check("覆盖率增长就清零停滞计数",
+          "_fog_cov_last" in esrc)
+    check("有边界可去才接管（frontier>0）", "_fr > 0" in esrc)
     check("有路线时不抢方向", "not ctx.route" in esrc)
-    check("FOG_SEEK_DIST 常量存在", hasattr(skills, "FOG_SEEK_DIST"))
 
     print("\n[4] 不回归：航点路线仍由 _route_step 管")
     check("_fog_seek 在 _route_step 之前只做标记",
-          esrc.index("_fog_seek = _h") < esrc.index("_route_tick(ctx)"))
+          esrc.index("_fog_seek = (_nf[0]") < esrc.index("_route_tick(ctx)"))
 
     passed = sum(1 for _, o, _ in results if o)
     ok_all = passed == len(results)

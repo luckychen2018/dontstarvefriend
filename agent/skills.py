@@ -237,6 +237,10 @@ class Ctx:
         # 之间来回抖——这就是用户要的"一口气绕到底"。
         self.fog_target: tuple[float, float] | None = None
         self.fog_legs = 0
+        # 「在原地绕已探区」判据：fog 覆盖率跨段不涨的连续计数。
+        # 连续够多段就说明这一带没什么可探了，让 fog 带去远处未探边界。
+        self._fog_cov_last = 0.0
+        self._fog_stale = 0
         # 这块大陆的连通区域里已经没有未探边界了。这时再"探索"就是沿海岸
         # 空转，应该去做别的（找资源/建家/补科技）。
         self.fog_done = False
@@ -1666,19 +1670,37 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
         #   "这一带探完了，该换地方"——近处的边界巡线本身就会扫到，不必抢方向。
         _phase = _mode.MODE.phase
         _fog_seek = None
-        # ★ 只有「这一带确实探完了」才让 fog 接管去找新地方。
-        #   判据用 mode 自己的圈地进度：已经绕满一圈（laps>0 或 phase 变
-        #   settled）说明这块大陆的主海岸走完了，该去未探区。
-        #   ★ 不用「距离猜」：实测那样会把已有的航点路线打断，
-        #     test_explore_route 的"航点连续"从 20/22 掉到 15/22。
+        # ★ 判据：**附近已经没有未探边界**了，才让 fog 带路去远处未探区。
+        #   （用户 2026-11-07 00:04：「如果这片地区已经探明了，可以去未探明
+        #     的地方去」。）
+        #   ★★ 曾经用 `MODE.laps > 0` 当判据 —— 那是死锁：MIN_TOUR_SPAN
+        #   提到 760 后 laps 在大多数大陆上永远达不到，于是 fog 的
+        #   "去未探区"被永久禁用，人就在同一片已探区域里一直绕
+        #   （真机 12:35 铁证：lap 走了 3008 格、sweep 转了 4.2 圈，
+        #   而 fog 覆盖率 5.3% 一格都没涨，绕的全是已探区）。
+        #   ★ 也不用"距离猜最近航点"：实测那样会打断已有航点路线，
+        #     test_explore_route 从 20/22 掉到 15/22。
+        #   ★ 也不能每段都抢方向（会破坏航点连续性：17/22）。
+        #   正解：**只在"连续 N 段没探到新地方"时才接管**——
+        #   fog 覆盖率(coverage_pct) 跨段不涨 = 在原地绕已探区，
+        #   此时才允许 fog 带路。平时完全不动，航点路线照旧。
         if (_phase in ("approach", "coast") and ctx.fog is not None
-                and not ctx.route
-                and getattr(_mode.MODE, "laps", 0) > 0):
+                and not ctx.route):
             try:
                 if ctx.fog.usable(time.time()):
-                    _h = ctx.fog.route_step(*w.pos)
-                    if _h is not None:
-                        _fog_seek = _h
+                    _st = ctx.fog.stats()
+                    _cov = float(_st.get("coverage_pct") or 0.0)
+                    _fr = int(_st.get("frontier") or 0)
+                    if _cov > ctx._fog_cov_last + 0.05:
+                        ctx._fog_cov_last = _cov
+                        ctx._fog_stale = 0
+                    else:
+                        ctx._fog_stale = getattr(ctx, "_fog_stale", 0) + 1
+                    # 连续 6 段没长新地方 + 还有边界可去 → 换 fog 带路
+                    if ctx._fog_stale >= 6 and _fr > 0:
+                        _nf = ctx.fog.nearest_frontier(*w.pos)
+                        if _nf is not None:
+                            _fog_seek = (_nf[0], _nf[1], _nf[2])
             except Exception:  # noqa: BLE001 - 位图异常不影响巡线
                 _fog_seek = None
         _mstep = (_mode.MODE.step(w, leg_dist)
