@@ -256,6 +256,9 @@ class Mode:
         self.heading: float | None = None
         self.last_sea: float | None = None
         self.last_dist: float | None = None
+        # 上一段实际位移方向（位置记忆，供边缘驱动的切向惯性用，
+        # 不是角度控制律——见 _edge_track_step 的 4b 步）。
+        self.last_move: tuple[float, float] | None = None
         # 离岸距离低通（海法线低通的搭档）：量化档位 8/12/16/24 跳档时
         # 原始 dist 每段跳 4~8，投影岸点跟着跳——折线记录被跳点阈值
         # 整体拒收（真机 11:05 目标 12 后折线冻结 pts=17、pursuit 失效、
@@ -657,6 +660,8 @@ class Mode:
             self._branch = "edge"
             self.coast_legs += 1
             self.lap_dist += leg
+            # 记下本段实际位移方向（位置记忆，供下一段的切向惯性用）。
+            self.last_move = (ed[0] - w.pos[0], ed[1] - w.pos[1])
             return ed
         return self._coast_step(w, leg)
 
@@ -708,6 +713,22 @@ class Mode:
         _nl = math.hypot(_nx, _nz)
         if _nl < 1e-6:
             return None
+        # ★ 海质心退化检测：贴水 2 格且 16+ 个方向都是海 = 站在极窄半岛尖，
+        #   海四面八方对称，质心向量是"方向相反的权重互相抵消"的结果，
+        #   方向和大小都不稳定（真机 2026-11-07 13:45 铁证：20/24 方向
+        #   都是 2 格海，人贴水 60 秒，dist 恒 2 退不出去）。
+        #   这种地形交给 _coast_step 的岬角脱困（cape_legs / _land_center）
+        #   处理，那里有成熟的"陆地扇区中心"逻辑。返回 None 即可。
+        _near_sea = 0
+        for _deg, _r in rays.items():
+            try:
+                _r = float(_r)
+            except (TypeError, ValueError):
+                continue
+            if _r <= 2.0:
+                _near_sea += 1
+        if _near_sea >= 16:
+            return None
         _nx /= _nl
         _nz /= _nl
         dist = _min                              # 离岸距离
@@ -723,6 +744,22 @@ class Mode:
         _side = self.side if self.side is not None else -1
         _tx = -_nz * _side
         _tz = _nx * _side
+
+        # 4b. ★ 切向惯性（用户 2026-11-07 13:39 真机铁证：在两片海夹一条
+        #   半岛的地形上，海质心每段在"东侧海"和"西南侧海"之间跳，
+        #   切向跟着跳，人就在半岛尖上来回打转）。
+        #   这不是角度控制律，是**位置记忆**：上一段实际位移的方向就是
+        #   "正在往哪走"，用它做惯性延续；只有当海质心算出的切向与惯性
+        #   方向一致时才采纳新切向，否则保持旧方向。这样绕行方向连续，
+        #   不会因为海质心在夹击中跳变而翻转。
+        if getattr(self, "last_move", None) is not None:
+            _lx, _lz = self.last_move
+            _ll = math.hypot(_lx, _lz)
+            if _ll > 1.0:
+                _lu, _lv = _lx / _ll, _lz / _ll
+                # 新切向与惯性方向点积：>0 同向（采纳），<0 反向（拒绝）
+                if _tx * _lu + _tz * _lv < 0:
+                    _tx, _tz = _lu, _lv      # 保持上一段的实际前进方向
 
         # 5. 合成：径向（调距离）+ 切向（前进）
         gx = px + _nx * radial + _tx * tang
