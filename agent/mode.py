@@ -207,8 +207,19 @@ def _avoid_water(ang: float, sea: float, sea_dirs,
         # 的方向；00:25 那个 cape_dir=307.5° 与海方向 300/315 差 7.5°，
         # 12° 照样拦得住。
         if _ang_diff(math.radians(float(a)), ang) < math.radians(12):
-            inland = (sea + math.pi) % (2 * math.pi)
-            return _limit_turn(heading, inland, MAX_TURN_WIDE)
+            # ★★ 退路必须选「陆地扇区中心」，不能是「最近海的反方向」。
+            #   真机 2026-11-07 13:10 铁证：人站在极窄半岛尖，sea_rays
+            #   从 90° 到 345° **连续 18 个方向全是 2 格海**，只有
+            #   0°~75° 是陆地。此时最近海 = 90°，它的正反方向 = 270°，
+            #   而 270° 也是 2 格海 —— 于是每段都朝海里退，19 段连续
+            #   "卡住"、14 段"走不到（超时）"，失败率 42%，人钉死在
+            #   尖角上，海岸线一步都走不动。
+            #   陆地扇区中心（_land_center）是把 24 条射线的**陆地部分**
+            #   求质心，在只有一条窄出口的地形上它恰好指向那个出口。
+            _inland = _land_center(sea_dirs)
+            if _inland is None:
+                _inland = (sea + math.pi) % (2 * math.pi)
+            return _limit_turn(heading, _inland, MAX_TURN_WIDE)
     return ang
 
 
