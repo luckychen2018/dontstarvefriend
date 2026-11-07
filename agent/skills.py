@@ -59,6 +59,17 @@ EXPEDITION_LEN = 36
 # **同方向**推进（不是掉头）。掉头会让路径与原路重合 100%，横移则是新地带。
 EXPEDITION_SHIFT = REVEAL * 2
 
+# 探路顺手采：哪些产物算"食物"（与 drive.FOOD_PRODUCTS 同源）。
+# 用户 2026-11-07 19:36「探路过程中要补充资源，现在经常饿死」——
+# _harvest_passing 之前不区分食物，limit=1 被最近的草抢走，一路零补食。
+# 这里单独一份常量而不是 import drive（drive 会 import skills，循环依赖）。
+FOOD_PASSING: set[str] = {
+    "berries", "carrot", "corn", "pumpkin", "eggplant", "dragonfruit",
+    "red_cap", "green_cap", "blue_cap", "mushroom", "seeds",
+    "meat", "morsel", "drumstick", "fish", "eel", "froglegs",
+    "honey", "butter", "butterfly", "cactus_meat", "cactus_flower",
+}
+
 # ================= fog 路线消费参数（契约第 5 节）=================
 #
 # 决策粒度的分水岭：以前每 14 格重新挑一次方向，fog/远征/沿海/割草机/
@@ -1948,13 +1959,21 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
         # 旧版 6 格 + limit=2 让 94 次 explore 几乎零捡拾，一路的
         # flint/rocks/log/食物全漏——一本也因此永远凑不齐材料。
         #
-        # ★ limit=1（契约第 5 节）：它们已经限制在 ±34° 前方扇区内，
-        # 不会造成折返；也避免"发现浆果/缺草"把正在走的路线打断。
+        # ★ 探路补资源（用户 2026-11-07 19:36：「探路过程中要补充资源，
+        #   现在经常饿死」）。真机铁证：饿 0.40→0.04 全程零采食，全是
+        #   explore/gather_pool(草枝)/ensure_light，等饿到 0 才 gather
+        #   berries「采 berries 超时」→ 活活饿死。根因：食物和草枝共用
+        #   limit=1 且按距离排，最近的草(3格)抢在浆果(7格)前；顺手采食
+        #   又被 `food=hungry` 门限压到 hunger<0.5 才开，来不及。
+        #   修：食物优先 + 单独额度（food_first），且"储备不足"就开，
+        #   不再等濒死。储备目标与 drive 的储备窗口对齐（food_total<6）。
         hungry = w.hunger < 0.5
+        low_food = w.food_total < 6
         marching = (ctx.route is not None or ctx.expedition is not None
                     or ctx.coast_walk is not None
                     or _mode.MODE.phase in ("approach", "coast"))
-        _harvest_passing(ctx, limit=1, heading=heading)
+        _harvest_passing(ctx, limit=1, heading=heading,
+                         food_first=low_food)
         # ★ 行军顺手捡的配额（用户 2026-11-06 23:47「路上的燧石、金矿，
         #   你要捡一下，这些都是建家必备的好东西」）：
         #   旧版行军时写死 limit=1 —— 一段 8 格路上同时躺着燧石+金块+石头，
@@ -1973,7 +1992,7 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
         else:
             pickup_limit = None
         _pickup_nearby(ctx, limit=pickup_limit,
-                       food=hungry, heading=heading)
+                       food=(hungry or low_food), heading=heading)
     w = ctx.refresh()
     if done == 0:
         return False, f"一段也没走通（{reason or '未知'}）"
@@ -2092,7 +2111,8 @@ def _ahead(w: World, e: dict, heading: float | None,
 
 
 def _harvest_passing(ctx: Ctx, limit: int = 1, within: float = 4.0,
-                     heading: float | None = None) -> int:
+                     heading: float | None = None,
+                     food_first: bool = False) -> int:
     """走路顺手采。真人不会空手走过一棵树枝苗。
 
     只采一两种、限次数：N 段路不该变成一场采集作业，但一路什么都
@@ -2100,6 +2120,13 @@ def _harvest_passing(ctx: Ctx, limit: int = 1, within: float = 4.0,
     半径从 7 收到 4 是为了躲折返，现在有了 heading（前进方向）就
     可以放宽到 10 格：只采前方扇区内的，不会"走一段→折返去采"。
     技能内部没传 heading 时仍保持 4 格的保守值。
+
+    ★ food_first（用户 2026-11-07 19:36「探路过程中要补充资源，
+      现在经常饿死」）：旧版按距离排、limit=1，最近的草(3格)会抢在
+      浆果(7格)前，采完一次就 break——一路的食物全被跳过，等饿到 0
+      才去找（真机饿 0.40→0.04 全程零采食，最后饿死）。开启后食物
+      排最前，且**单独占一个额度**（food_quota），不与草/枝的 limit
+      互相挤占：真人路过浆果丛一定会伸手，不会被一丛草挡住。
     """
     w = ctx.refresh()
     if not w or w.is_full:
@@ -2107,9 +2134,27 @@ def _harvest_passing(ctx: Ctx, limit: int = 1, within: float = 4.0,
     radius = 10.0 if heading is not None else within
     got = 0
     seen: set[str] = set()
-    for e in w.pickables():
-        if got >= limit:
-            break
+    food_done = 0
+    # 食物专用额度：只要储备没满，每段路允许顺手采 1 份食物，
+    # 不占用草/枝的 limit（两者是不同诉求：材料 vs 续命）。
+    food_quota = 1 if food_first else 0
+
+    def _is_food(e: dict) -> bool:
+        p = str(e.get("product") or e.get("prefab") or "")
+        return bool(e.get("food")) or p in FOOD_PASSING
+
+    ents = list(w.pickables())
+    if food_first:
+        # 稳定排序：食物优先，其余仍按距离（不破坏"不折返"的近处优先）
+        ents = sorted(ents, key=lambda e: (0 if _is_food(e) else 1,
+                                          float(e.get("dist") or 99)))
+    for e in ents:
+        _food = _is_food(e)
+        # 双额度：食物吃 food_quota，材料吃 limit。互不挤占。
+        if _food and food_done >= food_quota:
+            continue
+        if not _food and got >= limit:
+            continue
         if float(e.get("dist") or 99) > radius:
             continue
         # tol 0.6rad(±34°)：只捡真正"前方"的。1.05rad(±60°) 会让
@@ -2126,7 +2171,10 @@ def _harvest_passing(ctx: Ctx, limit: int = 1, within: float = 4.0,
             if prefab and prefab not in seen:
                 seen.add(prefab)
                 if ctx.act("gather", kind=prefab, radius=int(radius) + 2, wait=1.5)[0]:
-                    got += 1
+                    if _food:
+                        food_done += 1
+                    else:
+                        got += 1
                     _pickup_nearby(ctx, limit=2, food=False)
             continue
         if product in seen:
@@ -2141,9 +2189,12 @@ def _harvest_passing(ctx: Ctx, limit: int = 1, within: float = 4.0,
             ctx._sleep(0.5)
             w2 = ctx.refresh(force=True)
             if w2 and w2.count(product) > before:
-                got += 1
+                if _food:
+                    food_done += 1
+                else:
+                    got += 1
                 break
-    return got
+    return got + food_done
 
 
 def _pickup_nearby(ctx: Ctx, limit: int | None = 3, food: bool = True,
