@@ -87,6 +87,12 @@ def main() -> int:
         fails = [ln.strip() for ln in out.splitlines() if "FAIL" in ln]
         results.append(("伙伴保护", ok, fails[0] if fails else ("通过" if ok else out[-200:])))
 
+    if "equip" not in skip:
+        rc, out = run([PY, "-u", "tools/test_rare_equip.py"], 120)
+        ok = rc == 0 and "通过" in out
+        fails = [ln.strip() for ln in out.splitlines() if "FAIL" in ln]
+        results.append(("稀有装备捡拾", ok, fails[0] if fails else ("通过" if ok else out[-200:])))
+
     print("=" * 62)
     print("  回测结果")
     print("=" * 62)

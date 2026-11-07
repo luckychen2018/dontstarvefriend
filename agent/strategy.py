@@ -205,6 +205,39 @@ ITEM_VALUE: dict[str, dict] = {
     "ash":            {"tier": 0, "target": 0,  "uses": "垃圾"},
 }
 
+# ★★ 稀有成品装备 / 消耗品（用户 2026-11-07：「地上的长矛你不捡？
+#    我理解有稀有东西都要捡的」）。
+# 它们不是"材料"，是**有科技门槛或稀有材料才能造的成品**：前期造不出来，
+# 地上捡到就是白得（长矛要 SCIENCE_ONE + 绳 + 燧石；夜剑要 MAGIC_THREE
+# + 活木 + 噩梦燃料）。旧版 ITEM_VALUE 里完全没有装备类，pickup_score
+# 落到"未知物品 5.0"，而 _pickup_nearby 的 `score < 8.0` 直接 break →
+# 长矛/护甲/法杖/回血药全被无视。
+# 依据 knowledge/game/base.json 的 recipes（tech != NONE 或有稀有材料）。
+# 统一 tier=5（与金块/齿轮同档，见就捡）、target=1~2（有一件够用，
+# 够了仍可顺路捡，不是硬上限）。PROTECT 在下面同步加入，防止捡了又被
+# drop_junk 当垃圾丢。
+RARE_EQUIP: dict[str, int] = {
+    # 武器
+    "spear": 1, "spear_wathgrithr": 1, "hambat": 1, "nightsword": 1,
+    "batbat": 1, "tentaclespike": 1, "boomerang": 1,
+    "blowdart_sleep": 2, "blowdart_fire": 2, "blowdart_pipe": 2,
+    # 护甲
+    "armorgrass": 1, "armorwood": 1, "armormarble": 1,
+    "armorsnurtleshell": 1, "armor_sanity": 1, "armordragonfly": 1,
+    # 法杖 / 护符 / 稀有工具
+    "ice_staff": 1, "fire_staff": 1, "telestaff": 1, "orangestaff": 1,
+    "greenstaff": 1, "yellowstaff": 1, "cane": 1,
+    "amulet": 1, "blueamulet": 1, "purpleamulet": 1,
+    "orangeamulet": 1, "yellowamulet": 1, "greenamulet": 1,
+    "birdtrap": 1, "bugnet": 1, "fishingrod": 1, "sewing_kit": 2,
+    "umbrella": 1, "grass_umbrella": 1,
+    # 回血 / 稀有消耗品
+    "healingsalve": 4, "bandage": 4, "floral_bandage": 4,
+}
+for _n, _t in RARE_EQUIP.items():
+    ITEM_VALUE[_n] = {"tier": 5, "target": _t,
+                      "uses": "稀有成品装备/消耗品，前期造不出，地上捡到白得"}
+
 # 攒够就能造的东西（用途知识，不只是数值）
 CRAFT_FROM: dict[str, str] = {
     "petals": "flowerhat",     # 12 片 → 花环，持续回理智
@@ -227,6 +260,9 @@ PROTECT: set[str] = {
     #   is_junk 返回 True，被当成可丢的边角料。和 axe/pickaxe 一样进保护。
     "torch",
     "green_cap", "blue_cap", "cactus_meat",
+    # ★★ 稀有成品装备（见 ITEM_VALUE 的 RARE_EQUIP）：捡到就不许丢。
+    #   否则 drop_junk 满包时优先清掉它们，与"见就捡"自相矛盾。
+    *tuple(RARE_EQUIP.keys()),
 }
 
 
