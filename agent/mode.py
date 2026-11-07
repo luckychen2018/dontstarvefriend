@@ -822,16 +822,23 @@ class Mode:
             self.shore_legs = 3
         if self.shore_legs > 0 and self.shore_dir is not None:
             self.shore_legs -= 1
+            # ★★ 退让段必须用**短步长**（用户 2026-11-07 13:25 铁证：
+            #   escape2 把离岸从 32 → 8 → 2 → 24 → 32 → **48** 一路推远）。
+            #   根因：段长从 8 提到 22 之后，`shore_legs = 3` 相当于"朝内陆
+            #   连推 3 × 22 = 66 格"——目标只要退开 4~12 格，结果一口气冲到
+            #   48 格，然后又要花十几段才能回来，来回大幅摆动。
+            #   退让本质是"离开水皮一点"，一步 6 格足够（3 段 = 18 格）。
+            _leg = min(leg, 6.0)
             ang = _limit_turn(self.heading, self.shore_dir, MAX_TURN_WIDE)
             ang = _avoid_water(ang, sea, sea_dirs, self.heading)
             if self.heading is not None:
                 self.sweep += (ang - self.heading + math.pi) % (2 * math.pi) - math.pi
             self.heading = ang
             self.coast_legs += 1
-            self.lap_dist += leg
+            self.lap_dist += _leg
             self._escaping = True
             self._branch = "escape2"
-            return (px + math.cos(ang) * leg, pz + math.sin(ang) * leg)
+            return (px + math.cos(ang) * _leg, pz + math.sin(ang) * _leg)
 
         tangent = _coast_tangent(sea, side)
         # ★★★ 位置驱动的等距修正（用户 2026-11-07 13:2x 定调，推翻了
