@@ -1627,6 +1627,17 @@ def _trace_leg(w: World, target: tuple[float, float], ok: bool,
         }
         with f.open("a", encoding="utf-8") as fh:
             fh.write(_json.dumps(rec, ensure_ascii=False) + "\n")
+        # ★★ 同步打印到 agent.log（用户 2026-11-07 14:0x：「让本地程序打印
+        #   行进路径和每次决策的日志，方便我们回看分析」）。
+        #   之前"走向"只有 mod 侧打的目标点，没有起点、没有分支、没有决策
+        #   关联，回看时对不上号。这里补一行人读格式：
+        #   [时间] 走向 (起点)->(目标) 分支/ok/离岸
+        _branch = getattr(_mode.MODE, "_branch", "?")
+        _cn = w.coast_near
+        _cn_s = "" if _cn is None else f" 离岸{_cn[1]}"
+        print(f"[{_time.strftime('%H:%M:%S')}] 走向 ({w.pos[0]:.1f},{w.pos[1]:.1f})"
+              f"->({target[0]:.1f},{target[1]:.1f}) 分支={_branch}"
+              f" {'✓' if ok else '✗'}{_cn_s}")
     except Exception:
         pass
 
