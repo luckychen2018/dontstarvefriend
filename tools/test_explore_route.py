@@ -316,8 +316,10 @@ def run_explore(ctx: skills.Ctx, legs: int, *, collect: bool = True) -> list[dic
     recs: list[dict] = []
     real_goto = ctx.goto
 
-    def spy(tx, tz, timeout=10.0, arrive=2.0):
+    def spy(tx, tz, timeout=10.0, arrive=2.0, steer=None, steer_every=1.2):
         px, pz = ctx.world.pos if ctx.world else (0.0, 0.0)
+        # ★ steer 是"边走边规划"回调（2026-11-07 新增）。测试里不驱动它，
+        #   只透传达签名——本文件关心的是航点消费语义，不是途中改道。
         ok, detail = real_goto(tx, tz, timeout=timeout, arrive=arrive)
         ctx.world = ctx.refresh()
         nx, nz = ctx.world.pos

@@ -16,6 +16,7 @@ import math
 import random
 import time
 from pathlib import Path
+from typing import Callable
 
 import knowledge
 import mode as _mode
@@ -465,7 +466,23 @@ class Ctx:
     # ---------- 移动 ----------
 
     def goto(self, x: float, z: float, timeout: float = 10.0,
-             arrive: float = 2.0) -> tuple[bool, str]:
+             arrive: float = 2.0,
+             steer: Callable[[], tuple[float, float] | None] | None = None,
+             steer_every: float = 1.2) -> tuple[bool, str]:
+        """走向 (x,z)，抵达 arrive 格内就算到。
+
+        ★★ steer 回调（用户 2026-11-07 12:58：「你应该在走的过程中就时时
+        刻刻规划未来的动作才对，这样行为是连贯的、实时的」）：
+        旧版是「发一条 goto → 站着等它走完 → 再发下一条」，技能执行期间
+        大脑完全停摆。实测每段位移中位 7.9 格、耗时 1.90 秒，其中纯移动
+        1.32 秒，**0.58 秒是重新决策+发指令的固定开销**——段越短越明显，
+        观感就是"走一段停一下"。
+
+        传了 steer 时，goto 在行走途中每 steer_every 秒调一次回调；
+        回调返回新目标就**立刻改道**（人不用停下，游戏侧 goto 会平滑重算
+        路径），返回 None 表示方向不用变。这样方向修正发生在"走的过程
+        中"，而不是"停下来再决策"。
+        """
         target = (float(x), float(z))
         self.recent_targets.append(target)
         if len(self.recent_targets) > 4:
@@ -475,6 +492,7 @@ class Ctx:
             return False, detail
 
         t0 = time.monotonic()
+        _next_steer = time.monotonic() + max(0.4, steer_every)
         # hist 只收"新快照"：(state_ts, x, z)
         hist: list[tuple[float, float, float]] = []
         last_ts = None
@@ -505,6 +523,25 @@ class Ctx:
             fresh_at = time.monotonic()
             hist.append((float(w.ts), *w.pos))
             hist = [h for h in hist if w.ts - h[0] <= 3.0]
+
+            # ★ 边走边规划：途中定期问一次"方向要不要改"。
+            #   改道只是重发一条 goto，人不停步；返回 None 就什么都不做。
+            if steer is not None and time.monotonic() >= _next_steer:
+                _next_steer = time.monotonic() + max(0.4, steer_every)
+                try:
+                    _new = steer()
+                except Exception:  # noqa: BLE001 - 中途规划失败不该打断行走
+                    _new = None
+                if _new is not None:
+                    nx, nz = float(_new[0]), float(_new[1])
+                    # 目标挪动够远才值得改道，避免每 1.2 秒发一条指令
+                    if dist((nx, nz), target) > 3.0:
+                        target = (nx, nz)
+                        self.recent_targets.append(target)
+                        if len(self.recent_targets) > 4:
+                            self.recent_targets.pop(0)
+                        self.b.send("goto", x=round(nx, 1), z=round(nz, 1))
+
             if len(hist) >= 3 and (hist[-1][0] - hist[0][0]) >= 2.0:
                 if dist((hist[0][1], hist[0][2]), w.pos) < 1.0:
                     self.act("stop", wait=0.5)
@@ -1772,7 +1809,29 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
         # 一半是 arrive 截短、一半是段间固定开销，这里解一半。
         # fog 航点等其他路径保持 2.0 不动（大步长，2.0 影响小）。
         _arrive = 1.2 if _mstep is not None else 2.0
-        ok, detail = ctx.goto(tx, tz, timeout=timeout, arrive=_arrive)
+        # ★★ 边走边规划（用户 2026-11-07 12:58：「你应该在走的过程中就时时
+        #   刻刻规划未来的动作」）：航段走的过程中每 1.2 秒重算一次形态机
+        #   的目标点，让方向修正在移动中完成，而不是停下来再决策。
+        #   只有形态机（coast/approach）参与——fog 航点本身是排队消费的，
+        #   中途改道会打乱 route_i 的推进语义（那正是 test_explore_route
+        #   在意的"航点连续"）。
+        _steer = None
+        if _mstep is not None and _phase in ("approach", "coast"):
+            _steer_phase = _phase
+
+            def _steer() -> tuple[float, float] | None:
+                try:
+                    w_s = ctx.refresh()
+                    if w_s is None or ctx.dead:
+                        return None
+                    if _mode.MODE.phase not in ("approach", "coast"):
+                        return None
+                    return _mode.MODE.step(w_s, leg_dist)
+                except Exception:  # noqa: BLE001
+                    return None
+            _steer = _steer
+        ok, detail = ctx.goto(tx, tz, timeout=timeout, arrive=_arrive,
+                              steer=_steer, steer_every=1.2)
         # 形态机要知道这一脚踩没踩实：连续"卡住"多半是贴岸太紧、
         # 直线切过了海湾，让它临时把目标离岸距离放大，往内陆退一点。
         if _mode.MODE.phase in ("approach", "coast"):
