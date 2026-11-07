@@ -602,25 +602,132 @@ class Mode:
 
     # ------------------------------------------------------------ 每段运动
     def step(self, w, leg: float) -> tuple[float, float] | None:
-        """返回这一段该走到哪。返回 None = 当前形态不接管方向。"""
+        """返回这一段该走到哪。返回 None = 当前形态不接管方向。
+
+        ★★ 用户 2026-11-07 13:4x 定调：「跟你说了，不要看角度。要看边缘，
+        贴着边走。把误导你的代码都删了。」
+        coast 阶段**只走边缘驱动**（_edge_track_step）：没有任何角度控制律。
+        """
         if self.phase == "approach":
+            # approach = 还没到海边，朝最近海方向收步到 target 距离。
+            # 同样纯位置驱动：直接沿"海质心"方向走到离岸 target 处，
+            # 不经过 _limit_turn。
+            rays = getattr(w, "sea_rays", None)
+            if rays and len(rays) >= 8:
+                _sx = _sz = _wsum = 0.0
+                _min = 1e18
+                for _deg, _r in rays.items():
+                    try:
+                        _r = float(_r)
+                    except (TypeError, ValueError):
+                        continue
+                    if _r <= 0.0 or _r > 90.0:
+                        continue
+                    if _r < _min:
+                        _min = _r
+                    _a = math.radians(float(_deg))
+                    _wt = 1.0 / max(_r, 1.0)
+                    _sx += math.cos(_a) * _wt
+                    _sz += math.sin(_a) * _wt
+                    _wsum += _wt
+                if _wsum > 0.0 and _min <= 90.0:
+                    _nx, _nz = _sx / _wsum, _sz / _wsum
+                    _nl = math.hypot(_nx, _nz)
+                    if _nl > 1e-6:
+                        _nx, _nz = _nx / _nl, _nz / _nl
+                        _step = min(leg, max(2.0, _min - self.target_dist()))
+                        self.heading = math.atan2(_nz, _nx)
+                        return (w.pos[0] + _nx * _step,
+                                w.pos[1] + _nz * _step)
+            # 老 mod / 主菜单：没有射线，退回旧逻辑
             cn = w.coast_near
             if cn is None:
                 return None
             ang = math.radians(cn[0])
-            # 靠近海岸的过程中，"最近的海"可能在不同射线之间跳。也限幅，
-            # 否则 APPROACH 自己就能走出之字形，还没开始巡线就先翻两次。
-            ang = _limit_turn(self.heading, ang, math.radians(30))
-            self.heading = ang
-            # ★ 最后一步必须按剩余距离收步：真机 00:09 从离岸 16 格一步
-            # 走满 14 格直接冲到 2 格，整段 COAST 都贴着海皮走、goto 连判
-            # "卡住"。目标 5 格，就该停在 5 格，不是冲过头再往回修。
             step = min(leg, max(2.0, float(cn[1]) - self.target_dist()))
             return (w.pos[0] + math.cos(ang) * step,
                     w.pos[1] + math.sin(ang) * step)
         if self.phase != "coast":
             return None
+        # 边缘驱动是唯一主路径；射线数据不够（老 mod / 主菜单）才退回
+        # 旧的折线内缩（_coast_step 保底，不再作为主路径）。
+        _target = self.target_dist() + min(9.0, self.blocked_legs * 1.8)
+        ed = self._edge_track_step(w, leg, _target)
+        if ed is not None:
+            self._branch = "edge"
+            self.coast_legs += 1
+            self.lap_dist += leg
+            return ed
         return self._coast_step(w, leg)
+
+    def _edge_track_step(self, w, leg: float,
+                         target: float) -> tuple[float, float] | None:
+        """纯**边缘驱动**的下一步（用户 2026-11-07 13:4x 定调）。
+
+        「跟你说了，不要看角度。要看边缘，贴着边走。」
+        「离得边缘远了就靠近一点，离得边缘近了就远一点。」
+
+        ★ 这里**没有任何角度控制律**：没有 heading、没有切线低通、
+          没有 corr、没有 _limit_turn 限幅链、没有 _avoid_water 海校验。
+          只有两个标量 + 一个固定旋向：
+
+          1. err = 离岸距离 - target        （太远=正=朝海靠，太近=负=朝内陆退）
+          2. tang = 沿岸前进量              （贴边时全速，偏离时按比例减弱）
+          3. side = 旋向锁                  （一世不变，绝不来回头回翻）
+
+          方向全部由「海质心」（24 条射线按距离加权的质心，天然平滑）
+          派生，一次算定，中间不叠加任何角度修正。
+
+        返回 None = 射线数据不够，调用方退回旧逻辑（_coast_step 兜底）。
+        """
+        rays = getattr(w, "sea_rays", None)
+        if not rays or len(rays) < 8:
+            return None
+        px, pz = w.pos
+
+        # 1. 海质心（稳定朝海方向）+ 最近海距离（离岸距离）
+        _sx = _sz = _wsum = 0.0
+        _min = 1e18
+        for _deg, _r in rays.items():
+            try:
+                _r = float(_r)
+            except (TypeError, ValueError):
+                continue
+            if _r <= 0.0 or _r > 90.0:
+                continue
+            if _r < _min:
+                _min = _r
+            _a = math.radians(float(_deg))
+            _wt = 1.0 / max(_r, 1.0)          # 越近的海越重要
+            _sx += math.cos(_a) * _wt
+            _sz += math.sin(_a) * _wt
+            _wsum += _wt
+        if _wsum <= 0.0 or _min > 90.0:
+            return None
+        _nx, _nz = _sx / _wsum, _sz / _wsum
+        _nl = math.hypot(_nx, _nz)
+        if _nl < 1e-6:
+            return None
+        _nx /= _nl
+        _nz /= _nl
+        dist = _min                              # 离岸距离
+
+        # 2. 径向修正：把离岸距离校正到 target
+        err = dist - target
+        radial = max(-leg, min(leg, err))        # +朝海 -朝内陆，单步限幅
+
+        # 3. 沿岸前进：贴边时全速，偏离越远越先修正距离
+        tang = leg * max(0.0, 1.0 - abs(err) / max(target, 1.0))
+
+        # 4. 切向 = 海法线旋转 90°，side 定正反（一世不变，不来回翻）
+        _side = self.side if self.side is not None else -1
+        _tx = -_nz * _side
+        _tz = _nx * _side
+
+        # 5. 合成：径向（调距离）+ 切向（前进）
+        gx = px + _nx * radial + _tx * tang
+        gz = pz + _nz * radial + _tz * tang
+        return (gx, gz)
 
     def _coast_step(self, w, leg: float) -> tuple[float, float]:
         px, pz = w.pos
