@@ -256,7 +256,19 @@ class Console:
         self._code_check_at = now
 
         files = sorted((ROOT / "agent").glob("*.py"))
-        sig = "|".join(f"{f.name}:{int(f.stat().st_mtime)}" for f in files)
+        # ★ 逐个容错（用户 2026-11-07 19:26 真机：操作台日志突然不刷）。
+        #   glob 拿到文件名后、stat 之前，文件可能正被编辑器/热更新替换
+        #   （原子写会先移走再落新文件），此时 f.stat() 抛 FileNotFoundError。
+        #   这本来只是"这一轮跳过这个文件的 mtime"，旧写法却让整个
+        #   _watch_code() 抛异常 → refresh() 的 root.after 重调度被打断 →
+        #   面板定时循环彻底死掉（日志/状态/热更新全停，窗口还在但一动不动）。
+        parts = []
+        for f in files:
+            try:
+                parts.append(f"{f.name}:{int(f.stat().st_mtime)}")
+            except OSError:
+                continue          # 本轮跳过，下一轮（2s 后）它多半已回来
+        sig = "|".join(parts)
         if self._code_sig and sig != self._code_sig:
             self._code_changed_at = now
         self._code_sig = sig
@@ -1227,6 +1239,13 @@ class Console:
 
     # ------------------------------------------------------------------ 刷新
     def refresh(self) -> None:
+        # ★ 先排下一轮，再干活（用户 2026-11-07 19:26 真机：操作台日志
+        #   突然不刷）。旧写法把 root.after 放在函数末尾，任何一步抛异常
+        #   （实测 _watch_code 里 f.stat() 撞上文件替换的竞态）都会让 Tk
+        #   回调中断 → 重调度再也排不上 → 整个 0.7s 刷新循环静默死掉，
+        #   窗口还在、进程还活，但日志/状态/热更新全冻结。
+        #   先 after 是架构护栏：单个非关键子系统的异常不能拖垮整个面板。
+        self.root.after(700, self.refresh)
         try:
             st = self.bridge.read_state()
         except Exception:  # noqa: BLE001
@@ -1314,8 +1333,6 @@ class Console:
         if alive:
             self._tail_agent()
         self._watch_code()
-
-        self.root.after(700, self.refresh)
 
     def _kernel_alive(self) -> tuple[bool, int | None]:
         """内核在不在跑，附带 PID。
