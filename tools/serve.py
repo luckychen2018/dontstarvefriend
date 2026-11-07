@@ -94,7 +94,7 @@ function pushLine(text, cls){
   while(box.childNodes.length > 80) box.removeChild(box.lastChild);
 }
 // 事件流水：一条连接，服务器推什么就显示什么
-const es = new EventSource('/api/stream/sse?since=0');
+const es = new EventSource('/api/stream/sse?since=tail');
 es.onmessage = ev => {
   let e; try{ e = JSON.parse(ev.data); }catch(_){ return; }
   // 与控制台严格统一（用户 2026-11-07 要求"日志天生就应该一样"）：
@@ -103,6 +103,8 @@ es.onmessage = ev => {
   // 结构化事件，保持原有醒目样式；其余 kind 也显示，不再静默丢弃。
   if(e.kind === 'log'){
     pushLine(e.text || '');
+  }else if(e.kind === 'panel'){
+    pushLine('» ' + (e.text || ''));
   }else if(e.kind === 'decision'){
     const a = e.args && Object.keys(e.args).length ? `(${JSON.stringify(e.args)})` : '()';
     pushLine(`${new Date(e.ts*1000).toLocaleTimeString()} 计划 ${e.skill}${a} —— ${e.why||''}`);
@@ -203,7 +205,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"events": evs, "next": nxt})
                 return
             if u.path == "/api/stream/sse":
-                self._sse(int(q.get("since", ["0"])[0] or 0))
+                self._sse(q.get("since", ["tail"])[0])
                 return
             if u.path == "/api/log":
                 since = q.get("since", ["tail"])[0]
@@ -260,11 +262,14 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:  # noqa: BLE001
             self._json({"error": str(exc)}, 500)
 
-    def _sse(self, since: int) -> None:
+    def _sse(self, since) -> None:
         """SSE 推送：一条连接持续吐出事件，客户端不用轮询。
 
         这就是"流水接口"的用途——面板、录播、弹幕叠层各自订阅即可。
         每 0.5 秒看一次文件，有新内容就推；连接断了也能靠 ?since= 断点续传。
+        since="tail" 表示从当前文件末尾开始（只推新事件）——历史已达几千条
+        （222KB+），新开页面全量重放既慢又把决策框刷满旧账（用户 2026-11-07
+        挑刺）；要看历史走 /api/log 轮询，SSE 只负责"现在开始"。
         """
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -272,7 +277,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "keep-alive")
         self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
-        offset = since
+        if since == "tail":
+            try:
+                offset = events.PATH.stat().st_size
+            except OSError:
+                offset = 0
+        else:
+            offset = int(since or 0)
         try:
             while True:
                 evs, offset = events.tail(offset)

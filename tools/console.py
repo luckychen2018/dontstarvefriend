@@ -600,6 +600,16 @@ class Console:
             self.text.delete("1.0", "120.0")
         self.text.see("end")
         self.text.config(state="disabled")
+        # 面板自身消息（观测服务就绪、代码变更、存档失败等）也进统一事件流，
+        # web 观察台才能和控制台看到同一份"系统消息"（用户 2026-11-07 要求
+        # 两视图日志严格统一）。kind=panel 与 kernel 的 log 区分来源；
+        # 写失败吞掉——面板显示链路坏了不能影响面板本身。
+        try:
+            import events as _events
+            if msg.strip():
+                _events.emit("panel", text=msg)
+        except Exception:
+            pass
 
     def send(self, cmd: str, **fields) -> None:
         try:

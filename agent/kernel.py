@@ -230,6 +230,7 @@ class _Tee:
     def __init__(self, primary, secondary):
         self.primary = primary
         self.secondary = secondary
+        self._pending = ""   # 行缓冲：凑齐一整行才 emit（见 write 注释）
 
     def write(self, data):
         self.primary.write(data)
@@ -238,18 +239,33 @@ class _Tee:
         # 退出一起丢。日志量不大（每轮几条），每次 flush 的开销可忽略。
         self.secondary.write(data)
         self.secondary.flush()
-        # 同步进统一事件流。只发非空内容；print 的零散片段（无换行的半行）
-        # 也原样透传，web 端按行拼。异常绝不外抛——观测链路坏不能带走决策。
+        # 同步进统一事件流——**按行缓冲**。print 会把一段输出拆成多次 write
+        # （print('a','b') → ['a', ' ', 'b', '']），逐次 emit 会让 web 上同一行
+        # 碎成三条；攒到 \n 再整行 emit，web 与 agent.log 才逐行一致。
+        # trailing 残行（无 \n 的最后半行）由 flush() 兜底发出。
+        # 异常绝不外抛——观测链路坏不能带走决策。
         try:
             import events as _events
-            if data.strip():
-                _events.emit("log", text=data.rstrip("\n"))
+            self._pending += data
+            while "\n" in self._pending:
+                line, self._pending = self._pending.split("\n", 1)
+                if line.strip():
+                    _events.emit("log", text=line)
         except Exception:
             pass
 
     def flush(self):
         self.primary.flush()
         self.secondary.flush()
+        # 残行兜底：进程退出/显式 flush 时，缓冲里的半行也要落到事件流，
+        # 否则死亡前的最后一条输出会丢（复盘证据）。
+        try:
+            import events as _events
+            if self._pending.strip():
+                _events.emit("log", text=self._pending)
+        except Exception:
+            pass
+        self._pending = ""
 
     def __getattr__(self, name):
         # 其余属性/方法（isatty、encoding、reconfigure…）一律透传给主流，
