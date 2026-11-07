@@ -1682,7 +1682,7 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
             # equipped 字段还停在 "torch"（残渣），人就继续摸黑走、黑暗扣血
             # 致死（第 5 次死亡，D4 夜里举火把 explore 找吃的，火把烧尽）。
             # 燃料剩不到三成就别再赶路了：停下来让上层重新 ensure_light。
-            if w.hand_fuel is not None and w.hand_fuel < 0.30:
+            if w.hand_fuel is not None and w.hand_fuel < 0.35:
                 return False, "火把快烧尽了，先停下来续光"
         # ★ 远征不轻易打断（用户："资源够了就该坚持很长时间去探图"）。
         # 只在**真的会死**的时候收工：血快见底 / 快饿死。其余一切
@@ -2717,7 +2717,14 @@ def ensure_light(ctx: Ctx) -> tuple[bool, str]:
 
     # 火把是消耗品，烧完不报警。手里这根剩不到四分之一时就要换，
     # 等它灭了再动手，中间那几个动作就是纯黑的。
-    low = w.hand_fuel is not None and w.hand_fuel < 0.25
+    #
+    # ★★ 0.25 → 0.35（用户 2026-11-07 14:29 真机铁证：夜里每秒刷屏
+    #   「燃料 29%→28%→27%→25%，-> 完成：手持火把」）。
+    #   根因：drive 的触发阈值是 hand_fuel<0.35，而这里的 low 是 <0.25——
+    #   燃料在 0.25~0.35 之间时，drive 每秒触发 ensure_light(0.98)，但这里
+    #   `equipped and not low` 为真、直接返回"手持火把"什么都不做，下一轮
+    #   又触发……空转死循环。两个阈值必须一致，否则中间区间永远空转。
+    low = w.hand_fuel is not None and w.hand_fuel < 0.35
 
     # 白天/黄昏天都没黑、不会掉血，举火把纯属浪费耐久。
     # 只有真正的夜晚（night）才需要光。用户点破"火把黄昏就点了"——
@@ -2778,7 +2785,7 @@ def ensure_light(ctx: Ctx) -> tuple[bool, str]:
                     w3 = ctx.refresh(force=True) or w2
                     if (w3.equipped != "torch"
                             or (w3.hand_fuel is not None
-                                and w3.hand_fuel < 0.30)):
+                                and w3.hand_fuel < 0.35)):
                         ctx.act("equip", name="torch")
                     ctx.say("火把。光。安全感。")
                     return True, "备用火把是残渣，造了新的顶上"
@@ -2800,7 +2807,7 @@ def ensure_light(ctx: Ctx) -> tuple[bool, str]:
             # 下一轮又判 low、又造一把，草枝白烧。真机日志就是连续两次
             # "火把已点"、燃料 24%→22%（造了两把，手上还在烧旧的）。
             if (w2.equipped != "torch"
-                    or (w2.hand_fuel is not None and w2.hand_fuel < 0.30)):
+                    or (w2.hand_fuel is not None and w2.hand_fuel < 0.35)):
                 ctx.act("equip", name="torch")
             ctx.say("火把。光。安全感。")
             return True, "火把已点"
