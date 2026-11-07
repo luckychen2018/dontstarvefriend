@@ -274,7 +274,7 @@ def render_detail(rows, coast, land, sea, out: Path, title: str,
                    edgecolors="white", lw=1.2, zorder=9,
                    label=f"mode.goal ({_m.get('goal_src')})")
         ax.annotate("", xy=(g[0], g[1]), xytext=(px[-1], pz[-1]),
-                    arrowprops=dict(arrowstyle="=>", color="#00e5ff",
+                    arrowprops=dict(arrowstyle="->", color="#00e5ff",
                                     lw=1.6, alpha=0.9), zorder=8)
 
     ds = [r["cn"][1] for r in run

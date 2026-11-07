@@ -965,6 +965,21 @@ class Mode:
         x = px + math.cos(sea_dir) * dist
         z = pz + math.sin(sea_dir) * dist
         pts = self.coast_pts
+        # ★★ 人已经离开这条折线太远 = 这是**另一段海岸**，不是同一段的延续。
+        #   此时必须重置折线，否则下面那条"跳点"判据会把每个新点全拒收，
+        #   折线永久冻结 —— 而 _pursuit_target 依赖折线，冻住就返回 None，
+        #   策略退化成切线漂移，人越漂越远，越远越记录不上：正反馈死锁。
+        #   真机 2026-11-07 12:28 铁证：coast_pts 还停在 10 分钟前的
+        #   (-185,116)，人已在 (-67.8,-169.8)，**相距 309 格**；期间
+        #   coast_near 一直读到「海在 315°、6 格」（人明明贴着海），
+        #   但折线一个点都没更新。
+        #   判据：人离折线末点 > 120 格（约等于 target*10，远超正常单段
+        #   位移 8 格），认定为换了海岸段，清空重攒。
+        if pts:
+            _lx, _lz = pts[-1]
+            if math.hypot(px - _lx, pz - _lz) > 120.0:
+                self.coast_pts = []
+                pts = self.coast_pts
         if pts:
             lx, lz = pts[-1]
             d = math.hypot(x - lx, z - lz)
