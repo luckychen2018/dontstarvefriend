@@ -466,7 +466,16 @@ class World:
         for e in self.entities:
             if "attack" not in (e.get("caps") or []):
                 continue
-            if not strategy.is_huntable(str(e.get("prefab"))):
+            name = str(e.get("prefab") or "")
+            # ★ 伙伴一律不是猎物（用户 2026-11-07「彻斯特，是伙伴，不要
+            #   打他」）：Chester/ro_bin/packim/glommer/abigail/beefalo/
+            #   smallbird/doydoy 带 combat 组件但无 hostile，mod 的 hunt=1
+            #   「非 hostile 就打」会砍最近的 Chester（真机 2.13 格、450血
+            #   打不死、不掉肉 → hunt 循环空转）。引擎标签 companion/chester
+            #   是唯一真源，与 mod 侧保护判据同源。
+            if strategy.is_companion(name):
+                continue
+            if not strategy.is_huntable(name):
                 continue
             if float(e.get("dist") or 99) > radius:
                 continue

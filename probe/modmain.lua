@@ -2343,10 +2343,17 @@ local function execute_command(c)
         -- 只看 combat 会把兔子和蝴蝶也算进来，AI 就会去砍兔子（浪费斧头耐久）。
         -- hunt=1 时反过来：打"有 combat 但非 hostile"的无害猎物（robin/rabbit），
         -- 这是稳定肉来源——没有它，AI 饿死在知更鸟旁边也不会动手。
+        -- ★ 伙伴一律不打（用户 2026-11-07：「彻斯特，是伙伴，不要打他」）：
+        --   Chester 有 combat 组件、无 hostile 标签，hunt=1 的"非 hostile 就打"
+        --   会把它当最近的猎物砍（真机里它就在 2.13 格）。带 companion /
+        --   chester 标签的还有 ro_bin、packim、glommer、abigail、beefalo、
+        --   smallbird、doydoy——它们是跟随者/储物伙伴，不是猎物。用引擎标签
+        --   判据而非 prefab 名单，新增同类伙伴也自动受保护。
         local radius = tonumber(c.radius) or 10
         local hunt = c.hunt == 1 or c.hunt == "1" or c.hunt == true
         local target, dist = nearest(function(e)
             if e == player or e:HasTag("player") then return false end
+            if e:HasTag("companion") or e:HasTag("chester") then return false end
             local h = e.components.health
             if h == nil or h:IsDead() then return false end
             if e.components.combat == nil then return false end

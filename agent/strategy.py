@@ -430,6 +430,38 @@ HUNTABLE: set[str] = {
 }
 
 
+def is_companion(prefab: str) -> bool:
+    """这是跟随者/伙伴吗（一律不打、不当猎物）。
+
+    依据引擎 tags=companion / chester（knowledge/game/hamlet.json 的 prefab
+    定义）：chester、ro_bin、packim、glommer、abigail、beefalo、smallbird、
+    doydoy。它们都有 combat 组件但无 hostile 标签——mod 的 hunt=1
+    「非 hostile 就打」会把最近的 Chester 当猎物砍（用户 2026-11-07：
+    「彻斯特，是伙伴，不要打他」）。用标签名而非维护一份会过时的 prefab
+    名单：引擎里任何带 companion 标签的实体自动受保护。
+    """
+    name = prefab.lower()
+    if name in COMPANION_PREFABS:
+        return True
+    # 知识层兜底：prefabs 表里 tags 带 companion/chester 的也算
+    try:
+        import knowledge
+        info = knowledge.prefab(name)
+        if isinstance(info, dict):
+            tags = set(info.get("tags") or [])
+            if tags & {"companion", "chester"}:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+COMPANION_PREFABS: set[str] = {
+    "chester", "ro_bin", "packim", "glommer", "abigail",
+    "beefalo", "smallbird", "doydoy",
+}
+
+
 def is_huntable(prefab: str) -> bool:
     """这个值不值得追着打？False = 别追（追不上/不划算）。"""
     return prefab in HUNTABLE
