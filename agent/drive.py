@@ -57,12 +57,23 @@ def _stock_high(product: str) -> int:
 def _pool_high(product: str) -> int:
     """补货池里该把这项追到多少（三档需求，用户 2026-11-06 13:08 定调）。
 
-    最低需求（草/枝，出生地一定有）追到知识库囤货档；建家需求
-    （石/燧/金，出生地一般没有 rock）只追到建家档——最好档（囤满
-    一组 40/20）只在顺路（视野内有矿/掉落物）时实现，池子永不
+    最低需求（草/枝，出生地一定有）追到**出门门槛**（mode.GATHER_GOALS）；
+    建家需求（石/燧/金，出生地一般没有 rock）只追到建家档——最好档
+    （囤满一组 40/20）只在顺路（视野内有矿/掉落物）时实现，池子永不
     专程追它，否则就是"没有石头也不影响探图"的反面。
+
+    ★★ 草/枝从 _stock_high（40）改成 mode.GATHER_GOALS（12，2026-11-07
+    12:15 定的出门门槛）。之前这里追 40，跟出门门槛（GATHER_GOALS=12）
+    是两套独立数值：mode 判"草够 12 就能出门"，但 gather_pool 的池子
+    还在追 40，只要草没到 40，gather_pool 选项就一直存在、形态永远
+    出不了门。真机日志铁证：`cutgrass4/40 twigs.../40` 采了 2 分多钟
+    还在出生点。出门门槛和采集目标必须同一个数，否则门槛改了白改。
     """
     if product in ("cutgrass", "twigs"):
+        import mode as _mode
+        _g = _mode.GATHER_GOALS.get(product)
+        if _g and _g > 0:
+            return _g
         return _stock_high(product)
     t = strategy.home_target(product)
     return t if t > 0 else _stock_high(product)
