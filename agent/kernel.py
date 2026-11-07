@@ -289,6 +289,9 @@ def _run_life(args, bridge: FileBridge, persona, life: int, lessons_path: Path) 
     一世 = 出生到死亡（或到时限）。死亡时做两件事：归档记忆、验尸归因。
     真正的重开由 main 统一做——因为它要管生命编号，而编号是跨世的连续量。
     """
+    # 决策去重打印的跨轮状态（函数对象上挂，避免在热重启时被模块级变量污染）
+    _run_life._last_plan_sig = None
+    _run_life._last_plan_rep = 0
     # 每世一份独立日志：把这一世所有输出（计划/理由/指令成败/HUD 体检/
     # 跨日摘要）tee 到 logs/lives/agent_L{life}_{stamp}.log，排查某次死亡时
     # 直接打开对应文件，不用再从共用的 agent.log 里 grep 世代分界。
@@ -428,8 +431,21 @@ def _run_life(args, bridge: FileBridge, persona, life: int, lessons_path: Path) 
 
             # ---- 决策 ----
             plan = brain.think(w)
-            print(f"\n[{time.strftime('%H:%M:%S')}] {w.brief()}")
-            print(f"  计划 {plan}")
+            # ★★ 日志精简（用户 2026-11-07 14:29「精简无用日志输出」）：
+            #   连续相同的决策（同 skill + 同 args）只在第一次打印，后续
+            #   累加计数，直到决策变了才把"已重复 N 次"一次性打出。
+            #   events.emit 的结构化日志不受影响（每决策都记，供分析），
+            #   只精简 stdout 的人读日志。
+            _sig = (plan.skill, tuple(sorted(plan.args.items())))
+            if _sig != _run_life._last_plan_sig:
+                if _run_life._last_plan_rep > 0:
+                    print(f"  （上一决策重复 {_run_life._last_plan_rep} 次）")
+                _run_life._last_plan_sig = _sig
+                _run_life._last_plan_rep = 0
+                print(f"\n[{time.strftime('%H:%M:%S')}] {w.brief()}")
+                print(f"  计划 {plan}")
+            else:
+                _run_life._last_plan_rep += 1
             events.emit("decision", skill=plan.skill, args=plan.args,
                         why=plan.why, say=plan.say,
                         day=w.day, phase=w.phase,
