@@ -58,16 +58,38 @@ STATE_PATH = ROOT / "logs" / "mode.json"
 #     .home_target）。
 # 一组 = 20（和 agent/strategy.py 的 ITEM_VALUE 对齐）。改知识库时这里要同步。
 GATHER_GOALS = {
-    "cutgrass": 40,     # 最低需求：两组草
-    "twigs": 40,        # 最低需求：两组树枝
+    # ★★ 40 → 12（2026-11-07 12:15 分析体实测：目标物理上不可能完成）。
+    #    要采满 cutgrass40 + twigs40 + flint8 + rocks8 = 96 件，
+    #    每件约 10 秒（含走过去/等产物入包）= **16 分钟**，而一天只有
+    #    8 分钟。结果就是永远采不满 → 只能靠 GATHER_MAX_TICKS 超时兜底
+    #    → 一天的时间全烧在出生点，探索占比 0%（真机最近 100 决策里
+    #    explore 出现 0 次）。用户 2026-11-07 要的是"绕大地图一圈"，
+    #    而这个人根本没出过门。
+    #    12 = 够造 2 根火把 + 1 个营火 + 1 把斧头的量，能在 2 分钟内
+    #    达成；其余靠"顺路捡"（_harvest_passing / _pickup_nearby 一直在跑）
+    #    和"碰到矿区就地挖"补。探路本身也会遇到资源。
+    "cutgrass": 12,     # 最低需求：够 2 火把 + 营火，出门后再顺路补
+    "twigs": 12,        # 最低需求：够 2 火把 + 斧头，出门后再顺路补
     "rocks": 8,         # 建家需求：一本4+火坑2+余量（原 40 = 最好档死磕）
     "flint": 8,         # 建家需求：镐斧底线4+余量
     "goldnugget": 2,    # 建家需求：一本 1 块+余量（不阻塞）
 }
-CORE_GOALS = ("cutgrass", "twigs", "rocks", "flint")
+# ★ CORE_GOALS 只留"出生地一定有、且保命必需"的两样（草/枝）。
+#   rocks / flint 是建家档：出生地多半没有（用户 2026-11-06 13:08 定调
+#   「碰到石地图有很多就一直采，没有也不影响探图，不死磕」）。把它们
+#   算进出门门槛，等于要求"先找到矿区才许出门"——而这恰恰要靠出门
+#   探索才能找到。真机 12:15 实测：cutgrass19/40 twigs6/40 flint0/8
+#   rocks0/8，四项全缺，stocked() 永远 False，靠 GATHER_MAX_TICKS 硬超时
+#   才出门，一天 8 分钟全烧在出生点，explore 出现 0 次。
+#   改后：草12 + 枝12 = 24 件 ≈ 4 分钟，出生地通常都够；石头燧石靠
+#   路上顺路捡 + 碰到矿区就地挖（drive 的 mine 选项已按"视野内有矿"提权）。
+CORE_GOALS = ("cutgrass", "twigs")
 # 真机每轮 gather 约 10 秒（4 轮 × 等产物入包），160 轮 = 27 分钟才肯
 # 出门，太久了。50 轮 ≈ 8 分钟封顶；资源提前达标就立刻切形态。
-GATHER_MAX_TICKS = 30
+# ★ 30 → 12（2026-11-07）：配合上面的目标下调。12 tick ≈ 2 分钟，
+#   还采不齐就说明这一带没货，出门路上再捡——不能让"补货"成为
+#   永远不出发的理由。一天只有 8 分钟。
+GATHER_MAX_TICKS = 12
 
 # 目标离岸距离（世界格）。旧 mod 的射线最小档只有 8，测不出 5；
 # 细采样（2/4/6）部署并重启游戏后会自动切到细档目标。
@@ -245,6 +267,11 @@ class Mode:
         self._escaping = False
         # 贴水退让连续失败的轮数：决定下一轮往切角平分线哪边侧移多少。
         self.shore_tries = 0
+        # 上一轮退让开始时的位置：用来判"这次到底退出去没有"。
+        # ★ 不能用 blocked_legs / note_ok 判——goto 成功就会清它们，
+        #   于是原地推不动也会被当成"退让成功"（真机 12:00 连续两段
+        #   抵达同一个点、位移 0.1 格，却各花 4.3 秒）。
+        self._shore_from: tuple[float, float] | None = None
         # GATHER 空转计数：连续这么久背包总量没涨就提前出门找岸。
         self.gather_idle = 0
         self.gather_inv: int | None = None
@@ -733,10 +760,24 @@ class Mode:
             # 旁边侧移，±30° → ∓30° → ±60° …，绕开挡路的障碍；走通过了
             # 就从头再来（note_ok 会清 shore_tries）。倍数单独封顶：k 若
             # 整体截断，tries≥4 之后会永远停在 -60° 不再升级。
-            if self.blocked_legs >= 2:
+            # ★★ 退让成不成功，必须看**实际走了多远**，不能看 blocked_legs。
+            #   真机 2026-11-07 12:00 铁证：escape2 连续两段都是
+            #   `抵达(296,62)`（同一个点）、位移只有 0.1 / 0.9 格，各花 4.3 秒。
+            #   原因：goto 报的是"动作成功"，note_ok() 会把 blocked_legs 清零，
+            #   于是下面的 `else: self.shore_tries = 0` 每轮都把阶梯计数抹掉，
+            #   `off` 永远是 0 —— 人一遍遍朝同一个方向推，推不动也不换向。
+            #   改用「上一段实际位移」判据：真退了才清零，没退就升级侧移。
+            _moved = 0.0
+            if (getattr(self, "_shore_from", None) is not None
+                    and self.shore_legs == 0):
+                _moved = math.hypot(px - self._shore_from[0],
+                                    pz - self._shore_from[1])
+            if _moved < 3.0:
+                # 没退出去（或刚进入退让）：升级阶梯偏移，换一个方向推
                 self.shore_tries += 1
             else:
-                self.shore_tries = 0
+                self.shore_tries = 0      # 真退开了，下次从头开始
+            self._shore_from = (px, pz)
             if ridge:
                 off = 0.0
             else:

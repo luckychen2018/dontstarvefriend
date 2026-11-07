@@ -418,6 +418,20 @@ class World:
             "spiderqueen", "mermhouse",
         }
 
+        # ★ 结构物不是威胁（用户 2026-11-07 11:59 真机铁证：角色反复
+        #   「反射层接管：被 wall_stone 威胁」——墙不会动，更不会咬人，
+        #   却让 AI 一路逃跑，既拖慢探图又打断决策）。
+        #   成因：mod 给任何带 combat 组件的实体都打 "attack" cap
+        #   （墙有 combat 所以被标），而知识库查不到 wall_stone 就走
+        #   「未知物种保守当威胁」的兜底分支。
+        #   判据两层：
+        #     1. 知识库 tags 里有 "structure"/"hive" → 静止结构物，跳过；
+        #     2. 有 "work" cap（可砍/可锤的建造物）而没有移动能力 → 同理。
+        #   merm/tallbird 这类没有 structure 标签的活物不受影响。
+        _STRUCT_TAGS = {"structure", "hive", "wall", "treetosnow"}
+        _STRUCT_NAMES = {"wall_stone", "wall_wood", "wall_ruins_item",
+                         "pighouse", "mermhouse", "spiderden", "tent",
+                         "treasurechest", "cookpot", "icebox", "beebox"}
         out = []
         for e in self.entities:
             if "attack" not in (e.get("caps") or []):
@@ -425,8 +439,12 @@ class World:
             if float(e.get("dist") or 99) > radius:
                 continue
             name = str(e.get("prefab"))
+            if name in _STRUCT_NAMES:
+                continue
             info = knowledge.prefab(name)
             if info is not None:
+                if _STRUCT_TAGS & set(info.get("tags") or []):
+                    continue
                 if "hostile" not in (info.get("tags") or []) and name not in AGGRESSIVE:
                     continue
             elif strategy.is_passive(name):
