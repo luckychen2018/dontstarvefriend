@@ -88,8 +88,34 @@ print("== 速度查询（知识库真数）==")
 check("hound 速 10", knowledge.speed_of("hound") == 10.0)
 check("rook 冲锋 16", knowledge.speed_of("rook") == 16.0)
 check("rabbit 速 5", knowledge.speed_of("rabbit") == 5.0)
+check("knight 速 5（比人慢会追）", knowledge.speed_of("knight") == 5.0)
+check("tentacle 定点速 0", knowledge.speed_of("tentacle") == 0.0)
 check("玩家速 6", knowledge.player_speed() == 6.0)
 check("未知生物返回 None（按快的处理）", knowledge.speed_of("not_a_prefab") is None)
+
+
+def _flee_legs(spd: float) -> tuple[int, float]:
+    """镜像 skills.flee 的段数/段长计算（用户 15:32 死因：knight 被 gap<=0
+    压成 1 段，而 _flee_body 要求 leg>=3 才认安全，1 段永远失败）。"""
+    mine = 6.0
+    gap = max(0.0, spd - mine)
+    legs_cap = 2 if gap <= 0 else min(9, 3 + int(gap))
+    seg = 15.0 + gap
+    if spd <= 0.0:
+        legs_cap, seg = 1, 10.0
+    elif gap <= 0:
+        legs_cap, seg = 3, 10.0
+    return legs_cap, seg
+
+
+print("== flee 段数：比人慢但会追的威胁要退够段数 ==")
+check("knight(bishop/spider) 退 3 段×10 = 30 格",
+      _flee_legs(5.0) == (3, 10.0))
+check("tentacle 定点只退 1 段×10",
+      _flee_legs(0.0) == (1, 10.0))
+check("hound(快) 退 7 段×19",
+      _flee_legs(10.0) == (7, 19.0))
+
 
 print("== _urgent：速度感知的触发门 ==")
 w = World(snap(hp=0.95, ents=[rook(6)]))

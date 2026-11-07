@@ -3336,13 +3336,20 @@ def flee(ctx: Ctx, speed: float | None = None) -> tuple[bool, str]:
     safe = min(14.0 + gap * 1.2, 19.0)
     legs_cap = 2 if gap <= 0 else min(9, 3 + int(gap))   # 蜘蛛2段 hound7段 rook9段
     seg = 15.0 + gap                  # 段长也跟着速度差走
-    # ★ 比人慢/定点的威胁（触手速度 0、蜘蛛 3 < 人 6）不值得退 30 格：
-    # 真机 07:39 西角，explore 往西 40 格 → 触手 18 格内 → flee 2×15 拽回
-    # 东边 → explore 再往西……来回横跳把整条饥饿烧光，零推进。跑得赢它
-    # 就只退一小段（10 格足够脱离它的攻击圈），危险方位记忆
-    # （danger_legs）会让后面几段自己绕开，人贴着角就过去了。
-    if gap <= 0:
+    # ★ 三类威胁的退却策略（用户 2026-11-07 15:32 真机：knight 比人慢
+    #   speed=5，但 flee 的 gap<=0 分支把 legs_cap 压成 1 段，而 _flee_body
+    #   要求 leg>=3 才认"安全"——1 段永远到不了判定，误报"拉不开距离
+    #   （段数用尽）"，flee 反复触发直到被 knight 砍死。死因：knight）：
+    #   1. 定点不动（触手 speed=0）：退 1 段 10 格就够（6 格外停手），不追。
+    #   2. 比人慢但会追（knight/bishop speed=5<6）：不能只退 10 格——
+    #      它持续追击，需退够段数甩开。_flee_body 的 leg>=3 安全门槛要求
+    #      legs_cap 至少 3，seg=10（退 30 格）足够甩开比人慢的追击者。
+    #   3. 比人快（hound/rook）：按 gap 算段数，已正确。
+    if spd <= 0.0:
         legs_cap = 1
+        seg = 10.0
+    elif gap <= 0:   # 0 < speed < 人，会追但跑不过
+        legs_cap = 3
         seg = 10.0
 
     if getattr(ctx, "_fleeing", False):
