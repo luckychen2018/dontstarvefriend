@@ -210,6 +210,11 @@ PROTECT: set[str] = {
     "nitre", "gears", "silk", "spidergland", "livinglog", "nightmarefuel",
     "meatballs",
     "axe", "pickaxe", "hammer", "backpack", "flowerhat",
+    # ★★ torch 是保命物资（夜里没光=黑暗掉血），绝不能被 drop_junk 当
+    #   垃圾丢（用户 2026-11-07 14:29 真机铁证：日志「背包满，丢了 torch×7」
+    #   —— 7 根火把被一次性清光）。之前 torch 不在 ITEM_VALUE 里，
+    #   is_junk 返回 True，被当成可丢的边角料。和 axe/pickaxe 一样进保护。
+    "torch",
     "green_cap", "blue_cap", "cactus_meat",
 }
 
