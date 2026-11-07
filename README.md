@@ -30,9 +30,18 @@ H3 是单机版的核心悬念：单机版可以真正暂停（`SetTimeScale(0)`
 ```
 probe/          游戏内 Lua Mod：感知上报 + 指令执行（兼容单机/联机两套 API）
 agent/          Python 侧：文件桥接 + 规则策略 + 主循环
-tools/          静态检查、mock 测试
-experiments/    运行时状态交换目录（游戏与 Agent 的共享区）
+tools/          面板(console.py) + HTTP(serve.py) + 观察(observe.py) + 测试与工具
+docs/           设计文档（架构、探索契约、知识库、LLM 层）
+knowledge/      策略知识库（game 引擎数据 + strategy 玩法知识，md+json）
+logs/           agent.log、events.jsonl、explore_trace.jsonl、死亡档案
+experiments/    运行时交换/演练目录：离线 mock 的 state/cmd、lessons.json、fog.json
 ```
+
+## 启动（唯一入口）
+
+双击 `start-console.bat`（或 `python tools/console.py`）→ 弹出「AI 饥荒操作台」
+tkinter 面板，同时内嵌 web 观察台 **http://127.0.0.1:8765/**。
+两个视图读同一份 `logs/agent.log` 与 `state.json`，日志一致。
 
 ## 通道设计
 
