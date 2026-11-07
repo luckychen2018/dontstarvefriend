@@ -653,65 +653,23 @@ class Mode:
         if self.phase != "coast":
             return None
         _target = self.target_dist() + min(9.0, self.blocked_legs * 1.8)
-        # ★★★ 脱线优先（用户 2026-11-07 14:09 真机铁证 + 场景说明：
-        #   「海岸线对面还有一片大陆，隔海相望」）。
-        #   真机现场：coast_near 报「海在 225°、72 格」，24 个方向的
-        #   sea_rays 全是 72~264 格 —— 人已经**脱离海岸线、走到内陆 72 格
-        #   深处**，四周都是"隔海相望的对岸大陆"，没有一个是近岸（≤12 格）。
-        #   之前的 edge/offset 分支都假设"人离岸 ≤ target+小余量"，看到
-        #   72 格会算 err=72-12=60，朝海质心猛冲 22 格——但海质心是"所有
-        #   对岸大陆的加权方向"，会把人往任意方向拉，这就是来回抢方向、
-        #   卡死的根源。脱线了必须先"找回海岸"，再谈巡线。
-        _cn = w.coast_near
-        if _cn is not None and float(_cn[1]) > 40.0:
-            # 脱线：交回 _coast_step 的 offline_back 分支（它有成熟的
-            # "朝折线最近岸点走"的回岸逻辑）。
-            return self._coast_step(w, leg)
-        # ★★ 分层主路径（用户 2026-11-07 13:46：「多边形一般研究凸的，我们
-        #   实际是凹的」）：
-        #   1. 海岸折线攒够（≥6 点）→ _pursuit_target 做**凹多边形内缩**
-        #      （miter/bevel/自交剪断），这是"沿海岸等距线走"的正解；
-        #   2. 折线还不够 → _edge_track_step 冷启动，边走边攒海岸点；
-        #   3. 都没有（老 mod）→ _coast_step 兜底。
+        # ★★★ 滚动圆模型（用户 2026-11-07 14:1x 定调，彻底重写）：
+        #   「不要看角度。你把自己当做一个圆形，围着周围的圈滚就行了。
+        #     一次看周围能看到多少海岸，圆就贴着那个海岸滚。」
         #
-        # ★★ 阈值从 3 提到 6（用户 2026-11-07 13:59 真机铁证）：
-        #   coast_pts 只有 3 点时 _pursuit_target 内缩出的目标点正好落在
-        #   人脚下（目标=当前位置），于是 goto(-35.2,-238.9) 反复发同一个
-        #   坐标、mod 每 0.4 秒回执一次「走向」，日志刷屏 40+ 次、人钉死。
-        #   3 点只够算一条 2 段的短折线，内缩 + look-ahead 没有空间，
-        #   目标退化到原地。6 点 = 至少 5 段折线，内缩才有 look-ahead 余地。
-        if len(self.coast_pts) >= 6:
-            _p = self._pursuit_target(w.pos, _target)
-            if _p is not None and math.hypot(_p[0] - w.pos[0],
-                                             _p[1] - w.pos[1]) > 3.0:
-                # ★★ 方向一致性守卫（用户 2026-11-07 14:05 真机铁证）：
-                #   offset 和 edge 两个分支在**抢方向**，目标点在 (8.9,-411.5)
-                #   和 (10.8,-402.4) 之间来回跳 9.3 格，人卡死在两点之间。
-                #   同位置实测：_pursuit_target 方向 -55°、_edge_track_step
-                #   方向 164°，**相差 219°（约 180°）**。
-                #   根因：offset 依赖 coast_pts（历史轨迹，方向朝东南），
-                #   edge 依赖当前 sea_rays（海在北+西）——折线过期时两者
-                #   给出相反答案。守卫：先算 edge 目标，若与 offset 目标
-                #   方向差 >120°，说明折线过期，清空折线让 edge 重新积累。
-                _ed = self._edge_track_step(w, leg, _target)
-                if _ed is not None:
-                    _pa = math.atan2(_p[1] - w.pos[1], _p[0] - w.pos[0])
-                    _ea = math.atan2(_ed[1] - w.pos[1], _ed[0] - w.pos[0])
-                    _diff = abs((_ea - _pa + math.pi) % (2 * math.pi) - math.pi)
-                    if _diff > math.radians(120):
-                        self.coast_pts = []     # 折线过期，重攒
-                    else:
-                        self._branch = "offset"
-                        self.coast_legs += 1
-                        self.lap_dist += leg
-                        self.last_move = (_p[0] - w.pos[0], _p[1] - w.pos[1])
-                        return _p
-                else:
-                    self._branch = "offset"
-                    self.coast_legs += 1
-                    self.lap_dist += leg
-                    self.last_move = (_p[0] - w.pos[0], _p[1] - w.pos[1])
-                    return _p
+        #   核心：**永远只有一个决策者**——把"自己"当成半径 target 的圆，
+        #   贴着最近的海岸滚。滚动 = 朝海质心方向调距离（径向）+ 沿与
+        #   海质心垂直方向前进（切向）。方向由"圆贴着的那段海岸"自然
+        #   决定，不需要任何"前方/后方"角度判断，也不需要多套算法切换。
+        #
+        #   之前所有卡死/振荡/抢方向的根因，都是**多套算法（offset/edge/
+        #   coast_step 的 escape2/offline_back）在同一个 state 上交替接管**，
+        #   各自的目标距离不兼容（一个往 target 靠、一个往 >4 退、一个往
+        #   折线回），接力振荡。现在砍掉调度，edge（滚动圆）是唯一主路径。
+        #
+        #   _edge_track_step 已经处理了：脱线（离岸>40 时朝海质心大幅靠拢）、
+        #   贴水（离岸<4 时朝内陆退）、正常巡线（死区内沿岸滚）。它是完整
+        #   的滚动圆。coast_step 只作为「射线完全不可用」的最后兜底。
         ed = self._edge_track_step(w, leg, _target)
         if ed is not None:
             self._branch = "edge"
@@ -769,13 +727,15 @@ class Mode:
         _nl = math.hypot(_nx, _nz)
         if _nl < 1e-6:
             return None
-        # ★ 海质心退化检测：贴水 2 格且 16+ 个方向都是海 = 站在极窄半岛尖，
-        #   海四面八方对称，质心向量是"方向相反的权重互相抵消"的结果，
-        #   方向和大小都不稳定（真机 2026-11-07 13:45 铁证：20/24 方向
-        #   都是 2 格海，人贴水 60 秒，dist 恒 2 退不出去）。
-        #   这种地形交给 _coast_step 的岬角脱困（cape_legs / _land_center）
-        #   处理，那里有成熟的"陆地扇区中心"逻辑。返回 None 即可。
+        # ★ 半岛尖退化（滚动圆继续滚，不返回 None 交给别的算法）：
+        #   贴水 2 格且 16+ 方向都是海 = 极窄半岛尖，海质心向量互相抵消
+        #   不可用。此时"圆"该朝**离海最远的方向**滚——那是唯一有陆地
+        #   延伸出去的方向（半岛的脊）。用 sea_rays 里海距最大的那个
+        #   方向作为"朝陆地"方向，替换海质心。不再退回 _coast_step
+        #   （那会重新引入多算法交替，正是历次卡死的根源）。
         _near_sea = 0
+        _far_dir = None
+        _far_r = -1.0
         for _deg, _r in rays.items():
             try:
                 _r = float(_r)
@@ -783,11 +743,18 @@ class Mode:
                 continue
             if _r <= 2.0:
                 _near_sea += 1
-        if _near_sea >= 16:
-            return None
-        _nx /= _nl
-        _nz /= _nl
-        dist = _min                              # 离岸距离
+            if _r > _far_r:
+                _far_r = _r
+                _far_dir = math.radians(float(_deg))
+        if _near_sea >= 16 and _far_dir is not None:
+            # 半岛尖：朝海距最大的方向（唯一陆地出口）滚 target 格内。
+            _nx = math.cos(_far_dir)
+            _nz = math.sin(_far_dir)
+            dist = _min
+        else:
+            _nx /= _nl
+            _nz /= _nl
+            dist = _min                              # 离岸距离
 
         # 2. 径向修正：把离岸距离校正到 target
         err = dist - target
