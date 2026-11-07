@@ -484,6 +484,15 @@ class Ctx:
         中"，而不是"停下来再决策"。
         """
         target = (float(x), float(z))
+        # ★★ 目标=当前位置：直接短路，不发指令（用户 2026-11-07 13:59 真机
+        #   铁证：goto(-35.2,-238.9) 目标正好等于人坐标，mod 每 0.4 秒回执
+        #   一次「走向」、日志刷屏 40+ 次，人钉死原地）。
+        #   发 WALKTO 到脚下会让状态机原地踏步、ts 不涨，卡死判定要 4 秒
+        #   才触发，期间上层已经又发了十几条同一个 goto。
+        if w := self.refresh():
+            if dist(w.pos, target) < arrive:
+                self.trail.append(w.pos)
+                return True, f"已在此处({target[0]:.0f},{target[1]:.0f})"
         self.recent_targets.append(target)
         if len(self.recent_targets) > 4:
             self.recent_targets.pop(0)

@@ -655,15 +655,21 @@ class Mode:
         _target = self.target_dist() + min(9.0, self.blocked_legs * 1.8)
         # ★★ 分层主路径（用户 2026-11-07 13:46：「多边形一般研究凸的，我们
         #   实际是凹的」）：
-        #   1. 海岸折线攒够（≥3 点）→ _pursuit_target 做**凹多边形内缩**
+        #   1. 海岸折线攒够（≥6 点）→ _pursuit_target 做**凹多边形内缩**
         #      （miter/bevel/自交剪断），这是"沿海岸等距线走"的正解；
         #   2. 折线还不够 → _edge_track_step 冷启动，边走边攒海岸点；
         #   3. 都没有（老 mod）→ _coast_step 兜底。
-        #   之前把 edge 设为唯一主路径，_pursuit_target 被短路，折线也饿死
-        #   —— 凹多边形内缩从没真正跑过。现在按数据成熟度切换。
-        if len(self.coast_pts) >= 3:
+        #
+        # ★★ 阈值从 3 提到 6（用户 2026-11-07 13:59 真机铁证）：
+        #   coast_pts 只有 3 点时 _pursuit_target 内缩出的目标点正好落在
+        #   人脚下（目标=当前位置），于是 goto(-35.2,-238.9) 反复发同一个
+        #   坐标、mod 每 0.4 秒回执一次「走向」，日志刷屏 40+ 次、人钉死。
+        #   3 点只够算一条 2 段的短折线，内缩 + look-ahead 没有空间，
+        #   目标退化到原地。6 点 = 至少 5 段折线，内缩才有 look-ahead 余地。
+        if len(self.coast_pts) >= 6:
             _p = self._pursuit_target(w.pos, _target)
-            if _p is not None:
+            if _p is not None and math.hypot(_p[0] - w.pos[0],
+                                             _p[1] - w.pos[1]) > 3.0:
                 self._branch = "offset"
                 self.coast_legs += 1
                 self.lap_dist += leg
