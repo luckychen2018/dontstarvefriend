@@ -266,6 +266,12 @@ def pickup_score(name: str, counts: dict, free_slots: int,
     # ★ 硬上限（用户 17:31「花不要捡太多」）：`cap` 表示"超过这个数就
     #   完全没用了"。花瓣造花环要 12，攒到 12 就该立刻造，第 13 片起是
     #   纯占格；真机 17:32 背包已有 flowerhat 还在捡 petals/petals_evil。
+    # ★★ 追加「已有花环就不捡花」（用户 2026-11-07 13:58 定调：
+    #   「前期捡花做花环，有了花环了就不捡花了」）。之前只查 cap=12，
+    #   没查"花环已经在背包/戴上了"——于是戴着花环还在囤花瓣，纯占格。
+    if name == "petals" and (int(counts.get("flowerhat", 0)) > 0
+                             or counts.get("_equipped_flowerhat")):
+        return -1.0
     #   与 `target` 的区别：target 是"停止专门去采"的建议值（够了仍可顺
     #   路捡），cap 是"再多就别捡"的硬上限。只有花瓣这类"凑数造一次"
     #   的物品才有 cap。

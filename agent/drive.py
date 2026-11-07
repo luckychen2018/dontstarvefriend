@@ -990,10 +990,22 @@ class Drive:
             out.append(Option("craft", {"name": item_name}, 0.40, 0.30,
                               f"{mat} 攒够 {need}，造 {item_name}（知识库用途）"))
 
+        # ---- 初始工具集：1 镐子 + 1 斧子（用户 2026-11-07 13:58 定调）----
+        # 「先做 1 个砍石头的镐子，1 个砍木头的斧子。-- 初始工具集」
+        # 这两个是全部资源采集的入口（镐子挖石/金，斧子砍树），开局就该
+        # 各备一把，而不是等挖矿/砍树时才临时造（那时往往已经缺 flint）。
+        # 配方都是 NONE（无需科技）：axe = 枝1+燧1，pickaxe = 枝2+燧2。
+        # gain 抬到 0.5：初期"有工具"比"多囤几根草"重要，但别压过生存
+        # （濒死觅食/夜里续光仍是最高优先）。
+        if (w.count("pickaxe") == 0 and w.equipped != "pickaxe"
+                and w.count("twigs") >= 2 and w.count("flint") >= 2):
+            out.append(Option("craft", {"name": "pickaxe"}, 0.50, 0.20,
+                              "初始工具：造 1 把镐子（挖石头/金矿的入口）"))
         # ---- 能力储备：斧头。它不是状态，是"以后能做的事"的门票 ----
         if (w.count("axe") == 0 and w.equipped != "axe"
                 and w.count("twigs") >= 1 and w.count("flint") >= 1):
-            out.append(Option("craft", {"name": "axe"}, 0.35, 0.20, "没有斧头，砍不了树也打不了架"))
+            out.append(Option("craft", {"name": "axe"}, 0.50, 0.20,
+                              "初始工具：造 1 把斧头（砍树的入口）"))
 
         # ---- 草陷阱：兔子的正确抓法（用户教训：追兔子是白费劲）----
         # 兔子跑得快追不上，草陷阱（6草2枝、无需科技）放兔子洞旁等它自己进。

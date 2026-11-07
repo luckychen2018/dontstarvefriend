@@ -2161,6 +2161,12 @@ def _pickup_nearby(ctx: Ctx, limit: int | None = 3, food: bool = True,
         if not _ahead(w, e, heading, tol=0.6):
             continue
         name = str(e.get("prefab"))
+        # ★ 把"已戴花环"注入 counts，让 strategy.pickup_score 能判
+        #   「有花环就不捡花」（用户 2026-11-07 13:58）。equipped 是
+        #   单独字段不在 counts 里，这里临时补一个标记键。
+        if w.equipped == "flowerhat" or w.count("flowerhat") > 0:
+            counts = dict(counts)
+            counts["_equipped_flowerhat"] = 1
         score = strategy.pickup_score(name, counts, free, hungry, low_sanity)
         if score < 0:            # 垃圾 / 已囤够 / 背包满了
             continue
