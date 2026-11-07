@@ -59,10 +59,40 @@ PAGE = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
  .card{background:#1b1e24;border:1px solid #2b303b;border-radius:8px;padding:12px;margin-bottom:12px}
  .k{color:#5c6370}.ok{color:#98c379}.warn{color:#e5c07b}.bad{color:#e06c75}
  pre{white-space:pre-wrap;margin:0}
+ .btn{background:#1b1e24;border:1px solid #2b303b;color:#d8dee9;font:13px Consolas,"Microsoft YaHei",monospace;
+      padding:6px 10px;border-radius:6px;cursor:pointer}
+ .btn:hover{background:#242830;border-color:#3a4150}
+ .btn.ok{border-color:#2e5d3f;color:#98c379}
+ .btn.bad{border-color:#5d2e2e;color:#e06c75}
 </style></head><body>
 <h1>AI 饥荒 · 观察台 <span id="beat" class="k">连接中…</span></h1>
 <div class="card"><div id="state">—</div></div>
 <div class="card"><div class="k">异常</div><pre id="warn">—</pre></div>
+<div class="card">
+ <div class="k">控制（同操作台）</div>
+ <div style="margin:6px 0">
+  <button class="btn ok" onclick="api('/api/agent/start')">▶ 开始 AI</button>
+  <button class="btn bad" onclick="api('/api/agent/stop')">■ 停止</button>
+  <span id="aistate" class="k">　</span>
+ </div>
+ <div style="margin:6px 0">
+  <button class="btn" onclick="api('/api/game/launch')">启动游戏</button>
+  <button class="btn" onclick="api('/api/game/close')">关闭游戏</button>
+  <button class="btn" onclick="api('/api/resample')">重载采样</button>
+ </div>
+ <div style="margin:6px 0">
+  <button class="btn" onclick="api('/api/game/load?slot=1')">加载存档1</button>
+  <button class="btn" onclick="api('/api/game/autoload?slot=1')">自动载入:1</button>
+  <button class="btn" onclick="api('/api/game/autoload?slot=0')">自动载入:关</button>
+ </div>
+ <div class="k" style="margin-top:8px">手动动作</div>
+ <div id="acts" style="margin:4px 0;display:grid;grid-template-columns:repeat(3,1fr);gap:4px"></div>
+ <div style="display:flex;gap:6px;margin-top:6px">
+  <input id="cmd" placeholder="指令：如 gather kind=rocks radius=22（回车发送）"
+    style="flex:1;background:#101216;border:1px solid #2b303b;color:#d8dee9;font:inherit;padding:6px;border-radius:6px">
+  <button class="btn ok" onclick="sendRaw()">发送</button>
+ </div>
+</div>
 <div class="card"><div class="k">日志（最新在底部，同操作台）</div><pre id="log" style="max-height:420px;overflow-y:auto"></pre></div>
 <script>
 // 两路数据：状态每 2 秒取一次快照（它是"当前值"，天然适合轮询）；
@@ -133,6 +163,63 @@ es.onmessage = ev => {
   }
 };
 es.onerror = () => { document.getElementById('beat').textContent = '事件流断开'; };
+
+// ---- 控制区（与操作台同一批动作，走 /api/send 同一通道）----
+async function api(url){
+  try{
+    const r = await fetch(url, {method:'POST'});
+    const j = await r.json();
+    if(!j.ok) alert('失败：' + (j.error||'未知'));
+  }catch(e){ alert('请求失败：' + e); }
+}
+// 手动动作九宫格：与 console.py 的 acts 列表逐项一致（用户要求布局也统一）
+const ACTS = [
+  ['探索',   "explore legs=3"],
+  ['草',     "gather kind=cutgrass radius=22"],
+  ['树枝',   "gather kind=twigs radius=22"],
+  ['砍树',   "chop radius=18"],
+  ['捡东西', "pickup kind=any radius=12"],
+  ['生火',   "craft name=campfire"],
+  ['火把',   "craft name=torch"],
+  ['吃',     "eat kind=any"],
+  ['停下',   "stop"],
+];
+const actsBox = document.getElementById('acts');
+for(const [label, raw] of ACTS){
+  const b = document.createElement('button');
+  b.className = 'btn';
+  b.textContent = label;
+  b.onclick = () => sendRaw(raw);
+  actsBox.appendChild(b);
+}
+function sendRaw(text){
+  const input = document.getElementById('cmd');
+  const raw = (text !== undefined ? text : input.value).trim();
+  if(!raw) return;
+  const parts = raw.split(/\s+/);
+  const q = new URLSearchParams();
+  q.set('cmd', parts[0]);
+  for(const kv of parts.slice(1)){
+    const i = kv.indexOf('=');
+    if(i > 0) q.set(kv.slice(0,i), kv.slice(i+1));
+    else q.set(kv, '');
+  }
+  api('/api/send?' + q.toString());
+  if(text === undefined) input.value = '';
+}
+document.getElementById('cmd').addEventListener('keydown', e => {
+  if(e.key === 'Enter') sendRaw();
+});
+// AI 运行状态徽标（与操作台"AI 空闲/AI 运行中"对应）
+async function beat2(){
+  try{
+    const j = await (await fetch('/api/agent/status')).json();
+    const el = document.getElementById('aistate');
+    el.textContent = j.running ? 'AI 运行中' : 'AI 空闲';
+    el.className = j.running ? 'ok' : 'k';
+  }catch(_){}
+}
+beat2(); setInterval(beat2, 3000);
 tick(); setInterval(tick, 2000);
 </script></body></html>"""
 
@@ -265,6 +352,42 @@ class Handler(BaseHTTPRequestHandler):
                 slot = int((q.get("slot") or ["0"])[0])
                 _controller.root.after(0, lambda: _controller.set_autoload(slot))
                 self._json({"ok": True, "action": "set_autoload", "slot": slot, "dispatched": True})
+                return
+            if u.path == "/api/resample":
+                if _controller is None:
+                    self._json({"error": "面板未注册控制接口"}, 503)
+                    return
+                _controller.root.after(0, _controller.resample)
+                self._json({"ok": True, "action": "resample", "dispatched": True})
+                return
+            if u.path == "/api/send":
+                # 手动动作/指令（与操作台九宫格和输入框同一通道）：
+                # 转发到面板 send(cmd, **fields)。bridge.send 会读盘 bump seq，
+                # 低频人工操作没有竞态问题；走 Tk after 调度保持与其它端点
+                # 一致（面板的 log() 要碰 Tk 控件，必须回主线程）。
+                if _controller is None:
+                    self._json({"error": "面板未注册控制接口"}, 503)
+                    return
+                q = parse_qs(u.query)
+                cmd = (q.get("cmd") or [""])[0]
+                if not cmd:
+                    self._json({"error": "缺少 cmd 参数"}, 400)
+                    return
+                fields = {}
+                for key, vals in q.items():
+                    if key == "cmd":
+                        continue
+                    raw = vals[0]
+                    # 数字尽量转数字（legs=3 → 3），其余原样字符串
+                    try:
+                        fields[key] = int(raw)
+                    except ValueError:
+                        try:
+                            fields[key] = float(raw)
+                        except ValueError:
+                            fields[key] = raw
+                _controller.root.after(0, lambda: _controller.send(cmd, **fields))
+                self._json({"ok": True, "action": "send", "cmd": cmd, "fields": fields, "dispatched": True})
                 return
             method = actions.get(u.path)
             if method is not None:
