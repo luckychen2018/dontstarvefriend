@@ -97,27 +97,39 @@ function pushLine(text, cls){
   while(box.childNodes.length > 200) box.removeChild(box.firstChild);
   box.scrollTop = box.scrollHeight;
 }
-// 事件流水：一条连接，服务器推什么就显示什么
+// 首屏回填：since=tail 的 SSE 只推"现在开始"的新事件，页面刚打开是空白，
+// 而操作台一打开就能看到最近输出——又不一致了（2026-11-07 挑刺）。
+// 先从 /api/log 拉 agent.log 尾部 40 条决策块（与操作台同一份文件），
+// 填充完再连 SSE，之后只增不重。
+(async () => {
+  try{
+    const j = await (await fetch('/api/log?since=tail&lines=40')).json();
+    for(const r of (j.records||[])){
+      const t = r.time ? `[${r.time}] ` : '';
+      pushLine(t + r.brief);
+      if(r.plan) pushLine(`  计划 ${r.plan}(${r.args}) —— ${r.why||''}`);
+      if(r.result) pushLine(`  -> ${r.result}：${r.detail||''}`, r.result==='完成'?'ok':'bad');
+      for(const s of (r.says||[])) pushLine(`  「${s}」`);
+    }
+  }catch(_){/* 回填失败不阻断 SSE */}
+})();
 const es = new EventSource('/api/stream/sse?since=tail');
 es.onmessage = ev => {
   let e; try{ e = JSON.parse(ev.data); }catch(_){ return; }
   // 与控制台严格统一（用户 2026-11-07 要求"日志天生就应该一样"）：
   // kernel 的 _Tee 把 agent.log 每一行都 emit 成 kind=log 事件，这里原样
-  // 渲染——web 看到的输出和控制台逐行一致。decision/result/death 是
-  // 结构化事件，保持原有醒目样式；其余 kind 也显示，不再静默丢弃。
+  // 渲染——web 看到的输出和控制台逐行一致。
+  // ★ decision/result 不再渲染成行：它们的内容 kernel 早已 print
+  //   （"计划 …"/"-> 完成…"），_Tee 已作为 log 事件推过一遍——两个 kind
+  //   都渲染会同一决策显示两遍（2026-11-07 挑刺实测），操作台只有一遍。
+  //   结构化事件留给 /api/stream 统计用，不进日志流。
+  //   death 也一样：死亡分界（"第 N 世结束…死因：…"）kernel 已 print，
+  //   经 _Tee 进 log 事件；events 流里根本没有 death kind（memory.event
+  //   写的是 life_XX.jsonl 不是 events.jsonl），此分支是死代码，删。
   if(e.kind === 'log'){
     pushLine(e.text || '');
   }else if(e.kind === 'panel'){
     pushLine('» ' + (e.text || ''));
-  }else if(e.kind === 'decision'){
-    const a = e.args && Object.keys(e.args).length ? `(${JSON.stringify(e.args)})` : '()';
-    pushLine(`${new Date(e.ts*1000).toLocaleTimeString()} 计划 ${e.skill}${a} —— ${e.why||''}`);
-  }else if(e.kind === 'result'){
-    pushLine(`    -> ${e.ok?'完成':'未完成'} ${e.detail||''}`, e.ok?'ok':'bad');
-  }else if(e.kind === 'death'){
-    pushLine(`☠ 死亡：${e.cause||''}`, 'bad');
-  }else{
-    pushLine(JSON.stringify(e).slice(0, 160));
   }
 };
 es.onerror = () => { document.getElementById('beat').textContent = '事件流断开'; };
