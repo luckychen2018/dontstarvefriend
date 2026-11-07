@@ -607,6 +607,13 @@ def gather(ctx: Ctx, product: str = "cutgrass", target: int = 6,
         # 附近没有可采的（ready=true 的都秃了）→ 把这片标记耗尽，
         # 再决定下一步去哪。资源不是无限的，采完就该换地方。
         if not w.pickables(product):
+            # 带刺灌木(marsh_bush)默认被 pickables 排除；只有"血够且真缺
+            # 这份材料"才放行——否则饿肚子反复被扣血（MARSHBUSH_DAMAGE=3）。
+            import strategy as _st
+            _low = w.count(product) < target and (w.hp or 1.0) >= 0.60
+            if _low and w.pickables(product, allow_thorns=True):
+                w = ctx.refresh()
+                continue
             for e in w.entities:
                 if e.get("product") == product:
                     ctx.map.mark_depleted(float(e.get("x") or 0), float(e.get("z") or 0))

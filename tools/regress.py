@@ -75,6 +75,12 @@ def main() -> int:
         ok = rc == 0 and "全部通过" in out
         results.append(("模型调用链", ok, "通过" if ok else out[-200:]))
 
+    if "thorny" not in skip:
+        rc, out = run([PY, "-u", "tools/test_thorny_and_fish.py"], 120)
+        ok = rc == 0 and "通过" in out and "失败 0" in out
+        fails = [ln.strip() for ln in out.splitlines() if "FAIL" in ln]
+        results.append(("带刺/鱼/怪物肉", ok, fails[0] if fails else ("通过" if ok else out[-200:])))
+
     print("=" * 62)
     print("  回测结果")
     print("=" * 62)

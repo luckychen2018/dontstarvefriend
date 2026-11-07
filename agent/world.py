@@ -548,10 +548,10 @@ class World:
             return {"prefab": "campfire", "dist": 0.0, "caps": ["cookstation"]}
         return None
 
-    def pickables(self, product: str | None = None) -> list[dict]:
+    def pickables(self, product: str | None = None, allow_thorns: bool = False) -> list[dict]:
         """视野里现在真能采的植物。
 
-        ★ 两道闸，缺一不可：
+        ★ 三道闸，缺一不可：
           1. `ready`（mod 上报的 canbepicked && caninteractwith）——
              非采集时段的蘑菇缩在地下，引擎拒绝 Pick（真机 21:26 白天
              采 green_mushroom 白跑一趟）。
@@ -559,6 +559,11 @@ class World:
              写明"绿蘑菇=黄昏、蓝蘑菇=夜晚"，即使 mod 是旧版（ready 只报
              canbepicked）也不该把白天的绿蘑菇当目标。两道闸是双保险：
              知识层是唯一真源，mod 的 ready 是引擎实况。
+          3. **带刺闸 strategy.can_pick_safely()** —— 采了扣血的植物
+             （marsh_bush tags=thorny，MARSHBUSH_DAMAGE=3.0）默认不采。
+             用户 2026-11-07 15:06 真机：饿肚子反复采 marsh_bush 一路掉血，
+             twigs 早够了还在采。allow_thorns=True 由"血够且真缺"的调用方
+             显式放行；普通采集合调用方一律默认排除。
         """
         import strategy
         phase = self.phase
@@ -570,6 +575,8 @@ class World:
                 continue
             name = str(e.get("prefab") or e.get("product") or "")
             if not strategy.can_harvest_now(name, phase):
+                continue
+            if not allow_thorns and not strategy.can_pick_safely(name, self.hp or 1.0):
                 continue
             if product is not None and e.get("product") != product:
                 continue

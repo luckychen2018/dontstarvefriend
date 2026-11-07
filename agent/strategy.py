@@ -57,6 +57,13 @@ FOODS: dict[str, dict] = {
     # 只能空转 cook_and_eat"背包里没有吃的"（L003 第1死、本轮 D3 活体死循环）。
     "cactus_meat":      {"health": 8, "hunger": 12.5, "sanity": 5, "note": "仙人掌肉，回血回理智"},
     "cactus_flower":    {"health": 8, "hunger": 12.5, "sanity": 5, "note": "仙人掌花，回血回理智"},
+    # 鱼：引擎 edible healthvalue=1.0、tags=['catfood','meat']、foodtype=MEAT。
+    # 用户 2026-11-07 15:05 真机：地上鱼没人捡——它既不在 FOODS 也不在
+    # ITEM_VALUE，pickup_score 只有 5.0（未知物品），cook_and_eat 也不认。
+    # 鱼是安全食物（还回 1 血），沼泽/池塘边常掉，饿肚子时该捡来吃。
+    "fish":             {"health": 1, "hunger": 9.375, "sanity": 0, "cooked": "fish_cooked",
+                          "note": "鱼，回 1 血，安全食物"},
+    "fish_cooked":      {"health": 1, "hunger": 12.5, "sanity": 0, "note": "熟鱼，回血回饥饿"},
 }
 
 
@@ -150,6 +157,10 @@ ITEM_VALUE: dict[str, dict] = {
     "cactus_flower":  {"tier": 4, "target": 8,  "uses": "沙漠食物", "food": True},
     "meat":           {"tier": 4, "target": 6,  "uses": "烤熟吃", "food": True},
     "morsel":         {"tier": 4, "target": 6,  "uses": "烤熟吃", "food": True},
+    # 鱼：沼泽/池塘边常掉，回 1 血，安全食物（用户 15:05 真机「地上有
+    # 鱼可以冲过去捡」）。之前不在 ITEM_VALUE，pickup_score 只有 5.0 不捡。
+    "fish":           {"tier": 4, "target": 6,  "uses": "回 1 血，安全食物", "food": True},
+    "fish_cooked":    {"tier": 4, "target": 6,  "uses": "熟鱼，回血回饥饿", "food": True},
     # tier 3：基础建材 / 有明确配方的消耗品
     # home=8：一本4 + 火坑预留 2 + 余量。石头是建家档的典型：出生地
     # （森林/草原）一般没有 rock，target 40 在出生地是死磕——降到 8，
@@ -378,6 +389,36 @@ def can_harvest_now(name: str, phase: str) -> bool:
     """
     phases = harvest_phase(name)
     return phases is None or phase in phases
+
+
+# 采了会扣血的植物（引擎 tags=thorny）。
+# 依据 knowledge/game/base.json:3052 marsh_bush tags=['thorny']，
+# tuning MARSHBUSH_DAMAGE=3.0 —— 每采一次掉 3 血，只掉 twigs。
+# 用户 2026-11-07 15:06 真机铁证：饿着肚子(饱28%)反复采 marsh_bush，
+# hp 100→86→61→54 一路掉，twigs 早够了(12个)还在采，纯慢性自杀。
+# 「一般都不采」：默认从 pickables 排除；只有"血够"的调用方用
+# allow_thorns=True 显式放行（见 world.pickables）。
+HARMFUL_PICK: dict[str, float] = {
+    "marsh_bush": 3.0,
+}
+
+
+def pick_damage(name: str) -> float:
+    """采这株植物要掉多少血。0 = 不掉血（普通植物）。"""
+    return HARMFUL_PICK.get(name, 0.0)
+
+
+def can_pick_safely(name: str, hp: float) -> bool:
+    """这株现在能不能安全采。
+
+    - 不带刺：永远安全。
+    - 带刺：只有血量 >= 60% 才允许（冒 3 点风险可接受）；血低/饿肚子
+      时一律不采（掉血 + 饥饿双重恶化，沼泽里尤其致命）。
+    """
+    dmg = pick_damage(name)
+    if dmg <= 0.0:
+        return True
+    return hp >= 0.60
 
 
 # 可猎动物（无害、能打、打死掉肉）。rabbit 明确排除：跑得快追不上，
