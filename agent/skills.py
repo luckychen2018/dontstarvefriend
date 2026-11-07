@@ -3334,23 +3334,25 @@ def flee(ctx: Ctx, speed: float | None = None) -> tuple[bool, str]:
     # 但收工判定必须在感知半径内可验证——mod 只报 20 格内的实体，
     # 一个 26 格的“安全圈”永远等不到判定成立，只会白白跑满段数。
     safe = min(14.0 + gap * 1.2, 19.0)
-    legs_cap = 2 if gap <= 0 else min(9, 3 + int(gap))   # 蜘蛛2段 hound7段 rook9段
-    seg = 15.0 + gap                  # 段长也跟着速度差走
     # ★ 三类威胁的退却策略（用户 2026-11-07 15:32 真机：knight 比人慢
-    #   speed=5，但 flee 的 gap<=0 分支把 legs_cap 压成 1 段，而 _flee_body
-    #   要求 leg>=3 才认"安全"——1 段永远到不了判定，误报"拉不开距离
-    #   （段数用尽）"，flee 反复触发直到被 knight 砍死。死因：knight）：
+    #   speed=5，旧版把 legs_cap 压成 1 段，而 _flee_body 又要求 leg>=3 才
+    #   认"安全"——1 段永远到不了判定，误报"拉不开距离"，flee 反复触发
+    #   直到被 knight 砍死。死因：knight）。段数必须由速度差决定：
     #   1. 定点不动（触手 speed=0）：退 1 段 10 格就够（6 格外停手），不追。
-    #   2. 比人慢但会追（knight/bishop speed=5<6）：不能只退 10 格——
-    #      它持续追击，需退够段数甩开。_flee_body 的 leg>=3 安全门槛要求
-    #      legs_cap 至少 3，seg=10（退 30 格）足够甩开比人慢的追击者。
-    #   3. 比人快（hound/rook）：按 gap 算段数，已正确。
-    if spd <= 0.0:
+    #   2. 比人慢但会追（knight/bishop speed=5<6）：持续追击，需退够段数
+    #      甩开——legs_cap 至少 3、seg=10（退 30 格）。
+    #   3. 比人快（hound/rook）：legs_cap=3+gap、seg=15+gap，按 gap 放大。
+    #   安全判定门槛见 _flee_body：leg >= safe_leg_index(legs_cap)，与段数
+    #   挂钩，避免"1 段威胁永远判失败"。
+    if spd <= 0.0:           # 定点不动，不追
         legs_cap = 1
         seg = 10.0
-    elif gap <= 0:   # 0 < speed < 人，会追但跑不过
+    elif gap <= 0:           # 0 < speed < 人，会追但跑不过
         legs_cap = 3
         seg = 10.0
+    else:                    # 比人快，按速度差放大
+        legs_cap = min(9, 3 + int(gap))
+        seg = 15.0 + gap
 
     if getattr(ctx, "_fleeing", False):
         return True, "逃跑已在进行"
@@ -3368,15 +3370,27 @@ def flee(ctx: Ctx, speed: float | None = None) -> tuple[bool, str]:
         ctx._fleeing = False
 
 
+def safe_leg_index(legs_cap: int) -> int:
+    """安全判定从第几段（0-based）起生效。
+
+    与 legs_cap 挂钩，而非写死 3：legs_cap=1（定点怪，退 10 格即脱离攻击
+    圈）从第 0 段即可判安全；legs_cap>=3（会追的威胁）从第 2 段起——保留
+    原 leg>=3 的"防采样滞后"语义（猎犬 10 格/秒、0.4s 滞后会追近 4 格，
+    1~2 段就收工等于原地等它回来）。写死 3 会让 legs_cap=1 的威胁永远
+    判失败（用户 2026-11-07 15:32 死因 knight 的同一类 bug）。
+    """
+    return min(2, max(0, legs_cap - 1))
+
+
 def _flee_body(ctx: Ctx, t: dict, spd: float, safe: float, legs_cap: int, seg: float,
                mine: float) -> tuple[bool, str]:
+    _safe_after = safe_leg_index(legs_cap)
     for leg in range(legs_cap):
         w = ctx.refresh() or w
         t2 = w.nearest_threat(24.0)
-        # 至少撤 3 段才认"安全"。猎犬 10 格/秒、人 6——它一旦掉出感知圈，
-        # 实际还在 20 格外追，1 段就收工等于原地等它回来。
-        # （真正跑不过的东西得靠打或火，这条只是别让逃跑变自杀。）
-        if leg >= 3 and (t2 is None or float(t2.get("dist") or 0) >= safe):
+        # 从 _safe_after 段起才认"安全"（见 safe_leg_index：与段数挂钩，
+        # 防采样滞后。定点怪第 0 段即可，会追的威胁至少第 2 段）。
+        if leg >= _safe_after and (t2 is None or float(t2.get("dist") or 0) >= safe):
             ctx.memory.event("flee", f"拉开到安全距离（{leg} 段）", w.day)
             return True, f"威胁已拉开（{leg} 段）"
         if t2 is None:

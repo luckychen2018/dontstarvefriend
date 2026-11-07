@@ -99,13 +99,20 @@ def _flee_legs(spd: float) -> tuple[int, float]:
     压成 1 段，而 _flee_body 要求 leg>=3 才认安全，1 段永远失败）。"""
     mine = 6.0
     gap = max(0.0, spd - mine)
-    legs_cap = 2 if gap <= 0 else min(9, 3 + int(gap))
-    seg = 15.0 + gap
     if spd <= 0.0:
         legs_cap, seg = 1, 10.0
     elif gap <= 0:
         legs_cap, seg = 3, 10.0
+    else:
+        legs_cap, seg = min(9, 3 + int(gap)), 15.0 + gap
     return legs_cap, seg
+
+
+def _safe_after(spd: float) -> int:
+    """镜像 skills.safe_leg_index（安全判定门槛与段数挂钩）。"""
+    import skills as _sk
+    lc, _ = _flee_legs(spd)
+    return _sk.safe_leg_index(lc)
 
 
 print("== flee 段数：比人慢但会追的威胁要退够段数 ==")
@@ -115,6 +122,15 @@ check("tentacle 定点只退 1 段×10",
       _flee_legs(0.0) == (1, 10.0))
 check("hound(快) 退 7 段×19",
       _flee_legs(10.0) == (7, 19.0))
+
+print("== safe_leg_index：安全门槛与段数挂钩（漏掉这档就会误报失败）==")
+check("tentacle(legs_cap=1) 第 0 段即可判安全（不再永远失败）",
+      _safe_after(0.0) == 0)
+check("knight(legs_cap=3) 第 2 段起判安全（保留防滞后语义）",
+      _safe_after(5.0) == 2)
+check("hound(legs_cap=7) 第 2 段起判安全",
+      _safe_after(10.0) == 2)
+
 
 
 print("== _urgent：速度感知的触发门 ==")
