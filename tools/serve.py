@@ -160,6 +160,8 @@ es.onmessage = ev => {
     pushLine(e.text || '');
   }else if(e.kind === 'panel'){
     pushLine('» ' + (e.text || ''));
+  }else if(e.kind === 'warn'){
+    pushLine('⚠ ' + (e.where||'?') + ' ' + (e.err||''), 'bad');
   }
 };
 es.onerror = () => { document.getElementById('beat').textContent = '事件流断开'; };

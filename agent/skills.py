@@ -1773,7 +1773,14 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
                         _nf = ctx.fog.nearest_frontier(*w.pos)
                         if _nf is not None:
                             _fog_seek = (_nf[0], _nf[1], _nf[2])
-            except Exception:  # noqa: BLE001 - 位图异常不影响巡线
+            except Exception as _e:  # noqa: BLE001 - 位图异常不影响巡线
+                # ★ 不能纯静默（2026-11-07 挑刺）：plan_route 贴岸崩溃
+                # （格角兜底出口 IndexError）在这里被吞了多世，fog 带路
+                # 瘫痪、人重复走已探区，而 trace 里 route_i 全 None 是唯一
+                # 线索、无任何报错。至少打一条告警进事件流，让"观测台"
+                # 和复盘能看到"迷雾规划器在崩"。
+                import events as _ev
+                _ev.emit("warn", where="fog.seek", err=f"{type(_e).__name__}: {_e}")
                 _fog_seek = None
         _mstep = (_mode.MODE.step(w, leg_dist)
                   if _phase in ("approach", "coast") else None)
