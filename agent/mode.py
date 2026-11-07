@@ -653,6 +653,20 @@ class Mode:
         if self.phase != "coast":
             return None
         _target = self.target_dist() + min(9.0, self.blocked_legs * 1.8)
+        # ★★★ 脱线优先（用户 2026-11-07 14:09 真机铁证 + 场景说明：
+        #   「海岸线对面还有一片大陆，隔海相望」）。
+        #   真机现场：coast_near 报「海在 225°、72 格」，24 个方向的
+        #   sea_rays 全是 72~264 格 —— 人已经**脱离海岸线、走到内陆 72 格
+        #   深处**，四周都是"隔海相望的对岸大陆"，没有一个是近岸（≤12 格）。
+        #   之前的 edge/offset 分支都假设"人离岸 ≤ target+小余量"，看到
+        #   72 格会算 err=72-12=60，朝海质心猛冲 22 格——但海质心是"所有
+        #   对岸大陆的加权方向"，会把人往任意方向拉，这就是来回抢方向、
+        #   卡死的根源。脱线了必须先"找回海岸"，再谈巡线。
+        _cn = w.coast_near
+        if _cn is not None and float(_cn[1]) > 40.0:
+            # 脱线：交回 _coast_step 的 offline_back 分支（它有成熟的
+            # "朝折线最近岸点走"的回岸逻辑）。
+            return self._coast_step(w, leg)
         # ★★ 分层主路径（用户 2026-11-07 13:46：「多边形一般研究凸的，我们
         #   实际是凹的」）：
         #   1. 海岸折线攒够（≥6 点）→ _pursuit_target 做**凹多边形内缩**
