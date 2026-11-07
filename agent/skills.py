@@ -754,7 +754,8 @@ def gather_pool(ctx: Ctx, pool=None, rounds: int = 8) -> tuple[bool, str]:
                 near = min(float(e.get("dist") or 99) for e in es)
             else:
                 drops = [e for e in (w.entities or [])
-                         if e.get("product") == p or e.get("prefab") == p]
+                         if (e.get("product") == p or e.get("prefab") == p)
+                         and float(e.get("dist") or 99) <= 20.0]
                 if drops:
                     near = min(float(e.get("dist") or 99) for e in drops)
                 elif p in HOME_TIER:
@@ -2226,8 +2227,33 @@ def collect(ctx: Ctx, kind: str = "flint", target: int = 4) -> tuple[bool, str]:
         got = _pickup_kind(ctx, kind, max_dist=16.0, budget=4)
         if w.count(kind) >= target:
             return True, f"捡够 {kind}×{w.count(kind)}"
-        # 这一片没有 → 挪一段再捡（岩石区燧石成片掉，走走就能碰到）
-        ok2, _ = ctx.goto(w.pos[0] + 8.0, w.pos[1] + 8.0, timeout=8.0)
+        # 这一片没有 → 挪一段再捡。★ 不能固定朝东北(+8,+8)（用户 2026-11-07
+        #   14:46 真机铁证：半岛尖地形东北是海，collect 兜底朝东北 goto 必失败，
+        #   与 gather_pool 的远掉落物目标死循环，角色卡死在角上 22 轮）。
+        #   改用「朝海质心反方向（陆地）挪」，或至少避开海方向。
+        _mx, _mz = 8.0, 8.0
+        _rays = getattr(w, "sea_rays", None)
+        if _rays and len(_rays) >= 8:
+            _sx = _sz = _wsum = 0.0
+            for _deg, _r in _rays.items():
+                try:
+                    _r = float(_r)
+                except (TypeError, ValueError):
+                    continue
+                if _r <= 0.0 or _r > 90.0:
+                    continue
+                _a = math.radians(float(_deg))
+                _wt = 1.0 / max(_r, 1.0)
+                _sx += math.cos(_a) * _wt
+                _sz += math.sin(_a) * _wt
+                _wsum += _wt
+            if _wsum > 0.0:
+                _nx, _nz = _sx / _wsum, _sz / _wsum
+                _nl = math.hypot(_nx, _nz)
+                if _nl > 1e-6:
+                    # 朝海质心反方向（陆地）挪 8 格
+                    _mx, _mz = -_nx / _nl * 8.0, -_nz / _nl * 8.0
+        ok2, _ = ctx.goto(w.pos[0] + _mx, w.pos[1] + _mz, timeout=8.0)
         if not ok2:
             break
     w = ctx.refresh()
