@@ -125,7 +125,21 @@ def speed_of(name: str, dlc_name: str | None = None) -> float | None:
     （{NAME}_RUN_SPEED、{NAME}_SPEED、{NAME}_WALK_SPEED），依次兜底；
     rook/knight/bishop 这类还有冲阵状态用的是 _RUN_SPEED。
     查不到返回 None：未知生物必须按"可能是快的"处理，不能当成 0。
+
+    ★★ 定点怪 = 速度 0（用户 2026-11-07 15:00 真机铁证 + 定调）：
+    tentacle（触手）钻出地面后**固定位置**、攻击距离只有 4 格
+    （TENTACLE_ATTACK_DIST=4）、2 秒才攻击一次，钻出来还要时间。
+    快速跑过（保持 >6 格）完全安全。但引擎 tuning 里没有它的速度键，
+    旧版 speed_of 返回 None → flee 按 hound 量级（10 格/秒）处理 →
+    gap=4 → 退 7 段 ×19 格 ≈ 130 格，严重过度反应，把人困在触手沼泽
+    里来回横跳。定点怪速度就是 0，让 flee 走"比人慢/定点"分支（退
+    10 格就够，不是 130 格）。
     """
+    # 定点、不会移动的怪：速度 0。它们钻出来有延迟、攻击距离短，
+    # 正确应对是"保持距离快速通过"，不是当追猎者逃命。
+    STATIONARY = {"tentacle", "tentacle_pillar", "tentacle_pillar_arm"}
+    if name.lower() in STATIONARY:
+        return 0.0
     d = load(dlc_name)["tuning"]
     n = name.upper()
     for suffix in ("_RUN_SPEED", "_SPEED", "_WALK_SPEED"):
