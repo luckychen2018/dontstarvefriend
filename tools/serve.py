@@ -165,9 +165,13 @@ es.onmessage = ev => {
 es.onerror = () => { document.getElementById('beat').textContent = '事件流断开'; };
 
 // ---- 控制区（与操作台同一批动作，走 /api/send 同一通道）----
+// CSRF 加固（2026-11-07 挑刺）：CORS * 下任何网页都能向 127.0.0.1:8765 发
+// simple POST（无预检），误触发 stop/launch。自定义头 X-DSH 会触发 preflight，
+// 而 Handler 不响应 OPTIONS/Allow-Headers → 恶意跨源请求被浏览器拦下；
+// 本页面同源不受影响。
 async function api(url){
   try{
-    const r = await fetch(url, {method:'POST'});
+    const r = await fetch(url, {method:'POST', headers:{'X-DSH':'1'}});
     const j = await r.json();
     if(!j.ok) alert('失败：' + (j.error||'未知'));
   }catch(e){ alert('请求失败：' + e); }
@@ -212,12 +216,14 @@ document.getElementById('cmd').addEventListener('keydown', e => {
 });
 // AI 运行状态徽标（与操作台"AI 空闲/AI 运行中"对应）
 async function beat2(){
+  const el = document.getElementById('aistate');
   try{
-    const j = await (await fetch('/api/agent/status')).json();
-    const el = document.getElementById('aistate');
+    const r = await fetch('/api/agent/status');
+    if(!r.ok){ el.textContent = 'AI 状态未知'; el.className = 'warn'; return; }
+    const j = await r.json();
     el.textContent = j.running ? 'AI 运行中' : 'AI 空闲';
     el.className = j.running ? 'ok' : 'k';
-  }catch(_){}
+  }catch(_){ el.textContent = 'AI 状态未知'; el.className = 'warn'; }
 }
 beat2(); setInterval(beat2, 3000);
 tick(); setInterval(tick, 2000);
@@ -326,6 +332,13 @@ class Handler(BaseHTTPRequestHandler):
         所以用 root.after(0, ...) 把动作调度回 Tk 主线程，这里只负责"受理"，
         真正执行在下一帧。
         """
+        # CSRF 加固（2026-11-07 挑刺）：要求自定义头 X-DSH。跨源恶意页面发
+        # 不出这个头（会触发 preflight，本 Handler 不答 OPTIONS → 浏览器拦）；
+        # 自带观察台 JS 与 curl（-H 'X-DSH: 1'）不受影响。仅监听 127.0.0.1，
+        # 这是纵深防御而非边界。
+        if (self.headers.get("X-DSH") or "").strip() == "":
+            self._json({"error": "缺少 X-DSH 头（CSRF 防护）"}, 403)
+            return
         u = urlparse(self.path)
         # 端点 -> 面板方法名。都是幂等的：已在跑/已关的方法内部会判断并跳过。
         actions = {
