@@ -13,6 +13,12 @@
    早期"Go 管进程 + 8080 独立面板"方案已被 `tools/console.py`（AI 饥荒操作台，
    8765 内嵌 web）完全取代，且两套日志视图互相不一致，留着重构误导。唯一主入口：
    `start-console.bat` → 面板 + `http://127.0.0.1:8765/`。
+   **教训（用户 17:04 实测发现 8080 仍可访问）**：删文件不杀进程——旧壳
+   进程（pid 32460）在源文件被删后仍驻留内存、继续占 8080 对外服务
+   （Windows 允许已加载的可执行文件进程跑完）。`git rm` 之后必须
+   `Get-Process <name>` + `Stop-Process` 清理驻留进程并复核端口：
+   `netstat -ano | grep :8080`。同理：改 Python 热更新生效，但**删除**
+   工具脚本不会让已运行的旧进程消失。
 1. **Lua（probe/modmain.lua，需重启游戏生效）**：
    - 新增 `loadgame` 命令：`StartNextInstance(LOAD_SLOT, save_slot=N)` 加载指定存档，
      不删档、不新建（区别于 newgame 的"删档重建"），用于冷启动停在主菜单时自动进世界。
