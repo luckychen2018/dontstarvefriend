@@ -847,13 +847,42 @@ class Mode:
         #   因为调用频率是每段一次（≈1 秒，steer 已接到 goto 里），
         #   这个修正天然是"足够频繁"的：dist 每变一格，目标点就跟着挪一格。
         _pos_goal = None
-        if dist is not None and self._dist_s is not None:
+        # ★★★ 位置修正的方向必须来自**折线局部法线**，不能用单帧 sea。
+        #   真机 2026-11-07 13:18 铁证：coast_near 的海方向在连续 20 帧里
+        #   跳了 255→240→0→225→0→285→210→0→225，单帧最大跳 **150°**。
+        #   coast_near 的定义是"24 条射线里最近的那片海"，在半岛/海湾里
+        #   这个量本身没有稳定物理意义——哪片海恰好近一点就报哪个。
+        #   用它算"往海靠近"的方向，方向就跟着翻，走出来是圆圈而不是
+        #   等距线（用户看到的"走着走着走远了，然后改成往上走"）。
+        #   折线法线是**对一整段海岸求的方向**，天然平滑。
+        _nrm = None
+        if len(self.coast_pts) >= 2:
+            # 取离人最近的那一段折线的法线
+            _bi, _bd = 0, 1e18
+            for _i in range(len(self.coast_pts) - 1):
+                _ax, _az = self.coast_pts[_i]
+                _bx, _bz = self.coast_pts[_i + 1]
+                _mx, _mz = (_ax + _bx) * 0.5, (_az + _bz) * 0.5
+                _dd = (px - _mx) ** 2 + (pz - _mz) ** 2
+                if _dd < _bd:
+                    _bd, _bi = _dd, _i
+            _ax, _az = self.coast_pts[_bi]
+            _bx, _bz = self.coast_pts[_bi + 1]
+            _sx, _sz = _bx - _ax, _bz - _az
+            _sl = math.hypot(_sx, _sz)
+            if _sl > 1e-6:
+                # 折线切向 → 法线（两个方向取指向海的那个）
+                _tx, _tz = _sx / _sl, _sz / _sl
+                _nx, _nz = -_tz, _tx
+                # 用 sea 判断哪一侧是海（只取符号，不用它的角度）
+                if math.cos(sea) * _nx + math.sin(sea) * _nz < 0:
+                    _nx, _nz = -_nx, -_nz
+                _nrm = (_nx, _nz)
+        if dist is not None and self._dist_s is not None and _nrm is not None:
             _err = self._dist_s - float(target)      # >0 太远(该往海靠) <0 太近(该往内陆退)
             if abs(_err) > COAST_TOL:                # 死区：±2 格内不动，避免抖
                 _mv = max(-leg, min(leg, _err))      # 单段最多挪一段的距离
-                # 沿"朝海"方向移动 _mv 格：_err>0 往海走，<0 往内陆走
-                _pos_goal = (px + math.cos(sea) * _mv,
-                             pz + math.sin(sea) * _mv)
+                _pos_goal = (px + _nrm[0] * _mv, pz + _nrm[1] * _mv)
         # 撞墙时 target 会被临时放大，带宽跟着整体往内陆挪。
         # ★ 带宽相对目标定义（目标 12，旧公式按 5 基线硬编码会算出怪带）：
         # 带内 = 目标-4 ~ 目标+6（12 → 8~18）。锯齿小湾深 4~8 格，
