@@ -761,9 +761,16 @@ def gather_pool(ctx: Ctx, pool=None, rounds: int = 8) -> tuple[bool, str]:
                 elif p in HOME_TIER:
                     # 眼前没有现成的：建家档再看源矿，但**不走地图记忆**——
                     # 碰不到就不参与这轮竞争（没有也不影响探图）。
+                    # ★ 距离上限（用户 2026-11-07 14:56 挑刺揪出）：之前这里
+                    #   和 drops 一样没有距离上限，只要 entities 里有任意一个
+                    #   rock1/rock2（哪怕 40 格外），near 就有值、best 不为
+                    #   None，于是反复去挖够不着的远矿，与 collect 死循环。
+                    #   「眼前」= 20 格内才算是"碰到石地图"。
                     for e in (w.entities or []):
                         if str(e.get("prefab")) in ROCKY.get(p, ()):
                             d = float(e.get("dist") or 99)
+                            if d > 20.0:
+                                continue
                             # 挖矿比捡贵（连挥站桩），+5 轻微降权
                             near = min(near, d + 5.0) if near is not None else d + 5.0
                 else:
