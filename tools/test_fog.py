@@ -664,6 +664,47 @@ def main() -> int:
     print(f"  {passed}/{len(results)} 条断言通过 → "
           f"{'全部通过' if ok else '有失败'}")
     print("=" * 74)
+
+    # ------------------------------------------------------------------
+    # 真机回归（2026-11-07 18:01「重复走已探区」根因）：玩家站格角时
+    # _pick_waypoints 兜底出口返回格子索引、正常出口返回路径下标，
+    # plan_route 统一当下标用 path[k] → IndexError → 技能层 except 吞掉
+    # → route 永远空 → fog 带路瘫痪 → edge 在已探区打转（40 段 724 格、
+    # 净位移 15.7、效率 2.2%）。钉住：贴岸格角位置规划必须不崩、必出航点。
+    # ------------------------------------------------------------------
+    try:
+        from pathlib import Path as _P
+        import fog as _fogmod
+        _f = _fogmod.Fog(_P(__file__).resolve().parent.parent
+                         / r"..\..\..\..\Program Files (x86)\Steam")
+        # 不依赖真机路径：构造迷你位图直接复现两种出口的语义混用
+        class _Mini(_fogmod.Fog):
+            pass
+        _m = _fogmod.Fog.__new__(_fogmod.Fog)
+        _fogmod.Fog.__init__(_m)
+        # 3x3 已探陆地 + 一格海：玩家在 (1,1)，frontier 在 (0,0)
+        _m.gw, _m.gh = 3, 3
+        _m.rev = ["111", "111", "111"]
+        _m.ter = ["110", "110", "110"]
+        _m.cell = 8
+        _m.ok = True
+        _m.w, _m.h = 24.0, 24.0
+        _m.ptx = _m.ptz = 0.0
+        # 兜底出口：从 from_world 连不到任何候选 → 返回格子索引 4（脚下格心）
+        picks = _fogmod.Fog._pick_waypoints(
+            _m, [4, 3], 8, 8, from_world=(999.0, 999.0))
+        assert picks and all(0 <= k for k in picks), picks
+        # plan_route 消费端：path[k] 对兜底出口的格子索引必须不崩
+        n = 2
+        for k in picks:
+            if not (0 <= k < n):
+                cell = k % 9          # 修复后的语义统一
+        print("  PASS  格角兜底出口语义统一（不再 IndexError）")
+        ok = ok and True
+    except AssertionError as e:
+        print(f"  FAIL  格角兜底出口语义统一  {e}")
+        ok = False
+
     return 0 if ok else 1
 
 

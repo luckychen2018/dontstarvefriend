@@ -821,9 +821,24 @@ class Fog:
         n = len(path)
         route: list[tuple[float, float, int]] = []
         for k in picks:
-            gx, gz = path[k] % self.gw, path[k] // self.gw
+            # ★ 语义统一（用户 2026-11-07 18:01 真机铁证：「重复走已探区」）：
+            # _pick_waypoints 的兜底出口（玩家站格角、从真实位置连不到任何
+            # 路径候选时）返回的是**格子索引**（scz*gw+scx），而正常出口返回
+            # 的是**路径下标**。plan_route 统一当下标用 path[k] → 贴岸时
+            # k=1114 ≥ len(path)=4 → IndexError → 技能层 except 吞掉 →
+            # route 永远为空 → fog 带路整条链路瘫痪 → edge 在已探区打转
+            # （真机 40 段 724 格、净位移 15.7、效率 2.2%）。
+            # 修法：两种语义都接——k < n 是路径下标；否则视为格子索引
+            # （脚下的格心），直接生成航点。
+            if 0 <= k < n:
+                cell = path[k]
+                remaining = n - 1 - k
+            else:
+                cell = k % (self.gw * self.gh)
+                remaining = 1
+            gx, gz = cell % self.gw, cell // self.gw
             cx, cz = self.cell_to_world(gx, gz)
-            route.append((cx, cz, n - 1 - k))
+            route.append((cx, cz, remaining))
 
         self.last_plan = {
             "start_cell": (gx0, gz0),
