@@ -71,6 +71,17 @@ check("旧调用不传 food_first 时默认 False",
       "def _harvest_passing(ctx: Ctx, limit: int = 1, within: float = 4.0" in src
       and "food_first: bool = False" in src)
 
+# 5) 挑刺复核（2026-11-07）：食物判据必须统一到 FOOD_PASSING，
+#    不信 mod 的 `food` 标志（mod 含 petals，drive 刻意排除——第 2 次
+#    死亡就是"饱食 0% 反复采花瓣饿死"）。
+check("_harvest_passing 的 _is_food 只查 FOOD_PASSING",
+      'return p in FOOD_PASSING' in src)
+check("_pickup_nearby food 分支排除 mod 的 food 标志",
+      'prod not in FOOD_PASSING' in src)
+check("花瓣不是食物产物", "petals" not in S.FOOD_PASSING)
+check("采完食物用 break 不再 return（不截断掉落物）",
+      'radius=10, wait=1.2)[0]:\n                break' in src)
+
 bad = sum(1 for _, ok, _ in results if not ok)
 print(f"\n  {len(results)-bad}/{len(results)} 通过")
 sys.exit(1 if bad else 0)

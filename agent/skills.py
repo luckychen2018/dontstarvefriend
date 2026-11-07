@@ -2140,8 +2140,11 @@ def _harvest_passing(ctx: Ctx, limit: int = 1, within: float = 4.0,
     food_quota = 1 if food_first else 0
 
     def _is_food(e: dict) -> bool:
-        p = str(e.get("product") or e.get("prefab") or "")
-        return bool(e.get("food")) or p in FOOD_PASSING
+        # 只认 FOOD_PASSING 产物（与 drive 同源、排除 petals），不信 mod 的
+        # `food` 标志——它会把 flower(petals) 标成食物（见 _pickup_nearby
+        # 注释），让花抢在浆果前面，正是历史饿死的元凶。
+        p = str(e.get("product") or "")
+        return p in FOOD_PASSING
 
     ents = list(w.pickables())
     if food_first:
@@ -2215,15 +2218,23 @@ def _pickup_nearby(ctx: Ctx, limit: int | None = 3, food: bool = True,
 
     # 先薅能吃的。注意不能先取最近 N 个再筛食物——浆果往往排在草和树枝后面，
     # 先截断就永远轮不到它。
+    # ★ 判据用 FOOD_PASSING（与 drive.FOOD_PRODUCTS 同源），**不信 mod 的
+    #   `food` 标志**（用户 2026-11-07 挑刺）：mod 的 FOOD_PRODUCTS 含
+    #   petals，而 drive 刻意排除花瓣（第 2 次死亡就是"饱食 0% 反复采
+    #   花瓣饿死"）。只看 e.get("food") 会让花被当食物抢先采、return 后
+    #   把后面 berries/carrot/fish 掉落物全挡掉——正是"探路补食物"的
+    #   反效果。两套清单必须统一到策略知识层。
+    # ★ 采完不再 return：一次采集不该截断整段补给，继续捡掉落物。
     if food:
         for e in w.pickables():
-            if not e.get("food"):
+            prod = str(e.get("product") or e.get("prefab") or "")
+            if prod not in FOOD_PASSING:
                 continue
             if float(e.get("dist") or 99) > 9:
                 continue
             if ctx.act("gather", kind=e.get("product") or e["prefab"],
                        radius=10, wait=1.2)[0]:
-                return
+                break
 
     # 不再因为「只剩 3 格」就整体放弃顺路捡。用户明确：只要背包不满，
     # 东西都可以一直放在身上，不存在主动扔；只有满了才考虑丢没用的。
