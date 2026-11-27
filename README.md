@@ -43,6 +43,20 @@ experiments/    运行时交换/演练目录：离线 mock 的 state/cmd、lesso
 tkinter 面板，同时内嵌 web 观察台 **http://127.0.0.1:8765/**。
 两个视图读同一份 `logs/agent.log` 与 `state.json`，日志一致。
 
+## 叠层（游戏画面上加一层透明窗）
+
+双击 `start-overlay.bat`（或 `python tools/overlay.py --focus`）→ 一个
+
+- 无边框、置顶、鼠标穿透、逐像素 alpha 的透明窗，压在游戏窗口之上；
+- 每个实体一个矩形框 + 一行标签：名字 + 距离 + 动作 + 剩余（`常青树 12.3 砍剩 15`）；
+- 左栏四块，就是玩家该看到的信息：**现在该干什么 / 旁边有什么 / 迷雾 / 画面外 20 个**；
+- 顶栏一行自检：分辨率、帧率、画面内/外数量、数据龄（`state.json` 多久没更新）。
+
+数据全部来自 Mod 上报的 `state.json`，坐标用 `TheSim:GetScreenPos` 逐帧换算，
+所以人物一走、镜头一推，框跟着动；`--frames N` 只跑 N 帧自检、`--shot x.png` 存一张图。
+叠层运行期间不改 Mod 采样；周期由操作台统一控制（0.5 / 0.3 / 0.1 秒）。
+0.1s 档实测约 15Hz 写盘、30fps 绘制，`state.json` 新鲜度约 0.05s。
+
 ## 通道设计
 
 `TheSim:QueryServer` 是游戏内置 REST 客户端，但只可靠支持 GET，传不了 POST body。所以走文件：

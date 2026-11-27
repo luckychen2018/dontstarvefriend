@@ -155,6 +155,9 @@ class Drive:
         self.restock: str | None = None
         self.restock_ticks = 0
         self.restock_fails = 0
+        # 这个失败计数是**哪一样**的。重启补货时只有换了 product 才清零，
+        # 同一 product 接着数——否则"连续 3 次采不到"永远数不到 3。
+        self.restock_fail_product: str | None = None
         # 补货冷却：某产品因"这一带采不到"被放弃后，记录放弃的 tick，
         # 冷却期内不再为它重启补货任务。否则 restock=None 的下一轮，
         # grass 仍 < RESTOCK_LOW，_options 会立刻重启 cutgrass 补货，
@@ -192,9 +195,14 @@ class Drive:
             # cutgrass，角色陷进 gather 超时 → explore 换向 → gather 超时的
             # 碎片化空转（推进效率个位数、掉头率 20%+ 的直接来源）。
             # 无关动作成功不该为补货任务"续命"。
-            if skill == "gather":
+            # ★ 判定必须覆盖 gather_pool：补货任务的资源池实际执行的
+            #   就是 gather_pool（见 _options 里 Option("gather_pool", …)），
+            #   只认 "gather" 会让池子采不到的失败永远进不了 restock_fails。
+            #   连带后果：restock_cooldown 永不写入 → _cooling() 恒假 →
+            #   RESTOCK_MAX_TICKS 一超时立刻重启同一片秃地，配额零增长。
+            if skill in ("gather", "gather_pool"):
                 self.restock_fails = 0
-        elif skill == "gather":
+        elif skill in ("gather", "gather_pool"):
             self.restock_fails += 1
             if self.restock_fails >= 3:
                 # 这一带采不到（资源枯竭/被卡住）。别把补货任务变成新的
@@ -202,6 +210,7 @@ class Drive:
                 # 记下冷却：这 product 短时间内不再重启补货，避免
                 # "放弃 → 草仍 <LOW → 立刻重启 → 又失败"的空转。
                 self.restock_cooldown[self.restock] = self._tick + RESTOCK_COOLDOWN_TICKS
+                self.restock_fail_product = self.restock
                 self.restock = None
                 self.restock_ticks = 0
                 self.restock_fails = 0
@@ -220,11 +229,26 @@ class Drive:
         # 不会多采一格、然后又因为别的动作分更高而半途折返。
         if self.restock is not None:
             self.restock_ticks += 1
-            if (w.count(self.restock) >= _stock_high(self.restock)
-                    or self.restock_ticks > RESTOCK_MAX_TICKS):
+            _done = w.count(self.restock) >= _stock_high(self.restock)
+            _timeout = self.restock_ticks > RESTOCK_MAX_TICKS
+            if _done or _timeout:
+                # ★ 超时放弃 ≠ 达标收工。旧代码两条路径共用这一个收尾块：
+                #   只把 restock 置 None，既不写冷却、又把 restock_fails 清零。
+                #   后果是 RESTOCK_COOLDOWN_TICKS 成了没人读的死常量——
+                #   note_result 里"连续 3 次采不到 → 冷却 12 轮"那条路径
+                #   **永远不可达**（计数每 30 轮被抹一次），而下一 tick
+                #   _options 看到 restock is None 就立刻重启同一个 product，
+                #   又变回"超时 → 重启 → 再超时"的空转。
+                #   超时必须落冷却，让 explore 先走出这片秃地。
+                if _timeout and not _done:
+                    self.restock_cooldown[self.restock] = (
+                        self._tick + RESTOCK_COOLDOWN_TICKS)
+                    self.restock_fail_product = self.restock
                 self.restock = None
                 self.restock_ticks = 0
-                self.restock_fails = 0
+                # 只有达标收工才清零。超时放弃保留计数，交给 note_result 继续累加。
+                if _done:
+                    self.restock_fails = 0
         # 视野里有什么机器、有没有火坑：看到了就更新，看不到就保持上一次。
         # 单靠"当前可见"会让它走远一点就又想造一台——地表只采样二十几格。
         for e in w.entities:
@@ -254,6 +278,13 @@ class Drive:
             _drop = _mode.MODE.abandoned(w)
             _pool = [[q, _goals[q]] for q in _core
                      if w.count(q) < _goals[q] and q not in _drop]
+            # ★ 饿着肚子不补货——这条兜底池也必须遵守。它是 gain 1.0 /
+            #   cost 0.15 ≈ 0.87 的强项，而进食链 cook_and_eat 在饱食
+            #   20% 时只有 (0.55+0.45*0.8)/1.15 ≈ 0.79，饿到濒死时补货池
+            #   依然稳赢，人就在原地清石头配额把命换掉。和第 646 行补货分支
+            #   的守卫保持同一门槛（0.35）。
+            if w.hunger < 0.35:
+                _pool = []
             if _pool:
                 opts.append(Option(
                     "gather_pool", {"pool": _pool}, 1.0, 0.15,
@@ -669,7 +700,20 @@ class Drive:
                     # 两样都缺时先补更缺的那一样，避免"草 20 枝 0"的失衡
                     # （旧版草采满才轮到枝，夜里造不出火把死过好几次）。
                     if grass < RESTOCK_LOW and twigs < RESTOCK_LOW:
-                        self.restock = "twigs" if twigs <= grass else "cutgrass"
+                        # ★ 两样都缺也要看冷却。旧版这条分支直接挑更缺的那一样，
+                        #   完全跳过 _cooling()——而"两样都缺"正是最常见的局面
+                        #   （草和枝总是一起被消耗），于是冷却形同虚设：
+                        #   超时/连败写进去的 restock_cooldown 一次都不会被读到。
+                        _g_ok = not _cooling("cutgrass")
+                        _t_ok = not _cooling("twigs")
+                        if _g_ok and _t_ok:
+                            self.restock = "twigs" if twigs <= grass else "cutgrass"
+                        elif _g_ok:
+                            self.restock = "cutgrass"
+                        elif _t_ok:
+                            self.restock = "twigs"
+                        else:
+                            self.restock = None
                     elif grass < RESTOCK_LOW and not _cooling("cutgrass"):
                         self.restock = "cutgrass"
                     elif twigs < RESTOCK_LOW and not _cooling("twigs"):
@@ -682,7 +726,13 @@ class Drive:
                         self.restock = None
                     if self.restock is not None:
                         self.restock_ticks = 0
-                        self.restock_fails = 0
+                        # ★ 只有换了 product 才清零失败计数。旧代码每次重启
+                        #   都清零，于是"连续 3 次采不到"这条路径同样永远
+                        #   数不到 3——冷却机制等于没有。同一 product 的重启
+                        #   是接着数：它记的是"这一带这个资源采不到"，
+                        #   不是"这一轮这个任务失败了几次"。
+                        if self.restock != self.restock_fail_product:
+                            self.restock_fails = 0
                 if self.restock is not None:
                     cur = w.count(self.restock)
                     # 黄昏让位给保命（0.86~0.90）；白天 0.80/1.22=0.656 压过
@@ -697,13 +747,28 @@ class Drive:
                     # 对石头开 40 的单子就是死磕。
                     pool = [[q, _pool_high(q)]
                             for q in ("cutgrass", "twigs", "flint", "rocks")
-                            if w.count(q) < _pool_high(q)]
-                    out.append(Option("gather_pool", {"pool": pool},
-                                      0.70 if dusk else 0.80, 0.22,
-                                      f"补货池：{cur}→{_stock_high(self.restock)}"
-                                      " 触发，全池一起清（"
-                                      + " ".join(f"{q}{w.count(q)}/{h}"
-                                                 for q, h in pool) + "）"))
+                            if w.count(q) < _pool_high(q)]                    # ★ 饿着肚子不补货。补货是"为未来囤料"，眼前快饿死了还去
+                    #   清石头配额，就是把命换成几块燧石。第 1 世死亡档
+                    #   （logs/deaths/death_L001_20261126_045555.json）的
+                    #   trail 逐帧记录了这一幕：饱食 0.2% 时 18 帧同一
+                    #   gather_pool(flint/rocks)，血量线性掉到 0。
+                    #   这里直接不生成选项、并把 restock 任务作废，让位给进食链。
+                    if w.hunger < 0.35:
+                        self.restock = None
+                        pool = []
+                    if pool:
+                        # ★ 文案里的目标数必须是池子真正追的那个数（_pool_high），
+                        #   不是补货任务的 _stock_high。旧版写 `{cur}→{_stock_high}`
+                        #   于是同一句 why 自相矛盾：`0→40 触发，全池一起清
+                        #   （cutgrass0/12 twigs4/12）`——40 和 12 是两个目标。
+                        #   日志是排查唯一依据，不能自己跟自己打架。
+                        _th = _pool_high(self.restock)
+                        out.append(Option("gather_pool", {"pool": pool},
+                                          0.70 if dusk else 0.80, 0.22,
+                                          f"补货池：{cur}→{_th}"
+                                          " 触发，全池一起清（"
+                                          + " ".join(f"{q}{w.count(q)}/{h}"
+                                                     for q, h in pool) + "）"))
 
         # ---- 世界交互：能激活的先激活，能锤的锤掉 ----
         # 复活石激活后死一次能原地复活，等于多一条命。看到就先去点。
@@ -1268,7 +1333,12 @@ class Drive:
         # 第 7 次死亡（tallbird）：饱食 19% 还在执着挖金矿（"金块稀有"），
         # 而不是先觅食，最后饿着肚子死在矿区。饥饿越深，囤料越不值。
         if w.hunger < 0.30:
-            hoard = {"mine", "chop", "tech_up", "build_base", "make_backpack"}
+            # ★ gather_pool 一起降权：补货池（草/枝/燧石/碎石）本质就是囤料，
+            #   和 mine/chop 同一类。旧版漏了它，于是第 1 世饿死时
+            #   gather_pool(flint/rocks) 以 0.656 的高分压过被压制的进食链，
+            #   角色站在原地一直"补货"直到饱食度归零。
+            hoard = {"mine", "chop", "tech_up", "build_base", "make_backpack",
+                     "gather_pool"}
             for o in out:
                 if o.skill in hoard:
                     # 饱食 30%→0%，cost 从 0 线性涨到 2.5，把囤料压到觅食/吃之下
@@ -1376,11 +1446,19 @@ class Drive:
             self.streak += 1
         else:
             self.last, self.streak = key, 0
-        if (self.streak >= 3 and plan.skill != "explore"
-                and _mode.MODE.phase != "gather"):
-            # GATHER 阶段不许"连续失败 3 次就换去 explore"：补货本来就是
-            # 一轮采几个、几十轮才凑满两组，换方向等于每次刚起步就被打断。
-            # 补货自己有 RESTOCK_MAX_TICKS / cooldown 兜底，不会真卡死。
+        # GATHER 阶段不许"连续失败 3 次就换去 explore"：补货本来就是
+        # 一轮采几个、几十轮才凑满两组，换方向等于每次刚起步就被打断。
+        # 补货自己有 RESTOCK_MAX_TICKS / cooldown 兜底，不会真卡死。
+        #
+        # ★ 但"只豁免补货类"不等于"GATHER 阶段一律不换向"。旧写法
+        #   `and phase != "gather"` 把整个形态都豁免了，于是形态没切走的
+        #   那段时间里进食链也能连撞 3 次不换——真机饿死档就是这么掉的：
+        #   cook_and_eat 连发 3 帧"背包里没有不掉血的吃的"，第 4 帧
+        #   还是 cook_and_eat，饱食度一路 0.305→0.259→0。补货可以死磕，
+        #   保命动作死磕就是拿命赌一个必然的失败。
+        _stuck_ok = plan.skill in ("gather", "gather_pool", "chop", "mine")
+        if self.streak >= 3 and plan.skill != "explore" and (
+                _mode.MODE.phase != "gather" or not _stuck_ok):
             w = getattr(self, "_w", None)
             # 夜里没光时**不能**换方向：explore 在黑暗里会被直接拒绝，
             # 换过去就是"站着等死"。宁可继续摸黑找材料——那是唯一还有意义的事。

@@ -96,7 +96,12 @@ def read_state() -> dict:
         data = json.loads(STATE.read_text(encoding="utf-8"))
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": str(exc)}
-    age = time.time() - float(data.get("ts") or 0)
+    # 用文件 mtime 判新鲜度：state.ts 是 os.time() 的整秒值，15Hz 写盘也会
+    # 显示成 0~1s，像"数据很旧"；mtime 才有毫秒级真值。
+    try:
+        age = time.time() - STATE.stat().st_mtime
+    except OSError:
+        age = 9e9
     w = data.get("world") or {}
     p = data.get("player") or {}
     return {

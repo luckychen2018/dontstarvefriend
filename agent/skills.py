@@ -233,7 +233,7 @@ class Ctx:
         #   load 不校验（首次启动、还没进世界的场景）。
         _boot = None
         try:
-            _raw = self.b.ref.read_state(force=False) or {}
+            _raw = self.b.read_state(force=False) or {}
             _boot = int(_raw.get("boot") or 0) or None
         except Exception:  # noqa: BLE001
             _boot = None
@@ -341,6 +341,15 @@ class Ctx:
           - map（WorldMap）：已探格子 + 资源点，坐标全部失效；
           - fog_target / route / route_i：旧世界的航点；
           - coast_* / expedition / scan_*：旧世界的走向锁存；
+          - coast_side / coast_side_locked：旧世界的"岸在左边还是右边"的锁存，
+            新世界海洋位置不同，锁着会让它绕湖打转一整世；
+          - route_blocked / _route_plan_* / _route_none_moved /
+            _route_fallback_legs：旧路线规划器的失败计数与老化时钟，
+            留着会让新世界第一段就被判"这条路走烂了"直接放弃；
+          - _fog_* / _last_*：迷雾覆盖率基线与指令节流。_fog_cov_last
+            带着旧世界的覆盖率（假设 0.2%），新世界从 0 开始涨，
+            旧基线会让"覆盖率没涨"永远成立；_last_* 是墙钟节流，
+            跨世不清则新世界开局的话/吃/逃全被上一世的残值压着；
           - trail / blocked / recent_targets / home / danger：旧位置；
           - fog 位图：mod 侧换世界会重建，Python 侧这边强制重读。
         不清的表现：角色朝着旧世界的"岸"走过去，而那里现在是森林。
@@ -356,6 +365,8 @@ class Ctx:
         self.coast_walk = None
         self.coast_start = None
         self.coast_dist = 0.0
+        self.coast_side = -1
+        self.coast_side_locked = False
         self.expedition = None
         self.expedition_legs = 0
         self.expedition_cooldown = 0
@@ -370,13 +381,24 @@ class Ctx:
         self.fog_target = None
         self.fog_legs = 0
         self.fog_done = False
+        self._fog_load_at = 0.0
+        self._fog_cov_last = 0.0
+        self._fog_stale = 0
         self.route = None
         self.route_i = 0
         self.sweep_bearing = None
         self._route_none = 0
         self._route_none_pos = None
         self._route_bearing_stale = False
+        self._route_none_moved = 0
+        self._route_fallback_legs = 0
+        self._route_plan_at = 0.0
+        self._route_plan_legs = 0
+        self.route_blocked = 0
         self._fog_done_at = 0.0
+        self._last_flee = 0.0
+        self._last_eat = 0.0
+        self._last_say = 0.0
         try:
             self.map.save(WORLDMAP_STATE)   # 立刻把"空记忆+新boot"落盘
         except Exception:  # noqa: BLE001
@@ -446,24 +468,44 @@ class Ctx:
         t = w.nearest_threat(18.0)
         if t is not None:
             spd = w.hostile_speed(t)
-            fast = spd is None or spd > knowledge.player_speed()
+            # 三种速度形态要用三套判据，混在一起就是 11-26 触手那局的死因：
+            #   · None  —— 知识库查不到，按"可能跑不过"从严处理；
+            #   · 0     —— 定点怪（触手/眼球草）。它不追，但站在原地不动它就
+            #              一直咬。所以既不能当"快"特批放行，也不能被 7 秒
+            #              墙钟拖住——血掉得比冷却快。
+            #   · > 人  —— 跑不过的东西在场，逃就是唯一正确动作，无视血量门。
+            stationary = spd is not None and spd <= 0.0
+            fast = spd is None or (not stationary and spd > knowledge.player_speed())
             # 快速威胁：无视血量门和墙钟冷却。血量门 0.55 对 hound 是
             # 死人门槛——它每 2 秒咬 20，第一口之后你还有 0.87，等门开
             # 已经被咬到 0.4。冷却用墙钟在模拟器里（sleep 被替换）也永远
-            # 不生效，等于没有。跑不过的东西在场，逃就是唯一正确动作。
+            # 不生效，等于没有。
+            # 定点怪：冷却压到 2.5 秒。它每 2 秒咬 34，7 秒冷却等于白送三下。
+            cd = 2.5 if stationary else 7.0
             slow_ok = (w.hp < self.persona.get("flee_hp", 0.5)
-                       and now - self._last_flee > 7.0)
+                       and now - self._last_flee > cd)
             # 再入保护：flee 内部的 goto 会回调 reflex，不挡住就是
             # reflex→flee→goto→reflex→flee……一次逃跑递归上千层，
             # 每层还各发一条指令。已经在逃就让 flee 自己跑完。
             if (fast or slow_ok) and not getattr(self, "_fleeing", False):
                 self._last_flee = now
-                self.memory.event("flee", f"被 {t.get('prefab')} 威胁，血量 {w.hp:.0%}", w.day)
+                self.memory.event("flee", f"被 {t.get('prefab')} 威胁，血量 {w.hp:.0%}",
+                                  w.day)
                 # 直接交给 flee 技能做“多段变向拉开”，而不是单段直线。
                 # 旧版这里只反向走 18 格——rook 16 格/秒，两秒不到就追平，
                 # 然后反射层交还控制权继续采草。日志里那局就是 40%→10%→0%。
-                flee(self)
-                raise Interrupted(f"被 {t.get('prefab')} 威胁")
+                before = w.pos
+                ok, why = flee(self)
+                after = self.refresh()
+                moved = (after is not None
+                         and dist(before, (after.pos[0], after.pos[1])) >= 2.0)
+                # 只有真的脱身了才夺权。旧版无条件 raise：flee 明知"拉不开
+                # 距离"也照样把当前计划作废，结果什么都没做成就被咬死，而
+                # 且 Interrupted 绕过 result/note_result，上层完全看不出问题。
+                if ok or moved:
+                    raise Interrupted(f"被 {t.get('prefab')} 威胁")
+                print(f"  !! flee 没拉开（{why}），交还控制权")
+                return True
 
         if w.hunger < self.persona.get("panic_hunger", 0.28) and w.bag_food():
             if now - self._last_eat > 5.0:
@@ -804,9 +846,17 @@ def gather_pool(ctx: Ctx, pool=None, rounds: int = 8) -> tuple[bool, str]:
             # 正是"没有石头也死磕"的反面；如实退出，路上再碰。
             p = todo[0][0]
             if p in HOME_TIER:
+                # ★ 必须如实报失败。旧版这里 return True，配上 drive 的
+                #   "成功就清失败计数"语义，直接造出一个永不退出的死循环：
+                #   池子里的石头/燧石一条都采不到 → 报成功 → restock_fails
+                #   永远是 0 → restock_cooldown 永远不写 → _cooling() 恒假
+                #   → 补货任务被 RESTOCK_MAX_TICKS 清掉后下一轮立刻重启
+                #   同一个池子，配额零增长的原地打转。
+                #   第 1 世饿死档的 trail 里连续 18 帧一模一样的
+                #   gather_pool(pool=[["flint",8],["rocks",8]]) 就是这个。
                 ctx.reflex(w)
-                return True, ("附近没有" + "/".join(sorted(HOME_TIER & quota.keys()))
-                              + "（建家档不追，探图不受影响）")
+                missing = "/".join(sorted(HOME_TIER & quota.keys()))
+                return False, (f"附近没有{missing}（建家档不追，本轮没采到）")
             ok, msg = gather(ctx, product=p, target=quota[p])
             detail.append(f"{p} {msg}")
             if not ok:
@@ -3248,8 +3298,8 @@ def fight_spiders(ctx: Ctx, radius: float = 12.0,
         if not w:
             continue
         if w.hp < retreat_at:
-            flee(ctx)
-            return False, f"血 {w.hp:.0%}，先撤"
+            ok, why = flee(ctx)
+            return False, f"血 {w.hp:.0%}，先撤（{'已拉开' if ok else why}）"
         if not spiders():
             break
         ctx.wait(0.6)
@@ -3307,8 +3357,8 @@ def fight(ctx: Ctx, radius: float = 10.0, retreat_at: float = 0.4) -> tuple[bool
     if not w:
         return False, "读不到状态"
     if _torch_conflict(w):
-        flee(ctx)
-        return False, f"{_torch_conflict(w)}，打不了，先跑"
+        ok, why = flee(ctx)
+        return False, f"{_torch_conflict(w)}，打不了，先跑（{'已拉开' if ok else why}）"
     t = w.nearest_threat(radius)
     if t is None:
         return True, "没有威胁"
@@ -3322,8 +3372,8 @@ def fight(ctx: Ctx, radius: float = 10.0, retreat_at: float = 0.4) -> tuple[bool
         if not w:
             continue
         if w.hp < retreat_at:
-            flee(ctx)
-            return False, f"血 {w.hp:.0%}，撤了"
+            ok, why = flee(ctx)
+            return False, f"血 {w.hp:.0%}，撤了（{'已拉开' if ok else why}）"
         if w.nearest_threat(radius) is None:
             return True, "威胁清掉了（打1走1）"
         ctx.wait(0.6)
@@ -3375,6 +3425,52 @@ def activate(ctx: Ctx, radius: float = 20.0) -> tuple[bool, str]:
     return True, f"激活了 {targets[0].get('prefab')}"
 
 
+def flee_plan(spd: float | None, prefab: str,
+              mine: float | None = None) -> tuple[int, float, float]:
+    """逃命参数：返回 (段数, 段长, 收工圈)。纯函数，不读状态。
+
+    拆出来是为了让测试直接调用真代码——旧版 tools/test_threat.py 手抄了一份
+    镜像，两份一起漂移，于是"1 段 10 格 vs 要求 14 格"这个必然失败的组合
+    在测试里永远是绿的。
+
+    三类威胁（速度形态决定策略，混在一起就是 11-26 触手那局的死因）：
+    1. 定点不动（触手 speed=0）：它不追，但站在攻击圈里就一直挨咬。
+       收工圈由 attack_range 给出（触手 6 + 滞后 1.5 = 7.5），退 1 段
+       10 格足够盖住判定。
+    2. 比人慢但会追（knight/bishop speed=5<6）：持续追击，需退够段数
+       甩开——3 段 × 10 = 30 格。
+    3. 比人快（hound/rook）：段数 3+gap、段长 15+gap，按速度差放大。
+    """
+    if spd is None:
+        spd = 10.0   # 陌生生物按 hound 量级处理，逃命宁可过量
+    if mine is None:
+        mine = knowledge.player_speed()
+    gap = max(0.0, spd - mine)
+    if spd <= 0.0:           # 定点不动，不追
+        legs_cap, seg = 1, 10.0
+    elif gap <= 0:           # 0 < speed < 人，会追但跑不过
+        legs_cap, seg = 3, 10.0
+    else:                    # 比人快，按速度差放大
+        legs_cap, seg = min(9, 3 + int(gap)), 15.0 + gap
+
+    # 收工圈：不再拍脑袋写 14。先用引擎自己的停手线
+    # （TENTACLE_STOPATTACK_DIST=6 / BISHOP_ATTACK_DIST=6 / EYEPLANT 4…），
+    # 再叠采样滞后余量——mod 0.4s 采一次、快怪在这段时间里能追近 2~6 格。
+    # 没有 prefab 级范围键的（knight/rook/hound/spider/tentacle_pillar）退回
+    # 速度差公式，与旧版 14 + gap*1.2 同源。
+    # 上限 19：收工判定要在 nearest_threat(24) 的感知半径内可验证，
+    # 太大就永远等不到判定成立、白白跑满段数（rook gap10 想要 26 格，
+    # 但 24 格感知圈外根本看不见它，判定永远失败）。
+    reach = knowledge.attack_range(prefab)
+    lag = min(6.0, max(1.5, spd * 0.6))
+    safe = (reach + lag) if reach is not None else (14.0 + gap * 1.2)
+    safe = min(safe, 19.0)
+    # 也必须够得着：段数×段长 ≤ 收工圈就成了"永远判失败"（正是 11-26
+    # 触手那局的死因：1 段 10 格却要求 14 格）。留 2 格容差。
+    safe = min(safe, seg * legs_cap - 2.0)
+    return legs_cap, seg, safe
+
+
 @skill
 def flee(ctx: Ctx, speed: float | None = None) -> tuple[bool, str]:
     """逃命不是“走开 20 格”，是“拉开并保持距离直到安全”。
@@ -3393,35 +3489,12 @@ def flee(ctx: Ctx, speed: float | None = None) -> tuple[bool, str]:
     if t is None:
         return True, "附近没有威胁"
     spd = speed if speed is not None else w.hostile_speed(t)
-    if spd is None:
-        spd = 10.0   # 陌生生物按 hound 量级处理，逃命宁可过量
     mine = knowledge.player_speed()
-    gap = max(0.0, spd - mine)
+    prefab = str(t.get("prefab"))
 
-    # 收工圈：既然跑不过它，就退到它“横竖追不上”的距离之外。
-    # rook(gap10)≈26 格，hound(gap4)≈19 格，蜘蛛(比人慢)≈14 格。
-    # 但收工判定必须在感知半径内可验证——mod 只报 20 格内的实体，
-    # 一个 26 格的“安全圈”永远等不到判定成立，只会白白跑满段数。
-    safe = min(14.0 + gap * 1.2, 19.0)
-    # ★ 三类威胁的退却策略（用户 2026-11-07 15:32 真机：knight 比人慢
-    #   speed=5，旧版把 legs_cap 压成 1 段，而 _flee_body 又要求 leg>=3 才
-    #   认"安全"——1 段永远到不了判定，误报"拉不开距离"，flee 反复触发
-    #   直到被 knight 砍死。死因：knight）。段数必须由速度差决定：
-    #   1. 定点不动（触手 speed=0）：退 1 段 10 格就够（6 格外停手），不追。
-    #   2. 比人慢但会追（knight/bishop speed=5<6）：持续追击，需退够段数
-    #      甩开——legs_cap 至少 3、seg=10（退 30 格）。
-    #   3. 比人快（hound/rook）：legs_cap=3+gap、seg=15+gap，按 gap 放大。
-    #   安全判定门槛见 _flee_body：leg >= safe_leg_index(legs_cap)，与段数
-    #   挂钩，避免"1 段威胁永远判失败"。
-    if spd <= 0.0:           # 定点不动，不追
-        legs_cap = 1
-        seg = 10.0
-    elif gap <= 0:           # 0 < speed < 人，会追但跑不过
-        legs_cap = 3
-        seg = 10.0
-    else:                    # 比人快，按速度差放大
-        legs_cap = min(9, 3 + int(gap))
-        seg = 15.0 + gap
+    # 段数/段长/收工圈三件套全在 flee_plan 里（纯函数，测试直接调它，
+    # 免得测试手抄一份镜像然后两边一起漂移——11-26 触手那局就是这么死的）。
+    legs_cap, seg, safe = flee_plan(spd, prefab, mine)
 
     if getattr(ctx, "_fleeing", False):
         return True, "逃跑已在进行"
@@ -3434,7 +3507,7 @@ def flee(ctx: Ctx, speed: float | None = None) -> tuple[bool, str]:
     ctx._fleeing = True
     try:
         ctx.say(ctx.persona.line("flee"))
-        return _flee_body(ctx, t, spd, safe, legs_cap, seg, mine)
+        return _flee_body(ctx, safe, legs_cap, seg, mine)
     finally:
         ctx._fleeing = False
 
@@ -3442,8 +3515,9 @@ def flee(ctx: Ctx, speed: float | None = None) -> tuple[bool, str]:
 def safe_leg_index(legs_cap: int) -> int:
     """安全判定从第几段（0-based）起生效。
 
-    与 legs_cap 挂钩，而非写死 3：legs_cap=1（定点怪，退 10 格即脱离攻击
-    圈）从第 0 段即可判安全；legs_cap>=3（会追的威胁）从第 2 段起——保留
+    与 legs_cap 挂钩，而非写死 3：legs_cap=1（定点怪，退 1 段 10 格已经
+    盖住 attack_range 给的收工圈，触手 = 7.5）从第 0 段即可判安全；
+    legs_cap>=3（会追的威胁）从第 2 段起——保留
     原 leg>=3 的"防采样滞后"语义（猎犬 10 格/秒、0.4s 滞后会追近 4 格，
     1~2 段就收工等于原地等它回来）。写死 3 会让 legs_cap=1 的威胁永远
     判失败（用户 2026-11-07 15:32 死因 knight 的同一类 bug）。
@@ -3451,11 +3525,15 @@ def safe_leg_index(legs_cap: int) -> int:
     return min(2, max(0, legs_cap - 1))
 
 
-def _flee_body(ctx: Ctx, t: dict, spd: float, safe: float, legs_cap: int, seg: float,
+def _flee_body(ctx: Ctx, safe: float, legs_cap: int, seg: float,
                mine: float) -> tuple[bool, str]:
     _safe_after = safe_leg_index(legs_cap)
+    w: World | None = None
     for leg in range(legs_cap):
         w = ctx.refresh() or w
+        if w is None:
+            # 一次状态都读不到：不能空转，也不能拿未绑定的变量记日志
+            return False, "读不到状态"
         t2 = w.nearest_threat(24.0)
         # 从 _safe_after 段起才认"安全"（见 safe_leg_index：与段数挂钩，
         # 防采样滞后。定点怪第 0 段即可，会追的威胁至少第 2 段）。
@@ -3469,9 +3547,31 @@ def _flee_body(ctx: Ctx, t: dict, spd: float, safe: float, legs_cap: int, seg: f
         else:
             base = math.atan2(w.pos[1] - float(t2.get("z") or 0),
                               w.pos[0] - float(t2.get("x") or 0))
-        ang = base + (random.choice((-1, 1)) * math.pi / 3 if leg % 2 else 0.0)
-        tx, tz = w.pos[0] + math.cos(ang) * seg, w.pos[1] + math.sin(ang) * seg
-        # 卡住不放弃：换段换方向继续，逃命不能被一棵树终结
-        ctx.goto(tx, tz, timeout=max(4.0, seg / max(mine, 1.0) * 1.6 + 2.0))
+        # 每段最多试两个方向。走不到（撞树、被围、卡角）就换一侧再走，
+        # 而不是像旧版那样把 goto 的失败当成功、继续站原地被咬。
+        moved = False
+        for attempt in range(2):
+            turn = random.choice((-1, 1)) * math.pi / 3 if leg % 2 else 0.0
+            if attempt:
+                turn += random.choice((-1, 1)) * math.pi / 3
+            ang = base + turn
+            tx, tz = w.pos[0] + math.cos(ang) * seg, w.pos[1] + math.sin(ang) * seg
+            ok, _detail = ctx.goto(
+                tx, tz, timeout=max(4.0, seg / max(mine, 1.0) * 1.6 + 2.0))
+            if ok:
+                moved = True
+                break
+        if not moved:
+            ctx.memory.event("flee", f"第 {leg} 段两个方向都走不动", w.day)
+    # 末段走完必须再复核一次距离。上面每段的安全判定都在"走之前"做，最后
+    # 一段走完之后循环就结束了——旧版因此把"已经退到 10 格开外"记成"拉不开
+    # 距离（段数用尽）"，reflex 收到 ok=False 就把控制权收回，人却还站在触手
+    # 的收工圈里。这里补的一次判定才是唯一能证明"最后这一退有效"的地方。
+    w = ctx.refresh() or w
+    if w is not None:
+        t3 = w.nearest_threat(24.0)
+        if t3 is None or float(t3.get("dist") or 0) >= safe:
+            ctx.memory.event("flee", "拉开到安全距离（末段）", w.day)
+            return True, "威胁已拉开（末段）"
     ctx.memory.event("flee", "拉不开距离，段数用尽", w.day)
     return False, "拉不开距离（段数用尽）"

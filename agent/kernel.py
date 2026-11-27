@@ -21,6 +21,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 import os
 import sys
@@ -298,6 +299,46 @@ def _close_life_log(tee, orig_stdout):
     sys.stdout = orig_stdout
 
 
+def _note_result(brain, skill: str, ok: bool, args: dict | None = None) -> None:
+    """把一次技能结果告诉决策层。
+
+    四代决策层的 note_result 签名不一致：Brain/Arbiter/LLMBrain 只收
+    (skill, ok)，Drive 多一个 args（它要靠 args["name"] 区分 craft 的东西）。
+    旧版这里硬写三个参数，只有 --agent drive 能跑，切 brain/arbiter/llm
+    直接 TypeError。这里按真实签名适配，谁也不会因为换决策层就炸。
+
+    决策层记账失败不能拖垮主循环——它只是经验统计，丢一条不影响活下去。
+    """
+    try:
+        if args is not None and _accepts_args(brain.note_result):
+            brain.note_result(skill, ok, args)
+        else:
+            brain.note_result(skill, ok)
+    except Exception as e:  # noqa: BLE001
+        print(f"  !! note_result 失败 {skill}: {type(e).__name__}: {e}")
+
+
+def _accepts_args(fn) -> bool:
+    """这个 note_result 收不收第三个参数（args）。
+
+    ★ 这里拿到的是**类上未绑定**的函数，签名里第一个参数是 self。
+    旧写法直接数位置参数，`(self, skill, ok)` 就被数成 3 个、误判成
+    "收 args"，于是切到 Brain/Arbiter/LLMBrain 时依旧 TypeError——
+    等于没修。先把 self/cls 摘掉再数。
+    """
+    try:
+        positional = [p for p in inspect.signature(fn).parameters.values()
+                      if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+        variadic = any(p.kind is p.VAR_POSITIONAL
+                       for p in inspect.signature(fn).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    if positional and positional[0].name in ("self", "cls"):
+        positional = positional[1:]
+    # 剩下 >= 3 个 = (skill, ok, args)；只剩 2 个就是老的两参实现。
+    return len(positional) >= 3 or variadic
+
+
 def _build_brain(args, persona, memory):
     """按 --agent 选决策层。三代都保留：v1 做对照，v2 是当前主力，
     llm 是模型选意图 + 规则保底。"""
@@ -502,12 +543,28 @@ def _run_life(args, bridge: FileBridge, persona, life: int, lessons_path: Path) 
                                 or plan.args.get("kind") or ""),
                             bool(ok), str(detail), w.day, w.phase,
                             float(w.hunger), float(w.hp))
-                brain.note_result(plan.skill, ok, plan.args)
+                _note_result(brain, plan.skill, ok, plan.args)
                 if ok:
                     # 动作成功但状态没刷新，下一轮会用旧快照重做一遍
                     _sync_world(ctx, before_ts)
             except Interrupted as e:
+                # 反射层夺权 = 这次计划作废。旧版只打一行字就完事，
+                # 于是 result/ledger/note_result 全部跳过：drive 的 streak
+                # 不涨、失败技能不计、台账缺一笔，卡死检测彻底失明
+                # （历史上 69 次接管全是静默的）。这里按"未完成"补账。
+                # 刻意**不重抛**：外层 except 只接 KeyboardInterrupt，
+                # 重抛会把整条主循环带走（一次逃跑就结束这一世）。补完账
+                # 交给下一轮决策重新挑计划，才是"接管"该有的语义。
                 print(f"  -> 反射层接管：{e}")
+                detail = f"被反射层接管：{e}"
+                events.emit("result", skill=plan.skill, ok=False, detail=detail,
+                            interrupted=True)
+                ledger.note(plan.skill,
+                            str(plan.args.get("name") or plan.args.get("product")
+                                or plan.args.get("kind") or ""),
+                            False, detail, w.day, w.phase,
+                            float(w.hunger), float(w.hp))
+                _note_result(brain, plan.skill, False, plan.args)
             except KeyboardInterrupt:
                 raise
             except Exception as e:  # noqa: BLE001 - 单个技能炸了不能拖垮整场直播
@@ -515,7 +572,7 @@ def _run_life(args, bridge: FileBridge, persona, life: int, lessons_path: Path) 
                 # 反复出现的 IndexError 只打类型找不到根因，把栈打出来
                 import traceback
                 traceback.print_exc()
-                brain.note_result(plan.skill, False)
+                _note_result(brain, plan.skill, False)
                 time.sleep(0.5)
 
             ticks += 1

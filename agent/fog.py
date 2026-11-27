@@ -868,8 +868,18 @@ class Fog:
         route = self.plan_route(px, pz, max_waypoints=1, max_cells=max_nodes)
         if not route:
             return None
-        wx, wz, remain = route[0]
-        return (wx, wz, int(remain * self.cell))
+        return (route[0][0], route[0][1],
+                self._dist_tiles(px, pz, route[0][0], route[0][1]))
+
+    @staticmethod
+    def _dist_tiles(px: float, pz: float, wx: float, wz: float) -> int:
+        """玩家到某个航点的直线距离，单位 tile（至少 1，绝不返回 0）。
+
+        早先这里直接用 route 元组里的 `remaining`（"这条路后面还剩几格"）
+        乘 cell 当距离——终点航点的 remaining 恒为 0，于是界面上写出
+        「走 0 格」这种自相矛盾的话。距离就该按两点之差算。
+        """
+        return max(1, int(round(math.hypot(wx - px, wz - pz) / TILE_SIZE)))
 
     def nearest_frontier(self, px: float, pz: float,
                          heading: float | None = None,
@@ -885,5 +895,5 @@ class Fog:
         route = self.plan_route(px, pz, bearing=heading, max_waypoints=1)
         if not route:
             return None
-        wx, wz, remain = route[0]
-        return (wx, wz, int(remain * self.cell))
+        wx, wz, _remain = route[0]
+        return (wx, wz, self._dist_tiles(px, pz, wx, wz))

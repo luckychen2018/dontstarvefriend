@@ -193,6 +193,27 @@ class Console:
         # 冷启动自动载入的当前档位（0 = 关）
         self._autoload_slot = self._read_autoload()
 
+        # ---- 实时标注层（tools/overlay.py）----
+        # 用户看到的「矩形框转瞬即逝」不是渲染 bug，是进程生命周期：
+        # 以前所有演示脚本都带 --frames N，跑满 N 帧就 return，finally 里
+        # DestroyWindow 把窗口销毁；而且 main() 退出时把采样从 0.25 还原成
+        # 2.0，重开又变稀疏。现在只有操作台能拉起它，且不带 --frames =
+        # 常驻（run() 里 resident = not frames）。
+        self.overlay_proc: subprocess.Popen | None = None
+        self._ov_pid: int | None = None
+        self._ov_alive = False
+        self._ov_check_at = 0.0
+        # 用户主动按了「停止标注」：看门狗不能把它又拉起来
+        self._ov_stop_requested = False
+        self._ov_was_alive = False
+        self._ov_restart_at = 0.0
+        self._ov_restart_count = 0
+        self._ov_label = ""
+        # 识别周期（秒）。mod 侧 start_sampling() 用 DoPeriodicTask(interval)
+        # 自己按这个频率写 state.json，所以只需要发一次命令，不是我们反复推。
+        # 允许 0.5 / 0.3 / 0.1 —— 用户明确要这三档。
+        self.sample_period = self._load_period()
+
         self.root = tk.Tk()
         self.root.title("AI 饥荒操作台")
         self.root.configure(bg=BG)
@@ -511,6 +532,40 @@ class Console:
                   activebackground=EDGE, bd=0, font=FONT_SMALL,
                   cursor="hand2").pack(side="left", padx=(5, 0), ipady=4)
 
+        # ---- 实时标注层（图像识别框）----
+        # 用户的原话：「要在 AI 饥荒操作台里来实时触发，实时分析周围事物，
+        # 然后支持 0.5s、0.3s、0.1s 调节」。所以开关和档位都必须在这里，
+        # 不能靠命令行跑演示脚本——那种跑满帧就退出的方式正是"框转瞬即逝"
+        # 的根因。这里拉起的是常驻进程（不带 --frames），关面板才停。
+        ovrow = tk.Frame(outer, bg=BG)
+        ovrow.pack(fill="x", pady=(4, 0))
+        self.btn_overlay = tk.Button(ovrow, text="◉  启动标注", command=self.toggle_overlay,
+                                     fg="#0d1117", bg=ACCENT, activebackground="#79c0ff",
+                                     bd=0, font=FONT_BOLD, cursor="hand2")
+        self.btn_overlay.pack(side="left", fill="x", expand=True, ipady=5)
+        self.btn_ovshot = tk.Button(ovrow, text="截图", command=self.overlay_shot,
+                                    fg=FG, bg=PANEL, activebackground=EDGE,
+                                    activeforeground=FG, bd=0, font=FONT_SMALL,
+                                    cursor="hand2")
+        self.btn_ovshot.pack(side="left", padx=(5, 0), ipady=5)
+
+        # 识别周期三档。数字就是 mod 的采样间隔秒数，发的是 sample y=<秒>。
+        prow = tk.Frame(outer, bg=BG)
+        prow.pack(fill="x", pady=(3, 0))
+        tk.Label(prow, text="识别周期", fg=DIM, bg=BG, font=FONT_SMALL).pack(side="left")
+        self._period_btns: dict[float, tk.Button] = {}
+        for sec in (0.5, 0.3, 0.1):
+            b = tk.Button(prow, text=f"{sec:g}s",
+                          command=lambda s=sec: self.set_period(s),
+                          fg=DIM, bg=PANEL, activebackground=EDGE,
+                          activeforeground=FG, bd=0, font=FONT_SMALL, width=5,
+                          cursor="hand2")
+            b.pack(side="left", padx=(5, 0), ipady=3)
+            self._period_btns[sec] = b
+        self.lbl_ovstat = tk.Label(prow, text="标注未启动", fg=DIM, bg=BG,
+                                   font=FONT_SMALL, anchor="e")
+        self.lbl_ovstat.pack(side="right")
+
         # ---- 加载存档 ----
         # 全自动闭环的补位：游戏冷启动停在主菜单时，点这个直接进指定存档。
         loadrow = tk.Frame(outer, bg=BG)
@@ -600,6 +655,10 @@ class Console:
         self.text.tag_configure("info", foreground=ACCENT)
         self.text.tag_configure("say", foreground=WARN)
 
+        # 建完再点亮周期档位（按钮字典在那之前还不存在）
+        self._paint_period_buttons()
+        self._paint_overlay_state()
+
     # ------------------------------------------------------------------ 行为
     def toggle_topmost(self) -> None:
         self.root.attributes("-topmost", bool(self.topmost.get()))
@@ -644,8 +703,246 @@ class Console:
         self.entry.delete(0, "end")
         self.send(cmd, **fields)
 
+    def _load_period(self) -> float:
+        """上次选的识别周期，存在 play.json 里，重启面板不用重选。"""
+        try:
+            v = float(self.play_cfg().get("sample_period") or 0.5)
+        except Exception:  # noqa: BLE001
+            v = 0.5
+        return v if v in (0.5, 0.3, 0.1) else 0.5
+
     def resample(self) -> None:
-        self.send("sample", v=0.5)
+        """把当前周期重新发一遍。
+
+        原来这里是 self.send("sample", v=0.5)：mod 侧解析的是 y=<秒>，
+        参数名不对，这条按钮一直是空的。顺手改成发当前选中的周期。
+        """
+        self.set_period(self.sample_period, announce=False)
+        self.log(f"已重发采样周期 {self.sample_period:g}s", "info")
+
+    def set_period(self, sec: float, announce: bool = True) -> None:
+        """切换识别周期：0.5s / 0.3s / 0.1s。
+
+        只发一次命令。mod 的 poll_command 挂在 0.5 秒的周期任务上，所以
+        从发命令到生效最多晚半秒；之后 mod 自己按 DoPeriodicTask(sec) 写盘，
+        稳态频率不再受命令轮询限制——0.1s 档不会变成 0.5s。
+        """
+        try:
+            sec = float(sec)
+        except Exception:  # noqa: BLE001
+            return
+        if sec not in (0.5, 0.3, 0.1):
+            return
+        self.sample_period = sec
+        # 写进 play.json：面板重启 / 覆盖层重启都不用再选一次
+        try:
+            cfg = self.play_cfg()
+            cfg["sample_period"] = sec
+            PLAY_CFG.parent.mkdir(parents=True, exist_ok=True)
+            PLAY_CFG.write_text(json.dumps(cfg, ensure_ascii=False, indent=2),
+                                encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
+        # 参数名必须是 v：modmain.lua:2670 是 start_sampling(tonumber(c.v) or 0.5)。
+        # 以前这里发的是 y=，mod 取到 nil 后静默回落到 0.5，回执还照样写
+        # "采样间隔设为 0.50 秒"——三档按钮点了永远只有 0.5，且看不出来。
+        self.bridge.send("sample", v=f"{sec:g}")
+        self._paint_period_buttons()
+        if announce:
+            self.log(f"识别周期 → {sec:g}s（mod 会按这个频率写 state.json）", "info")
+
+    def _paint_period_buttons(self) -> None:
+        """把当前选中的档位点亮。"""
+        try:
+            for sec, b in self._period_btns.items():
+                on = abs(sec - self.sample_period) < 1e-6
+                b.config(fg="#0d1117" if on else DIM,
+                         bg=ACCENT if on else PANEL,
+                         font=FONT_BOLD if on else FONT_SMALL)
+        except Exception:  # noqa: BLE001
+            pass
+
+    # -------------------------------------------------------------- 标注层
+    def _overlay_pid(self) -> int | None:
+        """标注层进程还活着吗。两秒缓存，别在 0.7s 刷新里反复查进程表。"""
+        now = time.time()
+        if now - self._ov_check_at < 2.0 and self._ov_pid is not None:
+            return self._ov_pid if self._ov_alive else None
+        self._ov_check_at = now
+        pid = self._ov_pid
+        # 自己 Popen 的用 poll() 判，最准
+        if self.overlay_proc is not None:
+            if self.overlay_proc.poll() is None:
+                self._ov_pid = self.overlay_proc.pid
+                self._ov_alive = True
+                return self._ov_pid
+            self._ov_alive = False
+            self._ov_pid = None
+            self.overlay_proc = None
+            return None
+        # 别人拉起的（比如命令行自己跑了一个）：靠 pid 文件
+        path = ROOT / "logs" / "overlay.pid"
+        try:
+            pid = int(path.read_text(encoding="utf-8").strip())
+        except Exception:  # noqa: BLE001
+            pid = 0
+        if pid > 0 and pid_alive(pid):
+            self._ov_pid = pid
+            self._ov_alive = True
+            return pid
+        self._ov_pid = None
+        self._ov_alive = False
+        return None
+
+    def _spawn_overlay(self) -> None:
+        """常驻拉起覆盖层。
+
+        三个坑，全都踩过：
+        1. 绝不能带 --frames —— 那会跑满 N 帧就 return，finally 里
+           DestroyWindow 销毁窗口，用户看到的就是"矩形框转瞬即逝"。
+           不带 = run() 里 resident = not frames，窗口一直在。
+        2. 必须带 --no-sample —— overlay 的 main() 默认 --sample 0.25，
+           退出时还会 --restore-sample 2.0。要是让它自己改采样，用户在
+           这里选的 0.1s 会被它启动时的 0.25s 冲掉，退出时又被打回 2.0s。
+           采样周期只由操作台这一条路决定。
+        3. 必须 pythonw + _NO_WINDOW —— 面板本身是 pythonw 起的，子进程
+           漏一个标志就在屏幕上闪一个黑框。
+        """
+        try:
+            AGENT_LOG.parent.mkdir(parents=True, exist_ok=True)
+            out = open(AGENT_LOG, "a", encoding="utf-8")
+            env = dict(os.environ)
+            env["PYTHONIOENCODING"] = "utf-8"
+            env["PYTHONUTF8"] = "1"
+            exe = sys.executable
+            if os.name == "nt" and not exe.lower().endswith("pythonw.exe"):
+                cand = Path(exe).with_name("pythonw.exe")
+                if cand.exists():
+                    exe = str(cand)
+            self.overlay_proc = subprocess.Popen(
+                [exe, str(ROOT / "tools" / "overlay.py"), "--focus", "--no-sample",
+                 "--fps", "30"],
+                cwd=str(ROOT), stdout=out, stderr=subprocess.STDOUT,
+                env=env, creationflags=_NO_WINDOW,
+            )
+            self._ov_pid = self.overlay_proc.pid
+            self._ov_alive = True
+            self._ov_check_at = time.time()
+            self._ov_stop_requested = False
+            self._ov_was_alive = True
+            self._ov_restart_count = 0
+            try:
+                (ROOT / "logs" / "overlay.pid").write_text(
+                    str(self.overlay_proc.pid), encoding="utf-8")
+            except Exception:  # noqa: BLE001
+                pass
+            self.log(f"标注层已启动（pid {self.overlay_proc.pid}），常驻不会自己退出", "ok")
+            # 周期唯一来源是操作台：起来之后立刻把选中的档位发过去
+            self.root.after(600, lambda: self.set_period(self.sample_period,
+                                                         announce=False))
+        except Exception as e:  # noqa: BLE001
+            self.log(f"标注层启动失败：{e}", "err")
+
+    def toggle_overlay(self) -> None:
+        """启动 / 停止标注层。"""
+        if self._overlay_pid() is not None:
+            self.stop_overlay()
+        else:
+            self._spawn_overlay()
+            self._paint_overlay_state()
+
+    def overlay_api(self, on: str = "") -> None:
+        """REST /api/overlay/toggle 的落点。
+
+        不传 on 就切换（跟按钮一致）；on=1/0 则幂等——自动化验收要能
+        反复调而不把状态翻来翻去。注意 stop_overlay() 会置
+        _ov_stop_requested=True 让看门狗闭嘴，所以 on=1 重新拉起时必须
+        把它清掉，否则看门狗永远不再兜底。
+        """
+        want = on in ("1", "true", "on", "yes")
+        if on in ("0", "false", "off", "no"):
+            if self._overlay_pid() is not None:
+                self.stop_overlay()
+            else:
+                self._ov_stop_requested = True
+                self._paint_overlay_state()
+            return
+        if not on:
+            self.toggle_overlay()
+            return
+        if want:
+            self._ov_stop_requested = False
+            self._ov_restart_count = 0
+            if self._overlay_pid() is None:
+                self._spawn_overlay()
+            self._paint_overlay_state()
+
+    def stop_overlay(self) -> None:
+        """用户主动停止：记住这个意图，看门狗不许再拉起来。"""
+        self._ov_stop_requested = True
+        pid = self._ov_pid
+        if self.overlay_proc is not None and self.overlay_proc.poll() is None:
+            try:
+                self.overlay_proc.terminate()
+            except Exception:  # noqa: BLE001
+                pass
+        elif pid:
+            # taskkill 会阻塞几百毫秒，别卡 Tk 主线程
+            threading.Thread(target=self._kill_pid_bg, args=(pid,),
+                             daemon=True).start()
+        self._ov_pid = None
+        self._ov_alive = False
+        self.overlay_proc = None
+        self._ov_was_alive = False
+        try:
+            (ROOT / "logs" / "overlay.pid").write_text("0", encoding="utf-8")
+        except Exception:  # noqa: BLE001
+            pass
+        self.log("标注层已停止", "info")
+        self._paint_overlay_state()
+
+    def _kill_pid_bg(self, pid: int) -> None:
+        try:
+            subprocess.run(["taskkill", "/PID", str(pid), "/F"],
+                           capture_output=True, text=True, timeout=5,
+                           encoding="utf-8", errors="replace",
+                           creationflags=_NO_WINDOW)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def overlay_shot(self) -> None:
+        """存一张现场图，给"框到底在不在"留证据。"""
+        try:
+            out = ROOT / "logs" / "overlay_shot.png"
+            code = ("import sys; sys.path.insert(0, r'%s');"
+                    "import overlay; overlay.main(['--frames','2','--shot',r'%s',"
+                    "'--no-sample','--print'])" % (str(ROOT / "tools"), str(out)))
+            env = dict(os.environ)
+            env["PYTHONIOENCODING"] = "utf-8"
+            env["PYTHONUTF8"] = "1"
+            subprocess.run([sys.executable, "-c", code], cwd=str(ROOT),
+                           capture_output=True, text=True, timeout=20,
+                           encoding="utf-8", errors="replace",
+                           env=env, creationflags=_NO_WINDOW)
+            self.log(f"已截图 logs/overlay_shot.png", "info")
+        except Exception as e:  # noqa: BLE001
+            self.log(f"截图失败：{e}", "err")
+
+    def _paint_overlay_state(self) -> None:
+        """顶栏那一行：标注在不在跑、周期多少、数据多新。"""
+        try:
+            pid = self._overlay_pid()
+            if pid:
+                self.btn_overlay.config(text="◉  停止标注", bg="#4a2020", fg="white",
+                                        activebackground=DANGER)
+                self.lbl_ovstat.config(
+                    text=f"标注中 · {self.sample_period:g}s", fg=OK)
+            else:
+                self.btn_overlay.config(text="◉  启动标注", bg=ACCENT, fg="#0d1117",
+                                        activebackground="#79c0ff")
+                self.lbl_ovstat.config(text="标注未启动", fg=DIM)
+        except Exception:  # noqa: BLE001
+            pass
 
     # ------------------------------------------------------------------ 模型
     def _llm_status(self) -> tuple[str, str]:
@@ -905,8 +1202,16 @@ class Console:
 
         反过来做（面板关了但 AI 还在后台跑）最容易出事故：
         人以为停了，实际上角色还在自己走，而你没有任何观察窗口。
+        标注层同理：它是个置顶穿透窗口，面板关了它还挂在屏幕上就是
+        一层没人管的框，必须一起收掉。
         """
         self.stop_agent()
+        try:
+            self._ov_stop_requested = True
+            if self.overlay_proc is not None and self.overlay_proc.poll() is None:
+                self.overlay_proc.terminate()
+        except Exception:  # noqa: BLE001
+            pass
         self.root.destroy()
 
     # ------------------------------------------------------------------ 托管
@@ -1333,6 +1638,45 @@ class Console:
         if alive:
             self._tail_agent()
         self._watch_code()
+        # 标注层：状态回填 + 意外退出时拉起来（用户没按停止才拉）
+        self._paint_overlay_state()
+        self._overlay_watchdog()
+
+    def _overlay_watchdog(self) -> None:
+        """标注层意外退出就拉回来。
+
+        用户要的是"框一直显示"。覆盖层自己已经改成常驻（run() 里
+        resident = not frames，找不到游戏窗口就死等、窗口丢了清屏重试），
+        但进程还是可能被别的东西杀掉。这里补最后一道：
+        它掉了就重拉，除非用户亲手按了「停止标注」。
+
+        限流跟内核 watchdog 一致：60 秒内最多 3 次，避免它一启动就崩时
+        变成无限重启风暴。
+        """
+        try:
+            if self._ov_stop_requested:
+                return
+            if self._overlay_pid() is not None:
+                self._ov_was_alive = True
+                return
+            if not self._ov_was_alive:
+                return          # 从来没启动过，别自作主张拉起来
+            now = time.time()
+            if now < self._ov_restart_at:
+                return
+            if now - self._ov_restart_at > 60:
+                self._ov_restart_count = 0
+            if self._ov_restart_count >= 3:
+                if now - self._ov_restart_at > 60:
+                    self._ov_restart_count = 0
+                else:
+                    return
+            self._ov_restart_count += 1
+            self._ov_restart_at = now
+            self.log(f"标注层意外退出，第 {self._ov_restart_count} 次自动重启", "warn")
+            self._spawn_overlay()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _kernel_alive(self) -> tuple[bool, int | None]:
         """内核在不在跑，附带 PID。

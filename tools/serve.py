@@ -14,6 +14,8 @@
   http://127.0.0.1:8765/api/stats      决策统计
   http://127.0.0.1:8765/api/ack        最近一条指令回执
   http://127.0.0.1:8765/api/health     存活探针
+  http://127.0.0.1:8765/player          玩家视角页：屏幕上能看到什么，逐项对照
+  http://127.0.0.1:8765/api/player     上面那一页的数据（不进 observe.read_state 的收窄层）
   POST /api/agent/start                远程触发「开始 AI」
   POST /api/agent/stop                 远程触发「暂停 AI」
   GET  /api/agent/status               查询 AI 是否在跑（running/pid）
@@ -37,6 +39,7 @@ from urllib.parse import parse_qs, urlparse
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import observe  # noqa: E402
+import player_view  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "agent"))
 import events  # noqa: E402
@@ -66,6 +69,7 @@ PAGE = """<!doctype html><html lang="zh"><head><meta charset="utf-8">
  .btn.bad{border-color:#5d2e2e;color:#e06c75}
 </style></head><body>
 <h1>AI 饥荒 · 观察台 <span id="beat" class="k">连接中…</span></h1>
+<div style="margin:-4px 0 10px"><a href="/player" style="color:#8fbbcb">→ 玩家视角：屏幕上能看到什么（三列对照）</a></div>
 <div class="card"><div id="state">—</div></div>
 <div class="card"><div class="k">异常</div><pre id="warn">—</pre></div>
 <div class="card">
@@ -318,6 +322,15 @@ class Handler(BaseHTTPRequestHandler):
             if u.path == "/api/stream/sse":
                 self._sse(q.get("since", ["tail"])[0])
                 return
+            if u.path in ("/player", "/player.html"):
+                self._send(200, player_view.PLAYER_PAGE.encode("utf-8"),
+                           "text/html; charset=utf-8")
+                return
+            if u.path == "/api/player":
+                # 直接读原始 state.json：这里的重点是"屏幕上有什么"，
+                # 走 observe.read_state 会先被它收窄到只剩几个标量。
+                self._json(player_view.build_payload())
+                return
             if u.path == "/api/log":
                 since = q.get("since", ["tail"])[0]
                 lines = int(q.get("lines", ["20"])[0])
@@ -374,6 +387,34 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 _controller.root.after(0, _controller.resample)
                 self._json({"ok": True, "action": "resample", "dispatched": True})
+                return
+            if u.path == "/api/overlay/toggle":
+                # 实时标注层：拉起/停止覆盖窗（与操作台「◉ 启动标注」同一入口）。
+                # 不传 on 就是切换；传 on=1/0 则幂等（自动化验收要可重复调用）。
+                if _controller is None:
+                    self._json({"error": "面板未注册控制接口"}, 503)
+                    return
+                raw = (q.get("on") or [""])[0].strip().lower()
+                _controller.root.after(0, lambda: _controller.overlay_api(raw))
+                self._json({"ok": True, "action": "overlay_toggle", "on": raw, "dispatched": True})
+                return
+            if u.path == "/api/period":
+                # 识别周期：0.5 / 0.3 / 0.1 秒三档。面板 set_period 会同时下发
+                # sample v=<秒> 并落盘 config/play.json。
+                if _controller is None:
+                    self._json({"error": "面板未注册控制接口"}, 503)
+                    return
+                raw = (q.get("sec") or q.get("v") or [""])[0]
+                try:
+                    sec = float(raw)
+                except ValueError:
+                    self._json({"error": f"sec 不是数字：{raw!r}"}, 400)
+                    return
+                if sec not in (0.5, 0.3, 0.1):
+                    self._json({"error": f"只支持 0.5 / 0.3 / 0.1，收到 {sec}"}, 400)
+                    return
+                _controller.root.after(0, lambda: _controller.set_period(sec))
+                self._json({"ok": True, "action": "set_period", "sec": sec, "dispatched": True})
                 return
             if u.path == "/api/send":
                 # 手动动作/指令（与操作台九宫格和输入框同一通道）：

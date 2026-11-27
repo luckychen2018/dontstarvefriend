@@ -302,14 +302,22 @@ local io_ok = (io ~= nil and io.open ~= nil)
 local file_writes_ok = 0
 local file_write_fail = 0
 
+-- 直写，不做原子 rename，也绝不碰 setvbuf。
+-- 2026-11-26 真机崩溃：setvbuf 在这版单机（MSVCR90）上触发 CRT invalid
+-- parameter（WER BEX c0000417），进程直接 abort，pcall 拦不住；对已关闭的
+-- FILE* 再 close 一次同理。所以 write/close 各只调用一次，失败只记录。
 local function write_file(path, content)
     if not io_ok then return false, "io 不可用" end
     local ok, f = pcall(io.open, path, "w")
     if not ok or f == nil then return false, "打开失败" end
-    local wok = pcall(function() f:write(content) f:close() end)
-    if not wok then pcall(function() f:close() end) end
-    if wok then file_writes_ok = file_writes_ok + 1 else file_write_fail = file_write_fail + 1 end
-    return wok
+    local wok = pcall(function() f:write(content) end)
+    local cok = pcall(function() f:close() end)
+    if wok and cok then
+        file_writes_ok = file_writes_ok + 1
+        return true
+    end
+    file_write_fail = file_write_fail + 1
+    return false
 end
 
 -- 引擎不支持 "a" 追加模式（只认 "r"/"w"），只能读回来再整文件重写
@@ -359,6 +367,9 @@ local function environment_report()
     rec("sim_GetTimeScale", tostring(safe(function() return G.TheSim.GetTimeScale ~= nil end, false)))
     rec("sim_QueryServer", tostring(safe(function() return G.TheSim.QueryServer ~= nil end, false)))
     rec("sim_FindEntities", tostring(safe(function() return G.TheSim.FindEntities ~= nil end, false)))
+    -- 覆盖层依赖：把世界坐标投影成屏幕坐标的能力
+    rec("sim_GetScreenPos", tostring(safe(function() return G.TheSim.GetScreenPos ~= nil end, false)))
+    rec("sim_GetScreenSize", tostring(safe(function() return G.TheSim.GetScreenSize ~= nil end, false)))
 
     rec("theplayer_global", tostring(gv("ThePlayer") ~= nil))
     rec("getplayer_func", tostring(gv("GetPlayer") ~= nil))
@@ -432,7 +443,14 @@ local function entity_detail(e)
         d.work = c.workable.workleft
     end
 
-    if c.inventoryitem ~= nil and c.inventoryitem.owner == nil then
+    -- ★ "有 inventoryitem 且没主人"**不等于**"这是地上的掉落物"。
+    --   原版给活着的生物也挂这个组件：butterfly.lua:107 AddComponent("inventoryitem")、
+    --   :111 canbepickedup = false，bee.lua:133/:138 同样。它们的 owner 也是 nil，
+    --   于是蝴蝶/蜜蜂/知更鸟全被判成 drops，上层交互表就会出现"按空格捡起一只蝴蝶"。
+    --   真掉落物的特征：没有 combat，且不是"生来不可拾取"。两条一起排除。
+    if c.inventoryitem ~= nil and c.inventoryitem.owner == nil
+        and c.combat == nil
+        and c.inventoryitem.canbepickedup ~= false then
         d.dropped = true
     end
 
@@ -457,6 +475,67 @@ local function entity_detail(e)
     if d.product ~= nil and FOOD_PRODUCTS[d.product] then d.food = true end
 
     return d
+end
+
+-- 世界坐标 → 屏幕坐标。覆盖层要画框，就必须知道「这个物体现在画在屏幕的哪一点」。
+-- 引擎自带投影：TheSim:GetScreenPos(x, y, z) → sx, sy（像素，原点左下、y 向上）。
+-- 原生用法见 data/scripts/widgets/followtext.lua:50。不给这个，Python 端只能
+-- 靠自己截图猜物体在哪——那是把已经确定的信息丢掉再猜回来。
+local function screen_of(x, z)
+    return safe(function()
+        return { G.TheSim:GetScreenPos(x, 0, z) }
+    end, nil)
+end
+
+local function screen_size()
+    return safe(function()
+        local w, h = G.TheSim:GetScreenSize()
+        return { w, h }
+    end, nil)
+end
+
+-- 屏幕包围盒：物体占地是地面上半径 r 的圆，投影到画面是一个椭圆，
+-- 取这个椭圆的轴对齐外接矩形。
+--
+-- 为什么不用「像素大小 ≈ 常数 / 距离」：透视投影下同样 1 格的世界长度
+-- 在画面中心和在画面边缘并不相等，距离反比只在正前方近似成立。
+--
+-- 为什么不是「投影 (x±r, z±r) 两个角」（第一版就是这个，错的）：
+-- 镜头绕着竖轴转了约 45° 再俯视，所以世界 x 轴在画面上是**斜的**。
+-- 实测（把一堆实体的世界坐标和引擎给的屏幕坐标做最小二乘）：
+--     world x → 屏幕方向 (-133.5°)，world z → (-37.7°)，1 格 ≈ 36.9 像素
+-- 于是 (±r, ±r) 这两个"对角"点几乎落在同一条屏幕线上，量出来的框
+-- 宽度只有几个像素（被 MIN 撑到 14），高度却是一百多像素——全是错的。
+-- 对轴对齐矩形来说，只有把 4 个世界角点都投影才是对的，而那样得到的
+-- 矩形比物体本大 45%（正方形转 45° 变菱形的外接框）。
+--
+-- 现在用局部雅可比：半宽 = r·|∂sx/∂(x,z)|，半高 = r·|∂sy/∂(x,z)|。
+-- 圆→椭圆在线性映射下是精确的，透视带来的非线性在 eps=0.01 格上可忽略。
+-- 代价：每个实体 3 次 GetScreenPos（90 个实体 → 270 次/0.4 秒）。
+-- 半径取引擎的物理半径（真值）；没有物理组件的（草丛、地被）退回 0.5 格。
+local function screen_box(e, x, z)
+    local r = safe(function()
+        local p = (e.components ~= nil and e.components.physics) or e.Physics or nil
+        return p ~= nil and p.GetRadius ~= nil and p:GetRadius() or nil
+    end, nil)
+    if r == nil or r <= 0 then r = 0.5 end
+    local c = screen_of(x, z)
+    if c == nil then return nil end
+    local eps = 0.01
+    local px = screen_of(x + eps, z)
+    local pz = screen_of(x, z + eps)
+    if px == nil or pz == nil then return nil end
+    local ax, ay = (px[1] - c[1]) / eps, (px[2] - c[2]) / eps
+    local bx, by = (pz[1] - c[1]) / eps, (pz[2] - c[2]) / eps
+    local hw = r * math.sqrt(ax * ax + bx * bx)
+    local hh = r * math.sqrt(ay * ay + by * by)
+    if not (hw > 0) or not (hh > 0) then return nil end
+    -- 贴地小物件投影后可能只剩三五个像素，撑到能放得下标签的最小尺寸，
+    -- 否则画出来是一堆看不清的点，反而分不出"框在哪"。
+    local MIN = 14
+    if hw * 2 < MIN then hw = MIN * 0.5 end
+    if hh * 2 < MIN then hh = MIN * 0.5 end
+    return { c[1] - hw, c[2] - hh, c[1] + hw, c[2] + hh }
 end
 
 local function collect_entities(px, pz)
@@ -494,6 +573,8 @@ local function collect_entities(px, pz)
                     local tags = {}
                     if e:HasTag("companion") then table.insert(tags, "companion") end
                     if e:HasTag("chester") then table.insert(tags, "chester") end
+                    local sp = screen_of(pos[1], pos[3])
+                    local box = screen_box(e, pos[1], pos[3])
                     local rec = {
                         prefab = e.prefab or "?",
                         dist = dist,
@@ -502,6 +583,11 @@ local function collect_entities(px, pz)
                         caps = caps,
                         detail = detail,
                         tags = tags,
+                        -- 屏幕坐标（像素，y 向上）。on=false 表示这个物体在画面外。
+                        sx = sp ~= nil and sp[1] or nil,
+                        sy = sp ~= nil and sp[2] or nil,
+                        -- 覆盖层画的矩形框：[x1,y1,x2,y2]，同一坐标系（y 向上）
+                        box = box,
                     }
                     if has(caps, "attack") then
                         table.insert(creatures, rec)
@@ -532,12 +618,29 @@ local function collect_entities(px, pz)
         n = n + 1; found[n] = r
     end
     for _, r in ipairs(nearby) do n = n + 1; found[n] = r end
+    local n_before_trim = n
     if n > MAX then
         local trimmed = {}
         for i = 1, MAX do trimmed[i] = found[i] end
         found = trimmed
+        n = MAX
     end
-    return found
+
+    -- ★ 截断必须说出来，不能让上层把"只报了 40 个"当成"方圆 60 格只有 40 个"。
+    --   玩家眼睛能看到视野里全部资源点，我们的清单是被上限剪过的——
+    --   这是**我们比玩家少**的地方，藏起来就变成假盲区。
+    local meta = {
+        total = n,                  -- 实际写进 state.json 的条数
+        creatures = #creatures,     -- 生物：全记，不截断
+        resources_seen = #resources,   -- 视野内真实资源点总数
+        resources_shown = math.min(#resources, RESOURCE_MAX),
+        nearby_seen = #nearby,      -- 15/30 格内掉落物与杂项
+        resource_cap = RESOURCE_MAX,
+        total_cap = MAX,
+        trimmed = (n_before_trim > MAX),
+        cut = (#resources > RESOURCE_MAX) or (n_before_trim > MAX),
+    }
+    return found, meta
 end
 
 -- 海岸线射线扫描：回答"海在哪个方向、多远"，而不是"某个圆环上有没有海"。
@@ -742,6 +845,67 @@ local function sample_state()
         end, nil)
     end
 
+    -- 以下三样是"玩家抬头就能看见"、但之前没采的信息：
+    --   1) 头/身护甲槽：图标就贴在物品栏右边，图标下一条横杠就是剩余耐久
+    --   2) 物品栏容量：底部那一排格子，背包类扩容后格子数会变
+    --   3) 体温：人物发抖/擦汗、屏幕边缘结霜/泛红，就是它在推着人受伤
+    -- 采集它们的目的不是让 AI 多知道点秘密，而是让"我们看到的"和
+    -- "玩家看到的"对齐——差距清单里这三行原本是空的。
+    local armor_head, armor_body = nil, nil
+    local inv_slots, inv_used = nil, nil
+    local hand_uses = nil
+    local body_temp, is_freezing, is_overheating = nil, nil, nil
+    if inv ~= nil then
+        safe(function()
+            local function armor_of(eslot)
+                local it = inv:GetEquippedItem(eslot)
+                if it == nil or it.prefab == nil then return nil end
+                local a = it.components.armor
+                local pct, absorb = nil, nil
+                if a ~= nil then
+                    if a.maxcondition ~= nil and a.maxcondition > 0 then
+                        pct = (a.condition or 0) / a.maxcondition
+                    end
+                    absorb = a.absorb_percent
+                end
+                return { prefab = it.prefab, pct = pct, absorb = absorb }
+            end
+            armor_head = armor_of(G.EQUIPSLOTS.HEAD)
+            armor_body = armor_of(G.EQUIPSLOTS.BODY)
+            return true
+        end, nil)
+        safe(function()
+            -- 容量走引擎真值：上层曾经把 15 写死，扩容后就会永远报满
+            inv_slots = inv:GetNumSlots()
+            if inv_slots == nil then inv_slots = inv.maxslots end
+            local n = 0
+            if inv.itemslots ~= nil then
+                for _ in pairs(inv.itemslots) do n = n + 1 end
+            end
+            inv_used = n
+            return true
+        end, nil)
+        safe(function()
+            local item = inv:GetEquippedItem(G.EQUIPSLOTS.HANDS)
+            if item ~= nil and item.components.finiteuses ~= nil then
+                local fu = item.components.finiteuses
+                if fu.total ~= nil and fu.total > 0 then
+                    hand_uses = (fu.current or 0) / fu.total
+                end
+            end
+            return true
+        end, nil)
+    end
+    safe(function()
+        local t = player.components.temperature
+        if t ~= nil then
+            body_temp = t:GetCurrent()
+            is_freezing = t:IsFreezing()
+            if t.IsOverheating ~= nil then is_overheating = t:IsOverheating() end
+        end
+        return true
+    end, nil)
+
     local bag = {}
     local counts = {}
     -- 食物属性：prefab -> {health, hunger, sanity, type}。
@@ -811,6 +975,21 @@ local function sample_state()
     table.insert(parts, string.format('"hunger":%s,"hunger_max":%s,', num(hunger, 1), num(hunger_max, 1)))
     table.insert(parts, string.format('"sanity":%s,"sanity_max":%s,', num(sanity, 1), num(sanity_max, 1)))
     table.insert(parts, string.format('"equipped":%s,"hand_fuel":%s,', str(hand), num(hand_fuel, 3)))
+    table.insert(parts, string.format('"hand_uses":%s,', num(hand_uses, 3)))
+    table.insert(parts, string.format('"inv_slots":%s,"inv_used":%s,', num(inv_slots, 0), num(inv_used, 0)))
+    table.insert(parts, string.format('"body_temp":%s,"is_freezing":%s,"is_overheating":%s,',
+        num(body_temp, 1), bool(is_freezing), bool(is_overheating)))
+    table.insert(parts, '"armor":{')
+    table.insert(parts, string.format('"head":%s,"body":%s', (function()
+        if armor_head == nil then return "null" end
+        return string.format('{"prefab":%s,"percent":%s,"absorb":%s}',
+            str(armor_head.prefab), num(armor_head.pct, 3), num(armor_head.absorb, 3))
+    end)(), (function()
+        if armor_body == nil then return "null" end
+        return string.format('{"prefab":%s,"percent":%s,"absorb":%s}',
+            str(armor_body.prefab), num(armor_body.pct, 3), num(armor_body.absorb, 3))
+    end)()))
+    table.insert(parts, '},')
     table.insert(parts, string.format('"inventory":[%s]', (function()
         local out = {}
         for i, v in ipairs(bag) do out[i] = '"' .. esc(v) .. '"' end
@@ -879,7 +1058,9 @@ local function sample_state()
         table.insert(parts, string.format('"recipes":[%s],', table.concat(rec_parts, ",")))
     end
 
-    local ents = collect_entities(px, pz)
+    local ents, ent_meta = collect_entities(px, pz)
+    local vscr = screen_size()
+    local pscr = screen_of(px, pz)
     local ent_parts = {}
     for i, e in ipairs(ents) do
         local cap_parts = {}
@@ -893,7 +1074,9 @@ local function sample_state()
         if d.product ~= nil then table.insert(extra, '"product":' .. str(d.product)) end
         if d.barren ~= nil then table.insert(extra, '"barren":true') end
         if d.work ~= nil then table.insert(extra, '"work":' .. num(d.work, 0)) end
-        if d.dropped ~= nil then table.insert(extra, '"dropped":true') end
+        -- 这里曾经写 d.dropped ~= nil：只要键存在就报 true。判据本身已经修好，
+        -- 但"存在即真"仍是错误写法，留着迟早再坑一次。
+        if d.dropped then table.insert(extra, '"dropped":true') end
         if d.cooker ~= nil then table.insert(extra, '"cooker":true') end
         if d.cookable ~= nil then table.insert(extra, '"cookable":true') end
         if d.stewer ~= nil then table.insert(extra, '"stewer":true') end
@@ -903,13 +1086,47 @@ local function sample_state()
         if d.fresh ~= nil then table.insert(extra, '"fresh":' .. num(d.fresh, 0)) end
         if d.food ~= nil then table.insert(extra, '"food":true') end
 
+        -- ★ tags 一定要打，哪怕为空：空数组和"没有这个键"是两回事——
+        --   前者是"查过了，这个实体没有 companion/chester 标签"，后者是
+        --   "旧 mod 根本没采"。上层靠键是否存在来决定是报盲区还是报空值。
+        local tag_parts = {}
+        for j, t in ipairs(e.tags or {}) do tag_parts[j] = '"' .. esc(t) .. '"' end
+
         ent_parts[i] = string.format(
-            '{"prefab":%s,"dist":%s,"x":%s,"z":%s,"caps":[%s]%s}',
+            -- ★ 占位符必须和下面的实参一一对齐：Lua 5.1 的 string.format
+            --   会**静默丢掉**多出来的实参，不报错。这里原来只有两个 %s，
+            --   于是 box 那一整段（第 9 个实参）被丢掉，state.json 里永远
+            --   没有 box 字段，覆盖层一层框都画不出来。
+            '{"prefab":%s,"dist":%s,"x":%s,"z":%s,"caps":[%s],"tags":[%s]%s%s%s}',
             str(e.prefab), num(e.dist, 2), num(e.x, 2), num(e.z, 2), table.concat(cap_parts, ","),
-            (#extra > 0 and ("," .. table.concat(extra, ",")) or "")
+            table.concat(tag_parts, ","),
+            (#extra > 0 and ("," .. table.concat(extra, ",")) or ""),
+            -- 屏幕坐标：覆盖层直接拿它画矩形，不用再猜
+            (e.sx ~= nil and e.sy ~= nil
+                and string.format(',"sx":%s,"sy":%s', num(e.sx, 1), num(e.sy, 1))
+                or ""),
+            -- 包围盒（左上-右下，y 仍向上）。没有就整段不写，让上层区分
+            -- "采到了是 0×0"和"旧 mod 没采"。
+            (e.box ~= nil
+                and string.format(',"box":[%s,%s,%s,%s]',
+                    num(e.box[1], 1), num(e.box[2], 1),
+                    num(e.box[3], 1), num(e.box[4], 1))
+                or "")
         )
     end
     table.insert(parts, string.format('"entities":[%s]', table.concat(ent_parts, ",")))
+    -- 截断口径随包上报：上层要能区分"视野里就这么多"和"被我们剪掉了"。
+    if ent_meta ~= nil then
+        table.insert(parts, string.format(
+            ',"view":{"total":%s,"creatures":%s,"resources_seen":%s,"resources_shown":%s,"nearby_seen":%s,"resource_cap":%s,"total_cap":%s,"trimmed":%s,"cut":%s,"screen":{"w":%s,"h":%s},"player_screen":{"x":%s,"y":%s}}',
+            num(ent_meta.total, 0), num(ent_meta.creatures, 0),
+            num(ent_meta.resources_seen, 0), num(ent_meta.resources_shown, 0),
+            num(ent_meta.nearby_seen, 0), num(ent_meta.resource_cap, 0),
+            num(ent_meta.total_cap, 0),
+            ent_meta.trimmed and "true" or "false", ent_meta.cut and "true" or "false",
+            num(vscr and vscr[1], 0), num(vscr and vscr[2], 0),
+            num(pscr and pscr[1], 1), num(pscr and pscr[2], 1)))
+    end
     table.insert(parts, "}")
 
     return table.concat(parts, ""), #ents
@@ -1875,7 +2092,23 @@ local function pick_food(kind, allow_harm)
                 -- 快饿死时才吃。之前只看掉血，绿蘑菇 health=0 不掉血，
                 -- 会被当"安全食物"生吃掉 50 理智——理智是隐形的血，掉狠了
                 -- 会刷 crawlinghorror。所以这里把"掉理智"也算进去。
-                if health < 0 or sanity < -10 then
+                --
+                -- ★ 阈值必须与 agent/strategy.py 的 is_safe_food()/
+                --   is_harmful_food() 逐条对齐，否则两侧判据打架会造出
+                --   永久失败的进食循环：Python 侧 safe_food 认蓝蘑菇能吃
+                --   → 生成 cook_and_eat → 这里把蓝蘑菇（+20血/-15智）判成
+                --   有害 → 回「背包里没有不掉血的吃的」→ 上层 3 次无进展
+                --   转 explore → 回来再试，饱食度一路掉到 0（第 1 世饿死）。
+                --   统一规则：
+                --     health >= -5 且 sanity >= -10        → 安全
+                --     或 health >= 5 且 sanity >= -20       → 安全（明显回血，
+                --                                            容忍轻度掉智）
+                --   其余（health < -5 或 sanity < -10）    → 有害
+                local harmful = (health < -5) or (sanity < -10)
+                if harmful and health >= 5 and sanity >= -20 then
+                    harmful = false
+                end
+                if harmful then
                     if hunger > fallback_hunger then
                         fallback, fallback_hunger = it, hunger
                     end
@@ -2558,17 +2791,51 @@ end
 
 local sample_task = nil
 
+-- 代际号：每次 start_sampling 都 +1，旧任务的闭包发现自己的代际过期就自杀。
+--
+-- 为什么不能只靠 StopTask：`w:StopTask(task)` 返回 nil，而 safe() 的语义是
+-- "pcall 成功且返回值非 nil 才采用"，所以 StopTask 是否真的生效**无法判别**。
+-- 实测症状：依次设 5 / 1 / 0.2 / 0.05 秒，state.json 的写盘频率变成
+-- 10.3 / 16.3 / 19.3 / 30.3 Hz —— 频率确实随档位上升（新任务建成功了），
+-- 但 5 秒档居然还有 10.3 Hz（旧任务全没停，历史任务在累积叠加）。
+-- 代际号让任务自己退出，不依赖 StopTask 的返回值。
+local sample_gen = 0
+local sample_tasks = {}   -- gen -> task，用来把泄漏的旧任务逐个停掉
+
 -- 采样频率必须可调：2 秒一次够"观察"，但不够"控制"。
 -- 走一段 16 格只要 4 秒，2 秒采样意味着只有 2 个反馈点，卡住也看不出来。
 start_sampling = function(interval)
     local w = get_world()
     if w == nil then return false, "世界不可用" end
-    if sample_task ~= nil then
-        safe(function() return w:StopTask(sample_task) end, nil)
-        sample_task = nil
+
+    -- 先把代际推进，让所有旧任务在下一个 tick 自杀
+    sample_gen = sample_gen + 1
+    local my_gen = sample_gen
+
+    -- 显式把历史上所有任务逐个停掉（StopTask 可能失败，下面还有代际号兜底）
+    -- 先收集再清空：在 pairs 遍历中改表在 Lua 里是未定义行为。
+    local stale = {}
+    for gen, t in pairs(sample_tasks) do stale[#stale + 1] = t end
+    sample_tasks = {}
+    for i = 1, #stale do
+        local t = stale[i]
+        safe(function() return w:StopTask(t) end, nil)
     end
+    sample_task = nil
+
     SAMPLE_INTERVAL = interval
-    sample_task = w:DoPeriodicTask(interval, function() do_sample(false) end)
+    local task
+    task = w:DoPeriodicTask(interval, function()
+        -- 关键：闭包里只能引用 task（自己），绝不能引用模块级的 sample_task
+        -- ——那个变量早被下一次 start_sampling 覆盖成新任务了，停它会杀掉新任务。
+        if my_gen ~= sample_gen then
+            safe(function() return w:StopTask(task) end, nil)
+            return
+        end
+        do_sample(false)
+    end)
+    sample_task = task
+    sample_tasks[my_gen] = task
     return true, string.format("采样间隔设为 %.2f 秒", interval)
 end
 
@@ -2582,18 +2849,51 @@ local function write_death(cause)
     -- 天数/时段一律走 world_info()：它已经在 mod 里踩过 clock API 的坑
     -- （GetDayProgress 是进度不是天数，clock 上没有 GetPhase）。
     local info = world_info()
+    local days = tonumber(info.day) or 0
+
+    -- HP 读真值，不要写死 0：health 的 death 事件可能在 currenthealth
+    -- 归零之前/之后触发，只有现读才能反映那一刻。
+    local hp = safe(function()
+        return player.components.health.currenthealth
+    end, 0)
+
+    -- XP 相关全部现算，常量写死会随 DLC 变（DLC0001~0003 各有一份
+    -- progressionconstants.lua，XP_levels 的档位并不一致）。
+    -- 依据 gamelogic.lua:195-213 的 CalculatePlayerRewards 与
+    -- progressionconstants.lua 的 GetXPCap/GetXPForDays/GetLevelForXP。
+    local prog = safe(function() return G.require("progressionconstants") end, nil)
+    local xp = safe(function() return player.profile:GetXP() end, nil)
+    local xp_cap = safe(function() return prog.GetXPCap() end, nil)
+    local xp_for_days = safe(function() return prog.GetXPForDays(days) end, nil)
+    -- 屏显的"等级 N"是 GetLevelForXP 的返回值 +1（deathscreen.lua:269），
+    -- 这里两个都给，避免下游再猜一次。
+    local level = safe(function() return prog.GetLevelForXP(xp) end, nil)
+    local level_shown = nil
+    if level ~= nil then level_shown = level + 1 end
+
+    -- 注意监听顺序不受我们控制：CalculatePlayerRewards 可能已经跑过、
+    -- 也可能还没跑。所以 xp 是"此刻存档里的值"，xp_for_days 是"本局应得"，
+    -- 两个都写出去，让 Python 自己判断是结算前还是结算后。
     local payload = string.format(
-        '{"ts":%d,"boot":%d,"cause":%s,"day":%d,"phase":%s,"hp":%s}',
+        '{"ts":%d,"boot":%d,"cause":%s,"day":%d,"phase":%s,"hp":%s,'
+        .. '"numcycles":%d,"xp":%s,"xp_for_days":%s,"xp_cap":%s,'
+        .. '"level":%s,"level_shown":%s}',
         os.time() or 0,
         -- boot 是这个世界实例的编号。Python 靠它区分"这一世的死亡标记"
         -- 和"上一局残留的标记"——后者会让刚开的一世第一帧就被判死。
         tonumber(BOOT) or 0,
         str(tostring(cause or "unknown")),
-        num(info.day or 0, 0),
+        num(days, 0),
         str(tostring(info.phase or "?")),
-        num(0, 1))
+        num(hp, 1),
+        days,
+        num(xp, 0),
+        num(xp_for_days, 0),
+        num(xp_cap, 0),
+        num(level, 0),
+        num(level_shown, 0))
     write_file(DEATH_PATH, payload)
-    log("死亡：cause=%s，已写 death.json", tostring(cause))
+    log("死亡：cause=%s，day=%s，hp=%s，xp=%s", tostring(cause), tostring(days), tostring(hp), tostring(xp))
 end
 
 local function attach_player(p)

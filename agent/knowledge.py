@@ -128,12 +128,12 @@ def speed_of(name: str, dlc_name: str | None = None) -> float | None:
 
     ★★ 定点怪 = 速度 0（用户 2026-11-07 15:00 真机铁证 + 定调）：
     tentacle（触手）钻出地面后**固定位置**、攻击距离只有 4 格
-    （TENTACLE_ATTACK_DIST=4）、2 秒才攻击一次，钻出来还要时间。
-    快速跑过（保持 >6 格）完全安全。但引擎 tuning 里没有它的速度键，
+    （TENTACLE_ATTACK_DIST=4）、停手线 6 格（TENTACLE_STOPATTACK_DIST）、
+    2 秒才攻击一次，钻出来还要时间。快速跑过（保持 >6 格）完全安全。但引擎 tuning 里没有它的速度键，
     旧版 speed_of 返回 None → flee 按 hound 量级（10 格/秒）处理 →
     gap=4 → 退 7 段 ×19 格 ≈ 130 格，严重过度反应，把人困在触手沼泽
-    里来回横跳。定点怪速度就是 0，让 flee 走"比人慢/定点"分支（退
-    10 格就够，不是 130 格）。
+    里来回横跳。定点怪速度就是 0，让 flee 走"比人慢/定点"分支：退 1 段
+    10 格即可（收工圈由 attack_range 给出，触手 = 6 + 滞后余量 1.5 = 7.5）。
     """
     # 定点、不会移动的怪：速度 0。它们钻出来有延迟、攻击距离短，
     # 正确应对是"保持距离快速通过"，不是当追猎者逃命。
@@ -143,6 +143,35 @@ def speed_of(name: str, dlc_name: str | None = None) -> float | None:
     d = load(dlc_name)["tuning"]
     n = name.upper()
     for suffix in ("_RUN_SPEED", "_SPEED", "_WALK_SPEED"):
+        v = d.get(n + suffix)
+        if isinstance(v, (int, float)) and v > 0:
+            return float(v)
+    return None
+
+
+def attack_range(name: str, dlc_name: str | None = None) -> float | None:
+    """一个生物的攻击距离（格）。查不到返回 None。
+
+    撤离判据必须用**引擎自己的数**，不能拍脑袋写 14：触手的真实安全线是
+    TENTACLE_STOPATTACK_DIST=6，而 flee 里写死的 14 格让"退 1 段 10 格"永远
+    判不了安全（用户 2026-11-26 05:23 死因 tentacle 的直接成因之一）。
+
+    tuning 里的键名有七种写法，按"最贴近引擎停手线"的顺序兜底：
+      _STOPATTACK_DIST  引擎自己用来判"追到哪停手"的键，最准
+      _ATTACK_DIST      远程/定点怪的攻击距离（bishop 6、walrus 15）
+      _ATTACK_RANGE     多数近战怪的起手距离（bearger 6、catcoon 4）
+      _JUMPATTACK_RANGE 跳撲（flup 4）
+      _MELEEATTACK_RANGE 近战分支（flup 2）
+      _ATTACKRANGE / _ATTACKRADIUS / _ATTACK_RADIUS  没有中间下划线的历史写法
+                        （spiderqueen 5、warg 5、decid_monster_root 3.7）
+    全都没有返回 None —— knight/rook/hound/spider/tentacle_pillar 这类
+    本来就没有 prefab 级范围键，调用方必须自己给兜底，不能当成 0。
+    """
+    n = name.upper()
+    d = load(dlc_name)["tuning"]
+    for suffix in ("_STOPATTACK_DIST", "_ATTACK_DIST", "_ATTACK_RANGE",
+                   "_JUMPATTACK_RANGE", "_MELEEATTACK_RANGE",
+                   "_ATTACKRANGE", "_ATTACKRADIUS", "_ATTACK_RADIUS"):
         v = d.get(n + suffix)
         if isinstance(v, (int, float)) and v > 0:
             return float(v)

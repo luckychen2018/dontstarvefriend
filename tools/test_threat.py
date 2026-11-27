@@ -95,17 +95,21 @@ check("未知生物返回 None（按快的处理）", knowledge.speed_of("not_a_
 
 
 def _flee_legs(spd: float) -> tuple[int, float]:
-    """镜像 skills.flee 的段数/段长计算（用户 15:32 死因：knight 被 gap<=0
-    压成 1 段，而 _flee_body 要求 leg>=3 才认安全，1 段永远失败）。"""
-    mine = 6.0
-    gap = max(0.0, spd - mine)
-    if spd <= 0.0:
-        legs_cap, seg = 1, 10.0
-    elif gap <= 0:
-        legs_cap, seg = 3, 10.0
-    else:
-        legs_cap, seg = min(9, 3 + int(gap)), 15.0 + gap
+    """直接调 skills.flee_plan 的真实现，不再手抄镜像。
+
+    旧版这里抄了一份段数/段长公式，两边各改各的，于是"1 段 10 格 vs
+    要求收工 14 格"这个数学上必然失败的组合，在测试里一直是绿的
+    （11-26 触手那局就是这么死的）。镜像测试只能证明"镜像和镜像一致"。
+    """
+    import skills as _sk
+    legs_cap, seg, _safe = _sk.flee_plan(spd, "")
     return legs_cap, seg
+
+
+def _flee_safe(spd: float, prefab: str = "") -> float:
+    """收工圈也走真实现。"""
+    import skills as _sk
+    return _sk.flee_plan(spd, prefab)[2]
 
 
 def _safe_after(spd: float) -> int:
@@ -130,6 +134,45 @@ check("knight(legs_cap=3) 第 2 段起判安全（保留防滞后语义）",
       _safe_after(5.0) == 2)
 check("hound(legs_cap=7) 第 2 段起判安全",
       _safe_after(10.0) == 2)
+
+print("== 收工圈：必须退得出攻击范围，也必须退得动 ==")
+# 11-26 20:23 那次死亡的根因：tentacle speed=0 → 1 段×10 格，
+# 但旧版收工圈写死 14，第 0 段就要验 dist>=14，单段只走 10 格，
+# 判定必然失败 → flee 反复报"拉不开" → 站在原地被触手两口咬死。
+_t = _flee_safe(0.0, "tentacle")
+check("tentacle 收工圈 = 6(停手线)+1.5(滞后) = 7.5，且 > 引擎停手线 6",
+      abs(_t - 7.5) < 1e-6, f"实算 {_t}")
+check("tentacle 收工圈够得着（<= 1 段×10 - 2 容差 = 8）",
+      _t <= 8.0, f"实算 {_t}")
+check("eyeplant 收工圈 = 4+1.5 = 5.5（定点怪不再一律 14）",
+      abs(_flee_safe(0.0, "eyeplant") - 5.5) < 1e-6,
+      f"实算 {_flee_safe(0.0, 'eyeplant')}")
+check("knight 无范围键 → 退回速度差公式 14",
+      abs(_flee_safe(5.0, "knight") - 14.0) < 1e-6,
+      f"实算 {_flee_safe(5.0, 'knight')}")
+check("hound 无范围键 → 14+gap4×1.2 = 18.8（在 19 封顶内）",
+      abs(_flee_safe(10.0, "hound") - 18.8) < 1e-6,
+      f"实算 {_flee_safe(10.0, 'hound')}")
+check("rook 收工圈不超过 19（超出 24 格感知圈就永远等不到判定）",
+      _flee_safe(16.0, "rook") <= 19.0, f"实算 {_flee_safe(16.0, 'rook')}")
+check("收工圈永远小于等于可退距离（否则必然判失败）",
+      all(_flee_safe(s, p) <= _flee_legs(s)[0] * _flee_legs(s)[1] - 2.0 + 1e-6
+          for s, p in [(0.0, "tentacle"), (5.0, "knight"),
+                       (10.0, "hound"), (16.0, "rook"), (8.0, "")]))
+
+print("== attack_range：引擎真值，不是写死的 14 ==")
+check("tentacle 停手线 6", knowledge.attack_range("tentacle") == 6.0)
+check("bishop 6", knowledge.attack_range("bishop") == 6.0)
+check("eyeplant 停手线 4", knowledge.attack_range("eyeplant") == 4.0)
+check("walrus 15", knowledge.attack_range("walrus") == 15.0)
+check("spiderqueen 5（无下划线变体 ATTACKRANGE）",
+      knowledge.attack_range("spiderqueen") == 5.0)
+check("warg 5（无下划线变体 ATTACKRANGE）",
+      knowledge.attack_range("warg") == 5.0)
+check("hound 无范围键 → None（由调用方兜底）",
+      knowledge.attack_range("hound") is None)
+check("tentacle_pillar 无范围键 → None",
+      knowledge.attack_range("tentacle_pillar") is None)
 
 
 
