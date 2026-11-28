@@ -52,10 +52,13 @@ ROOT = os.path.dirname(HERE)
 EXCHANGE = r"C:\Program Files (x86)\Steam\steamapps\common\dont_starve\mods\aiprobe"
 STATE = os.path.join(EXCHANGE, "state.json")
 FOG = os.path.join(EXCHANGE, "fog.json")
+COVERAGE = os.path.join(ROOT, "logs", "coverage.json")
 WINDOW_KEYWORD = "Starve"
 OVERLAY_TITLE = "PlayStarveOverlay"
 # 游戏窗口短暂消失（过场/切全屏/重开）时，最后一帧先留着，别瞬间清空。
 WINDOW_LOST_GRACE = 1.5
+# state.json 超过这么久没更新（主菜单/暂停/死亡/重启）就不再画旧框。
+STALE_HOLD = 2.0
 
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
@@ -64,8 +67,9 @@ try:
     from agent import goals as G
     from agent.fog import Fog
     from agent.screenmap import ScreenMap
+    from agent.coast import Coast
 except Exception as _exc:      # pragma: no cover
-    G = Fog = ScreenMap = None
+    G = Fog = ScreenMap = Coast = None
     print(f"⚠ 策略模块不可用（只画实体框）：{_exc}", file=sys.stderr)
 
 # ── Win32 ────────────────────────────────────────────────────────────────
@@ -138,6 +142,10 @@ u32.GetDC.restype = wt.HDC
 u32.GetDC.argtypes = [wt.HWND]
 u32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
 u32.GetClientRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+u32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+u32.SetForegroundWindow.argtypes = [wt.HWND]
+u32.IsIconic.argtypes = [wt.HWND]
+u32.IsIconic.restype = wt.BOOL
 u32.ClientToScreen.argtypes = [wt.HWND, ctypes.POINTER(wt.POINT)]
 u32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
 u32.UpdateLayeredWindow.argtypes = [
@@ -159,6 +167,8 @@ g32.CreateSolidBrush.restype = wt.HBRUSH
 g32.CreateSolidBrush.argtypes = [wt.COLORREF]
 g32.CreatePen.restype = wt.HANDLE
 g32.CreatePen.argtypes = [ctypes.c_int, ctypes.c_int, wt.COLORREF]
+g32.MoveToEx.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+g32.LineTo.argtypes = [wt.HDC, ctypes.c_int, ctypes.c_int]
 u32.DrawTextW.argtypes = [wt.HDC, wt.LPCWSTR, ctypes.c_int,
                           ctypes.POINTER(wt.RECT), wt.UINT]
 g32.SetTextColor.argtypes = [wt.HDC, wt.COLORREF]
@@ -199,6 +209,8 @@ C_FOG_LAND = (46, 92, 62)
 C_FOG_FRONTIER = (196, 156, 52)
 C_FOG_SEA = (26, 52, 92)
 C_FOG_UNKNOWN = (18, 20, 26)
+C_COAST = (80, 220, 255)
+C_COAST_DARK = (14, 46, 60)
 
 # ── 实体分类 ────────────────────────────────────────────────────────────
 
@@ -505,6 +517,20 @@ def find_game_window() -> int:
     return found[0][0]
 
 
+def _is_tool_window(hwnd) -> bool:
+    """操作台/设置窗不是"外部遮挡"，它们在前台时覆盖层不要藏。"""
+    try:
+        n = u32.GetWindowTextLengthW(hwnd)
+        if n <= 0:
+            return False
+        buf = ctypes.create_unicode_buffer(n + 1)
+        u32.GetWindowTextW(hwnd, buf, n + 1)
+        t = buf.value or ""
+        return "AI 饥荒操作台" in t or "模型设置" in t
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def focus_game() -> int:
     """把游戏窗口提到最前。
 
@@ -516,16 +542,25 @@ def focus_game() -> int:
         print("⚠ 没找到游戏窗口（标题含 %r）——先开游戏" % WINDOW_KEYWORD,
               file=sys.stderr)
         return 0
-    u32.ShowWindow(h, 9)          # SW_RESTORE：最小化过就先还原
+    # ★ 只有最小化时才 SW_RESTORE。最大化/普通窗口不能 ShowWindow(SW_RESTORE)：
+    #   那会把最大化窗口还原成普通尺寸——用户点「启动标注」后游戏大小突变
+    #   就是这个原因。标注层只需要读它当前的客户区，不应该改它的大小/位置。
+    if u32.IsIconic(h):
+        u32.ShowWindow(h, 9)      # SW_RESTORE（仅从最小化恢复）
     u32.SetForegroundWindow(h)
     time.sleep(0.6)               # 等游戏拿到焦点、把画面重画出来
     return h
 
 
 class Overlay:
-    def __init__(self, fps: float = 20.0, panel: bool = True):
+    def __init__(self, fps: float = 20.0, panel: bool = True,
+                 guard_focus: bool = False):
         self.fps = fps
         self.panel = panel
+        # 常驻标注只在游戏是前台窗口时显示。否则游戏最小化/被浏览器盖住时，
+        # 置顶覆盖层会把上一帧的框画在桌面上——用户看到的就是"框一直保留"。
+        self.guard_focus = guard_focus
+        self._shown = False
         self.hwnd_game = 0
         self.hwnd = 0
         self.w = 0
@@ -544,6 +579,9 @@ class Overlay:
         self._cache_key = None
         self._cache_at = 0.0
         self._cache_state = None
+        self._boot = None
+        self._cov_data = None
+        self._cov_at = 0.0
         # 框要"一直显示"：解析失败/文件半写/世界暂停时都拿最后一帧有效状态兜住。
         # _state_ok 记录这一帧读到的是新鲜数据还是兜底的旧数据，顶栏据此提示。
         self._last_good = None
@@ -561,6 +599,9 @@ class Overlay:
         # 策略层（任务/迷雾）比实体框重得多，按 TTL 缓存，不每帧重算
         self._fog = None
         self._fog_at = 0.0
+        self._coast = None
+        self._coast_at = 0.0
+        self._pens: dict[tuple, object] = {}
         self._strat = None
         self._strat_key = None
         self._strat_at = 0.0
@@ -599,6 +640,7 @@ class Overlay:
             raise ctypes.WinError(ctypes.get_last_error())
         # 不进任务栏、不被 Alt+Tab 选中（TOOLWINDOW + 无人父窗已够，这里再兜一次）
         u32.ShowWindow(self.hwnd, 8)  # SW_SHOWNA：显示但不激活
+        self._shown = True
 
     def _ensure_surface(self, w: int, h: int):
         if self._surface is not None and w == self.w and h == self.h:
@@ -643,6 +685,19 @@ class Overlay:
         self._surface[y1:y2, x1:x2, 0] = rgb[2]
         self._surface[y1:y2, x1:x2, 1] = rgb[1]
         self._surface[y1:y2, x1:x2, 2] = rgb[0]
+
+    def _line(self, x1, y1, x2, y2, rgb, thick=2):
+        """GDI 直线。坐标是窗口像素（y 向下），越界由 DC 自动裁剪。"""
+        key = (rgb, int(thick))
+        pen = self._pens.get(key)
+        if pen is None:
+            pen = g32.CreatePen(0, int(thick),
+                                rgb[2] << 16 | rgb[1] << 8 | rgb[0])
+            self._pens[key] = pen
+        old = g32.SelectObject(self._mem_dc, pen)
+        g32.MoveToEx(self._mem_dc, int(x1), int(y1), None)
+        g32.LineTo(self._mem_dc, int(x2), int(y2))
+        g32.SelectObject(self._mem_dc, old)
 
     def _label_spot(self, x1, y1, x2, y2, tw, th, placed, w, h):
         """给标签找个没被占的位置：先框上，再框下，再框右侧，最后往上错开。
@@ -730,7 +785,7 @@ class Overlay:
 
     # ── 数据 ──
     def read_state(self) -> dict | None:
-        """读 state.json。0.05 秒内不重复解析（mod 0.25~0.4s 才写一次）。
+        """读 state.json。20ms 内不重复解析（0.05s 档时每帧都能拿到新帧）。
 
         关键：mod 用 "w" 模式整文件重写，写一半被读到就是坏 JSON。以前这里
         直接 return None，那一帧就整屏空框——看起来正是"框被清理掉了"。
@@ -738,7 +793,7 @@ class Overlay:
         顶栏会标"沿用旧帧"，框一个都不会掉。
         """
         now = time.time()
-        if self._cache_state is not None and now - self._cache_at < 0.05:
+        if self._cache_state is not None and now - self._cache_at < 0.02:
             return self._cache_state
         try:
             mt = os.path.getmtime(STATE)
@@ -767,10 +822,39 @@ class Overlay:
         if st is None:
             # 三次都没读到完整 JSON → 保留上一帧，绝不清屏
             return self._stale(f"解析失败：{last_exc.__class__.__name__}")
+        boot = st.get("boot")
+        if self._boot is not None and boot != self._boot:
+            self._reset_world_view()
+        self._boot = boot
         self._cache_key, self._cache_at, self._cache_state = mt, now, st
         self._last_good, self._last_good_at = st, now
         self._state_ok, self._state_why = True, ""
         return st
+
+    def _reset_world_view(self) -> None:
+        """换世界（boot 变了）时清掉上一局的渲染/雾图/海岸/策略缓存。
+
+        不清的话：新世界刚起、mod 还没写第一帧时，overlay 会继续拿旧
+        state 的实体表画框，看起来就是"上一局的框一直保留"。
+        """
+        self._cache_state = None
+        self._cache_key = None
+        self._cache_at = 0.0
+        self._last_good = None
+        self._last_good_at = 0.0
+        self._state_ok = True
+        self._state_why = ""
+        self._fog = None
+        self._fog_at = 0.0
+        self._coast = None
+        self._coast_at = 0.0
+        self._strat = None
+        self._strat_key = None
+        self._strat_at = 0.0
+        self._px = None
+        self._pz = None
+        self._dead = False
+        self._world_note = ""
 
     def _stale(self, why: str):
         """拿不到新数据时的兜底：返回最后一帧有效状态。"""
@@ -819,6 +903,12 @@ class Overlay:
         # 屏外贴边条要用它把 mod 像素换成窗口像素
         self._gw, self._gh = gw, gh
         self._track_world(st)
+        stale = age > STALE_HOLD
+        if self._dead or stale:
+            # 死亡屏/主菜单/游戏重启/暂停太久：旧框不能再挂在画面上。
+            ents = []
+            if not self._dead and not self._world_note:
+                self._world_note = f"state.json 已 {age:.0f}s 未更新（等新世界/已暂停）"
 
         # 游戏分辨率 → 窗口像素的比例。两者不等时（游戏按 1280 渲染、
         # 窗口是 1920 物理像素）不缩放的话所有框都会错位。
@@ -890,7 +980,7 @@ class Overlay:
 
         # 玩家：屏幕中心那个点。给个十字，方便判断"框离我多远"。
         ps = view.get("player_screen") or {}
-        if ps.get("x") and ps.get("y"):
+        if not (self._dead or stale) and ps.get("x") and ps.get("y"):
             cx, cy = ps["x"] * sx, h - ps["y"] * sy
             self._fill(cx - 10, cy - 1, cx + 10, cy + 2, C_PLAYER)
             self._fill(cx - 1, cy - 10, cx + 2, cy + 10, C_PLAYER)
@@ -899,8 +989,9 @@ class Overlay:
         self._header(st, age, now_fps, on, off, gw, gh, w, h)
 
         # 策略层：任务点和迷雾边界，屏内画菱形，屏外写进面板指方向
-        perc = self._perceive(st, w, h)
+        perc = None if (self._dead or stale) else self._perceive(st, w, h)
         if perc:
+            self._draw_coast(perc, w, h, gh, sx, sy)
             self._draw_goals(perc, w, h, gw, gh, sx, sy)
         if self.panel:
             self._panel(on, off, perc)
@@ -930,15 +1021,63 @@ class Overlay:
                 pass
             self._fog_at = now
 
-        key = (st.get("ts"), getattr(self._fog, "mtime", None), w, h)
+        # coast.json 是 mod 5Hz 写的局部细网格，按自己的 TTL 读
+        if self._coast is None and Coast is not None:
+            try:
+                self._coast = Coast(EXCHANGE)
+            except Exception:
+                self._coast = None
+        if self._coast is not None and (now - self._coast_at) >= 0.2:
+            try:
+                self._coast.load()
+            except Exception:
+                pass
+            self._coast_at = now
+
+        # 新世界 boot 之后的雾图/海岸才算数。上一局的文件还在盘上时，
+        # mtime 会早于新 boot；直接拒绝，等 mod 写出新数据。
+        boot = float(st.get("boot") or 0)
+        tol = 2.0
+        fog_fresh = bool(
+            self._fog is not None and self._fog.ok
+            and (not boot or getattr(self._fog, "mtime", 0.0) >= boot - tol))
+        coast_fresh = bool(
+            self._coast is not None and self._coast.ok and self._coast.usable(now)
+            and (not boot or getattr(self._coast, "mtime", 0.0) >= boot - tol))
+
+        key = (st.get("ts"), boot, getattr(self._fog, "mtime", None),
+               getattr(self._coast, "mtime", None), w, h)
         if (self._strat is not None and self._strat_key == key
                 and (now - self._strat_at) < self.STRAT_TTL):
             return self._strat
 
+        fog_reason = getattr(self._fog, "reason", "") if self._fog else "未启用"
+        if self._fog is not None and self._fog.ok and not fog_fresh:
+            fog_reason = "上一局的雾图（boot 不匹配）"
+        coast_reason = getattr(self._coast, "reason", "") if self._coast else "未启用"
+        if self._coast is not None and self._coast.ok and not coast_fresh:
+            coast_reason = "上一局的海岸（boot 不匹配）"
         perc = {"sm": None, "tasks": [], "primary": None, "note": "",
                 "frontier": None, "fstats": None,
-                "fog_ok": bool(self._fog is not None and self._fog.ok),
-                "fog_reason": getattr(self._fog, "reason", "") if self._fog else "未启用"}
+                "fog_ok": fog_fresh, "fog_reason": fog_reason,
+                "coast_ok": coast_fresh, "coast_reason": coast_reason,
+                "coast_stats": None, "coast_segments": [], "coast_loops": [],
+                "coast_near": None, "far_sea": None, "coast_hint": "",
+                "coverage": None}
+
+        # 覆盖地图：coast_mission 写的 visited/target；只认本局的 boot
+        if now - self._cov_at >= 0.5:
+            try:
+                with open(COVERAGE, encoding="utf-8") as fp:
+                    d = json.load(fp)
+                if int(d.get("boot") or 0) == int(st.get("boot") or 0):
+                    self._cov_data = d
+                else:
+                    self._cov_data = None
+            except Exception:
+                self._cov_data = None
+            self._cov_at = now
+        perc["coverage"] = self._cov_data
 
         ents = st.get("entities") or []
         view = st.get("view") or {}
@@ -949,7 +1088,7 @@ class Overlay:
                 perc["note"] = f"投影拟合失败：{exc}"
 
         try:
-            strat = G.compute(st, self._fog)
+            strat = G.compute(st, self._fog if fog_fresh else None)
             perc["tasks"] = strat.get("tasks") or []
             perc["primary"] = strat.get("primary")
             if not perc["note"]:
@@ -958,11 +1097,28 @@ class Overlay:
             perc["note"] = f"策略层出错：{exc}"
 
         p = st.get("player") or {}
-        if perc["fog_ok"]:
+        if fog_fresh:
             try:
                 perc["fstats"] = self._fog.stats()
                 perc["frontier"] = self._fog.nearest_frontier(
                     float(p.get("x") or 0.0), float(p.get("z") or 0.0))
+            except Exception:
+                pass
+
+        px = float(p.get("x") or 0.0)
+        pz = float(p.get("z") or 0.0)
+        if coast_fresh:
+            try:
+                perc["coast_stats"] = self._coast.stats()
+                perc["coast_segments"] = self._coast.segments()
+                perc["coast_loops"] = self._coast.smoothed_contours(2)
+                perc["coast_near"] = self._coast.nearest_sea(px, pz)
+            except Exception as exc:  # noqa: BLE001
+                perc["coast_reason"] = f"海岸几何失败：{exc}"
+        if fog_fresh:
+            try:
+                # 全图粗地形：玩家还在内陆时也能指出海的方向
+                perc["far_sea"] = self._fog.nearest_sea(px, pz)
             except Exception:
                 pass
 
@@ -997,6 +1153,46 @@ class Overlay:
         self._fill(lx - 2, ly - 1, lx + tw + 4, ly + th + 1, C_LABEL_BG)
         self._text(txt, lx, ly, col, small=True)
         return True
+
+    def _draw_coast(self, perc, w, h, gh, sx, sy):
+        """把海岸线段投到屏幕。画面内的画线，最近的"海"给菱形/贴边方向。"""
+        perc["coast_hint"] = ""
+        sm = perc.get("sm")
+        if sm is None or not sm.ok:
+            return
+
+        def win(x, z):
+            p = sm.project(float(x), float(z))
+            if p is None:
+                return None
+            return p[0] * sx, (gh - p[1]) * sy
+
+        for loop in (perc.get("coast_loops") or []):
+            for i in range(len(loop) - 1):
+                (x1, z1), (x2, z2) = loop[i], loop[i + 1]
+                p1 = win(x1, z1)
+                p2 = win(x2, z2)
+                if p1 is None or p2 is None:
+                    continue
+                ax, ay = p1
+                bx, by = p2
+                if (max(ax, bx) < 0 or min(ax, bx) > w
+                        or max(ay, by) < 0 or min(ay, by) > h):
+                    continue
+                self._line(ax, ay, bx, by, C_COAST_DARK, 5)
+                self._line(ax, ay, bx, by, C_COAST, 2)
+
+        near = perc.get("coast_near") or perc.get("far_sea")
+        if near is not None:
+            p = win(near[0], near[1])
+            if p is not None:
+                px, py = p
+                if 0 <= px <= w and 0 <= py <= h:
+                    self._point_marker(px, py, w, h, C_COAST,
+                                       f"海 {near[2]:.0f}格")
+                    perc["coast_hint"] = "画面内"
+                else:
+                    perc["coast_hint"] = edge_hint(px, py, w, h)
 
     def _draw_goals(self, perc, w, h, gw, gh, sx, sy):
         """任务点/迷雾边界投到屏幕上：画面内的画菱形，画面外的只记方向。
@@ -1148,11 +1344,40 @@ class Overlay:
             if fr:
                 rows.append((f"最近边界 {fr[2]:.0f}格 {perc.get('fog_hint', '')}",
                              C_FOG_FRONTIER))
+            cov = perc.get("coverage")
+            if cov:
+                rows.append((f"覆盖 {cov.get('pct', 0):.1f}% · 未走 "
+                             f"{cov.get('unvisited', 0)} 格", C_HEAD_TX))
             y = self._block(x0, y, pw, "迷雾", rows, C_FOG_FRONTIER) + 6
         else:
             y = self._block(x0, y, pw, "迷雾",
                             [(self._clip(f"不可用：{perc.get('fog_reason') or '?'}", inner),
                               C_WARN)], C_FOG_FRONTIER) + 6
+
+        # ④.5 海岸线：本地细网格 + 全图粗地形的最近海方向
+        loops = perc.get("coast_loops") or []
+        cs = perc.get("coast_stats") or {}
+        near = perc.get("coast_near") or perc.get("far_sea")
+        if perc.get("coast_ok") or near is not None:
+            rows = []
+            nseg = sum(max(0, len(p) - 1) for p in loops)
+            if loops:
+                rows.append((f"海 {cs.get('sea', 0)} 格 · 未知 {cs.get('unknown', 0)} 格",
+                             C_HEAD_TX))
+                rows.append((f"海岸线 {nseg} 段（平滑）", C_COAST))
+            else:
+                rows.append((f"本地 ±16 格内还没有海（海 {cs.get('sea', 0)} 格）",
+                             C_HEAD_DIM))
+            if near is not None:
+                rows.append((f"最近海 {near[2]:.0f}格 {perc.get('coast_hint', '')}",
+                             C_COAST))
+            else:
+                rows.append(("全图地形还在补全…", C_HEAD_DIM))
+            y = self._block(x0, y, pw, "海岸线", rows, C_COAST) + 6
+        else:
+            y = self._block(x0, y, pw, "海岸线",
+                            [(self._clip(f"不可用：{perc.get('coast_reason') or '?'}", inner),
+                              C_WARN)], C_COAST) + 6
 
         # ⑤ 屏外目标：远处的东西不在框里，但方向得给出来
         rows = sorted(off, key=lambda e: e.get("dist", 999))[:8]
@@ -1257,6 +1482,21 @@ class Overlay:
                     continue
                 lost_at = 0.0
                 last_pos = (x, y)
+                # 游戏在后台/最小化时隐藏覆盖层：topmost 的框不能挂在浏览器上。
+                # 但操作台自己的窗口在前台时要保留——点「开始 AI」焦点在面板上，
+                # 不能因此把框藏掉。
+                if (self.guard_focus
+                        and u32.GetForegroundWindow() != self.hwnd_game
+                        and not _is_tool_window(u32.GetForegroundWindow())):
+                    if self._shown:
+                        u32.ShowWindow(self.hwnd, 0)   # SW_HIDE
+                        self._shown = False
+                    self._pump()
+                    time.sleep(0.15)
+                    continue
+                if not self._shown:
+                    u32.ShowWindow(self.hwnd, 8)       # SW_SHOWNA
+                    self._shown = True
                 r = wt.RECT()
                 u32.GetClientRect(self.hwnd_game, ctypes.byref(r))
                 cw, ch = r.right, r.bottom     # DPI aware → 物理像素
@@ -1271,6 +1511,20 @@ class Overlay:
                 age = 9e9
                 if self._last_good is not None:
                     age = time.time() - self._last_good_at
+                # 死亡 / 主菜单 / 暂停太久：整层隐藏，别让上一帧的框和面板
+                # 挂在死亡屏或桌面上。新世界第一帧到了会自动再显示。
+                _p = (st or {}).get("player") or {}
+                _dead = bool(st) and float(_p.get("health") or 0) <= 0
+                if _dead or age > STALE_HOLD:
+                    if self._shown:
+                        u32.ShowWindow(self.hwnd, 0)   # SW_HIDE
+                        self._shown = False
+                    self._pump()
+                    time.sleep(0.1)
+                    continue
+                if not self._shown:
+                    u32.ShowWindow(self.hwnd, 8)       # SW_SHOWNA
+                    self._shown = True
                 self.render(st, age)
                 self._commit(x, y)
                 self._pump()
@@ -1417,7 +1671,8 @@ def main(argv=None):
     if a.focus:
         focus_game()
     set_sampling(None if a.no_sample else a.sample)
-    ov = Overlay(fps=a.fps, panel=not a.no_panel)
+    ov = Overlay(fps=a.fps, panel=not a.no_panel,
+                 guard_focus=(a.frames == 0 and a.shot is None))
     try:
         return ov.run(frames=a.frames, shot=a.shot,
                       shot_every=a.burst, shot_dir=a.burst_dir)

@@ -290,6 +290,30 @@ class Fog:
     def is_sea(self, gx: int, gz: int) -> bool:
         return self.terrain(gx, gz) == 1
 
+    def nearest_sea(self, px: float, pz: float,
+                    explored_only: bool = False) -> tuple[float, float, float] | None:
+        """最近的已知海 cell 中心（世界坐标 / 距离）。粗定位海岸用。
+
+        explored_only=False 时用全图 ter（mod 会后台补全粗地形），
+        所以玩家还在内陆也能给出"海在哪个方向"；它不参与可走性判定。
+        """
+        best = None
+        best_d2 = None
+        for gz in range(self.gh):
+            tr = self.ter[gz]
+            rr = self.rev[gz]
+            for gx, ch in enumerate(tr):
+                if ch != "1":
+                    continue
+                if explored_only and rr[gx] != "1":
+                    continue
+                wx, wz = self.cell_to_world(gx, gz)
+                d2 = (wx - px) ** 2 + (wz - pz) ** 2
+                if best_d2 is None or d2 < best_d2:
+                    best_d2 = d2
+                    best = (wx, wz, math.sqrt(d2))
+        return best
+
     def is_frontier(self, gx: int, gz: int) -> bool:
         """已探陆地，且 4 邻域里有**未探明**的 cell。
 
@@ -352,24 +376,32 @@ class Fog:
         gz, gx = divmod(i, self.gw)
         return self.is_frontier(gx, gz)
 
+    def _known_land_idx(self, i: int) -> bool:
+        """已知陆地（ter=='0'），不要求已探明。用于离岸深度的全图扩散。"""
+        gz, gx = divmod(i, self.gw)
+        return self.ter[gz][gx] == "0"
+
     def _dist_from_sea(self) -> list[int]:
-        """多源 BFS：源 = 所有**已探海** cell，只穿过已探陆地扩散。
+        """多源 BFS：源 = 所有**已知海** cell，只穿过已知陆地扩散。
 
         得到的 `dist` 就是「这块陆地离海岸有多深」，契约第 4 节第 1 步。
         为什么从海出发而不是从陆地出发：海格天然是源（距离 0），陆地格被
         海包围时深度自然递增，不需要先找「哪块靠海」。
-        没连到任何已知海的陆地（开局在内陆、或图上还没发现海）保持 INF——
-        它们排在环序最后，等价于「最后再说的内陆」。
+
+        ★ 2026-11-27 海岸识别之后：源不再要求 `rev=='1'`。mod 会后台补全
+        全图 8-tile 粗地形（ter），所以整座岛的离岸深度都能算出来，探索
+        才能按 0 环海岸优先，而不是只有走到过的海边才算数。路径 BFS
+        （`_bfs_land`）仍然只走已探陆地，不会用未探地形抄近路。
+        没连到任何已知海的陆地（地形未知/孤立）保持 INF——排在最后。
         """
         gw, gh = self.gw, self.gh
         dist = [INF] * (gw * gh)
         q: deque[int] = deque()
         for gz in range(gh):
-            rr = self.rev[gz]
             tr = self.ter[gz]
             base = gz * gw
             for gx in range(gw):
-                if rr[gx] == "1" and tr[gx] == "1":
+                if tr[gx] == "1":
                     dist[base + gx] = 0
                     q.append(base + gx)
         while q:
@@ -378,22 +410,22 @@ class Fog:
             gz, gx = divmod(i, gw)
             if gx + 1 < gw:
                 j = i + 1
-                if dist[j] >= INF and self._walkable_idx(j):
+                if dist[j] >= INF and self._known_land_idx(j):
                     dist[j] = nd
                     q.append(j)
             if gx > 0:
                 j = i - 1
-                if dist[j] >= INF and self._walkable_idx(j):
+                if dist[j] >= INF and self._known_land_idx(j):
                     dist[j] = nd
                     q.append(j)
             if gz + 1 < gh:
                 j = i + gw
-                if dist[j] >= INF and self._walkable_idx(j):
+                if dist[j] >= INF and self._known_land_idx(j):
                     dist[j] = nd
                     q.append(j)
             if gz > 0:
                 j = i - gw
-                if dist[j] >= INF and self._walkable_idx(j):
+                if dist[j] >= INF and self._known_land_idx(j):
                     dist[j] = nd
                     q.append(j)
         return dist

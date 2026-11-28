@@ -167,6 +167,8 @@ local sample_count = 0
 -- 这里先声明成 nil：sample_state 在它之前定义，靠这个 local 的 upvalue
 -- 拿到后面赋值的真函数。写成 local function 会解析成全局，运行期 nil。
 local fog_step = nil
+-- 海岸线识别（真函数定义在"海岸线识别"一节）。sample_state 先声明后调用。
+local coast_step = nil
 
 ---------------------------------------------------------------------------
 -- 基础工具
@@ -815,6 +817,9 @@ local function sample_state()
     if fog_step ~= nil then
         safe(fog_step, nil)
     end
+    if coast_step ~= nil then
+        safe(coast_step, nil)
+    end
 
     local hp = safe(function() return player.components.health.currenthealth end, nil)
     local hp_max = safe(function() return player.components.health.maxhealth end, nil)
@@ -1277,6 +1282,7 @@ local TILE_SIZE = 4
 local FOG_CELL = 8            -- 每 cell 的 tile 数
 local FOG_REVEAL_TILES = 8    -- 揭示半径（tile）= 32 世界单位
 local FOG_TERRAIN_BUDGET = 256 -- 单 tick 最多几次 GetTileAtPoint（护帧率）
+local FOG_FILL_BUDGET = 128   -- 全图粗地形补全预算（一次性，约 16 tick 扫完 44×44）
 local FOG_SCAN_BUDGET = 256   -- 单 tick 最多几次 TileVisited 扫掠
 local FOG_TV_MAX_PASSES = 3   -- 全图最多扫几遍就停（防永久后台开销）
 local FOG_WRITE_EVERY = 5     -- 每几个采样 tick 写一次 fog.json（0.4s×5=2s）
@@ -1366,6 +1372,8 @@ local function fog_alloc(map)
         dead = 0,               -- 放弃的格数（GetTileAtPoint 多次查不到）
         rev_count = 0,
         ticks = 0,
+        fill_cursor = 1,         -- 全图粗地形补全游标（只写 ter，绝不写 rev）
+        fill_done = false,
         tv_cursor = 1, tv_passes = 0,
         src = "self",
         tv_call = nil,          -- 探测成功才赋成 function(gx,gz)->bool
@@ -1482,6 +1490,33 @@ local function fog_pump_terrain(f)
         end
     end
     f.queue = rest
+    return n
+end
+
+-- 全图粗地形补全：识别海岸线需要先知道"海在哪"，只靠玩家揭示圈太慢。
+-- 只写 ter、不写 rev —— 已探位图仍然只由玩家真实视野决定，分类判据不变。
+-- 单 tick 有预算，扫完即停；世界切换时 fog_alloc 重建，自动重扫。
+local function fog_fill_terrain(f)
+    if f.fill_done then return 0 end
+    local total = f.gw * f.gh
+    local n = 0
+    while n < FOG_FILL_BUDGET and f.fill_cursor <= total do
+        local i = f.fill_cursor
+        f.fill_cursor = i + 1
+        if f.ter[i] == "2" then
+            local gx = (i - 1) % f.gw
+            local gz = math.floor((i - 1) / f.gw)
+            if fog_cell_in_bounds(f, gx, gz) then
+                local wx, wz = fog_world_of_cell(f, gx, gz)
+                local tile = fog_tile_at(f.map, wx, wz)
+                n = n + 1
+                if tile ~= nil then
+                    f.ter[i] = (tile == f.imp) and "1" or "0"
+                end
+            end
+        end
+    end
+    if f.fill_cursor > total then f.fill_done = true end
     return n
 end
 
@@ -1751,10 +1786,160 @@ fog_step = function()
     fog_reveal(f, px, pz)
     fog_sweep_visited(f)
     fog_pump_terrain(f)
+    fog_fill_terrain(f)
 
     -- 第一次立刻出文件，之后每 FOG_WRITE_EVERY 个 tick 一次。
     if f.ticks == 1 or (f.ticks % FOG_WRITE_EVERY) == 0 then
         fog_write(f, px, pz)
+    end
+end
+
+---------------------------------------------------------------------------
+-- 海岸线识别：玩家周围 ±COAST_R tile 的 1-tile 地形细网格
+--
+-- 为什么不复用 fog 的 8-tile cell：8 tile = 32 世界单位，投到屏幕上是一块
+-- 半屏大的方块，画不出海岸线。fog 的全图粗地形只负责回答"海在哪个方向"；
+-- 这里单独维护一个局部细网格，只认玩家附近，每移动一格增量补齐。
+--
+-- 判据只用引擎地形（只读）：GetTileAtPoint 取 tile，IsWater 判海，
+-- 拿不到 IsWater 时退回 GROUND.IMPASSABLE。绝不改任何世界状态。
+-- mask: '0'=陆地，'1'=海，'2'=未知/地图外。
+---------------------------------------------------------------------------
+local COAST_R = 16                 -- 半径（tile）：33×33，覆盖画面外一圈
+local COAST_D = COAST_R * 2 + 1
+local COAST_BUDGET = 256           -- 单 tick GetTileAtPoint 次数
+local COAST_WRITE_EVERY = 3        -- 每 3 个采样 tick 写一次（约 5Hz）
+local COAST_PATH = EXCHANGE .. "coast.json"
+
+local coast_state = nil
+local coast_ticks = 0
+
+local function coast_is_sea(map, tile, imp)
+    -- 先判引擎的 IMPASSABLE：这版单机（森林）的海就是 GROUND.IMPASSABLE，
+    -- 而 IsWater 对这类 tile 返回 false。反过来先问 IsWater 会把整片海判成陆地。
+    if tile == imp then return true end
+    local w = safe(function() return map:IsWater(tile) end, nil)
+    return w == true
+end
+
+local function coast_new(map, w, h, ptx, ptz)
+    local ox, oz = ptx - COAST_R, ptz - COAST_R
+    local c = {
+        map = map, w = w, h = h,
+        gw = COAST_D, gh = COAST_D, ox = ox, oz = oz,
+        mask = {}, queue = {}, qi = 1, ticks = 0, imp = 1,
+    }
+    local ground = gv("GROUND")
+    c.imp = (ground ~= nil and ground.IMPASSABLE ~= nil) and ground.IMPASSABLE or 1
+    for i = 1, COAST_D * COAST_D do c.mask[i] = "2" end
+    for gz = 0, COAST_D - 1 do
+        for gx = 0, COAST_D - 1 do
+            local tx, tz = ox + gx, oz + gz
+            if tx >= 0 and tx < w and tz >= 0 and tz < h then
+                c.queue[#c.queue + 1] = gz * COAST_D + gx + 1
+            end
+        end
+    end
+    return c
+end
+
+-- 窗口平移：把旧 mask 的重叠部分搬过来，只为新露出的格子排队。
+-- 玩家每移动 1 tile 只新增约 2×33 个格子，预算 256 足够一 tick 补完。
+local function coast_shift(c, ptx, ptz)
+    local ox, oz = ptx - COAST_R, ptz - COAST_R
+    if c.ox == ox and c.oz == oz then return end
+    local old, old_ox, old_oz = c.mask, c.ox, c.oz
+    local mask, queue = {}, {}
+    for gz = 0, c.gh - 1 do
+        for gx = 0, c.gw - 1 do
+            local i = gz * c.gw + gx + 1
+            local pgx = ox + gx - old_ox
+            local pgz = oz + gz - old_oz
+            local v = "2"
+            if pgx >= 0 and pgx < c.gw and pgz >= 0 and pgz < c.gh then
+                v = old[pgz * c.gw + pgx + 1] or "2"
+            end
+            mask[i] = v
+            local tx, tz = ox + gx, oz + gz
+            if v == "2" and tx >= 0 and tx < c.w and tz >= 0 and tz < c.h then
+                queue[#queue + 1] = i
+            end
+        end
+    end
+    c.mask, c.ox, c.oz, c.queue, c.qi = mask, ox, oz, queue, 1
+end
+
+local function coast_pump(c)
+    local n = 0
+    while n < COAST_BUDGET and c.qi <= #c.queue do
+        local i = c.queue[c.qi]
+        c.qi = c.qi + 1
+        local gx = (i - 1) % c.gw
+        local gz = math.floor((i - 1) / c.gw)
+        local tx, tz = c.ox + gx, c.oz + gz
+        if tx >= 0 and tx < c.w and tz >= 0 and tz < c.h then
+            -- tile 中心的世界坐标；越界点已在 coast_new/coast_shift 排除
+            local wx = (tx + 0.5 - c.w / 2.0) * TILE_SIZE
+            local wz = (tz + 0.5 - c.h / 2.0) * TILE_SIZE
+            local tile = safe(function() return c.map:GetTileAtPoint(wx, 0, wz) end, nil)
+            n = n + 1
+            if tile ~= nil then
+                c.mask[i] = coast_is_sea(c.map, tile, c.imp) and "1" or "0"
+            else
+                c.mask[i] = "2"
+            end
+        end
+    end
+    return n
+end
+
+local function coast_write(c, px, pz, ptx, ptz)
+    local body = string.format(
+        '{"ok":true,"ver":1,"ts":%d,"boot":%d,"w":%d,"h":%d,'
+        .. '"ox":%d,"oz":%d,"gw":%d,"gh":%d,"px":%s,"pz":%s,"ptx":%d,"ptz":%d,'
+        .. '"mask":"%s"}',
+        os.time() or 0, tonumber(BOOT) or 0,
+        c.w, c.h, c.ox, c.oz, c.gw, c.gh,
+        num(px, 2), num(pz, 2), ptx, ptz,
+        table.concat(c.mask))
+    write_file(COAST_PATH, body)
+end
+
+coast_step = function()
+    local world = safe(function() return get_world() end, nil)
+    if world == nil then return end
+    local map = safe(function() return world.Map end, nil)
+    if map == nil then return end
+    if player == nil or not player:IsValid() then return end
+
+    local w, h = fog_map_size(map)
+    if w == nil or h == nil then return end
+
+    local p = player_pos()
+    local px, pz = p[1], p[3]
+    local ptx = math.floor(px / TILE_SIZE + w / 2.0)
+    local ptz = math.floor(pz / TILE_SIZE + h / 2.0)
+
+    local c = coast_state
+    if c ~= nil and (c.map ~= map or c.w ~= w or c.h ~= h) then
+        c = nil
+        coast_state = nil
+    end
+    if c == nil then
+        c = coast_new(map, w, h, ptx, ptz)
+        coast_state = c
+        coast_ticks = 0
+    else
+        coast_shift(c, ptx, ptz)
+    end
+
+    coast_pump(c)
+    c.ticks = c.ticks + 1
+    coast_ticks = coast_ticks + 1
+    local drained = (#c.queue > 0 and c.qi > #c.queue)
+    if coast_ticks >= COAST_WRITE_EVERY or drained then
+        coast_ticks = 0
+        coast_write(c, px, pz, ptx, ptz)
     end
 end
 

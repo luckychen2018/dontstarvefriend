@@ -1126,7 +1126,13 @@ def _route_ready(ctx: Ctx) -> bool:
         if now - ctx._fog_load_at >= 2.0:
             ctx._fog_load_at = now
             fog.load()
-    return fog.usable(now)
+    if not fog.usable(now):
+        return False
+    # 新世界 boot 之后的雾图才算数；上一局文件还在盘上时先等新数据。
+    boot = int(getattr(getattr(ctx, "world", None), "boot", 0) or 0)
+    if boot and float(getattr(fog, "mtime", 0.0) or 0.0) < boot - 2:
+        return False
+    return True
 
 
 def _route_next(ctx: Ctx, pos: tuple[float, float]) -> tuple[float, float] | None:
@@ -1843,8 +1849,20 @@ def explore(ctx: Ctx, legs: int = 3, leg_dist: float = 14.0) -> tuple[bool, str]
                 import events as _ev
                 _ev.emit("warn", where="fog.seek", err=f"{type(_e).__name__}: {_e}")
                 _fog_seek = None
+        _fog_ready = False
+        try:
+            _fog_ready = ctx.fog is not None and ctx.fog.usable(time.time())
+            boot = int(getattr(w, "boot", 0) or 0)
+            if (_fog_ready and boot
+                    and float(getattr(ctx.fog, "mtime", 0.0) or 0.0) < boot - 2):
+                _fog_ready = False      # 上一局的雾图，等新数据
+        except Exception:  # noqa: BLE001
+            pass
+        # 迷雾可用时，旧 coast_walk 不再抢方向：海岸线/已探/未探统一交给
+        # fog.plan_route（契约第 5 节）。旧定距巡线是"贴不紧、在已探区
+        # 打转"的来源；新规划器按全图已知海排 0 环海岸、只走已探陆地。
         _mstep = (_mode.MODE.step(w, leg_dist)
-                  if _phase in ("approach", "coast") else None)
+                  if _phase in ("approach", "coast") and not _fog_ready else None)
         if _fog_seek is not None:
             # 这一带已探完：朝最近的未探边界走，别再沿着旧海岸空转。
             tx, tz = _fog_seek[0], _fog_seek[1]

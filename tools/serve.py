@@ -23,6 +23,7 @@
   POST /api/game/launch                远程启动游戏（走 Steam 协议）
   POST /api/game/load?slot=1           远程加载指定存档槽进世界（不删档）
   POST /api/game/autoload?slot=1       设置冷启动自动载入（slot=0 关）
+  POST /api/console/restart            重启操作台面板（不杀游戏/AI/标注层）
 
 只用标准库，不引依赖；默认只绑 127.0.0.1，不对外网开放。
 """
@@ -359,8 +360,10 @@ class Handler(BaseHTTPRequestHandler):
         actions = {
             "/api/agent/start": "start_agent",
             "/api/agent/stop": "stop_agent",
+            "/api/coast/start": "start_coverage",
             "/api/game/close": "close_game",
             "/api/game/launch": "launch_game",
+            "/api/console/restart": "restart_self",
         }
         # 带参数的端点：load 要 slot、autoload 要 slot(0=关)。用 query 传。
         try:
@@ -399,7 +402,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"ok": True, "action": "overlay_toggle", "on": raw, "dispatched": True})
                 return
             if u.path == "/api/period":
-                # 识别周期：0.5 / 0.3 / 0.1 秒三档。面板 set_period 会同时下发
+                # 识别周期：0.5 / 0.3 / 0.1 / 0.05 秒。面板 set_period 会同时下发
                 # sample v=<秒> 并落盘 config/play.json。
                 if _controller is None:
                     self._json({"error": "面板未注册控制接口"}, 503)
@@ -410,8 +413,8 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError:
                     self._json({"error": f"sec 不是数字：{raw!r}"}, 400)
                     return
-                if sec not in (0.5, 0.3, 0.1):
-                    self._json({"error": f"只支持 0.5 / 0.3 / 0.1，收到 {sec}"}, 400)
+                if sec not in (0.5, 0.3, 0.1, 0.05):
+                    self._json({"error": f"只支持 0.5 / 0.3 / 0.1 / 0.05，收到 {sec}"}, 400)
                     return
                 _controller.root.after(0, lambda: _controller.set_period(sec))
                 self._json({"ok": True, "action": "set_period", "sec": sec, "dispatched": True})

@@ -149,6 +149,10 @@ class Drive:
         self.focus: str | None = None
         self.done: set[str] = set()
         self.focus_ticks = 0
+        # 全图探索进度：读 fog.json 里“已知是陆地但 rev 还没探”的 cell 数。
+        # 海岸绕完一圈（mode=settled）不等于全图探完；还有存量就继续扫内圈。
+        self._fog = None
+        self._fog_at = 0.0
         # 补货任务（滞回 + 聚焦）：当前正在补哪样、已持续几轮、连续失败几次。
         # 一旦启动就一口气补到 RESTOCK_HIGH，中途不因"别的动作分更高"而
         # 被拆成碎片；补不到（连续失败）就及时放手，交给探索去找新资源。
@@ -395,13 +399,22 @@ class Drive:
                     if not _starving:
                         o.gain = min(o.gain, 0.30)
         elif _ph == "settled":
-            # 真机 00:20 误判"绕完一圈"后 explore 落到 fog 航点，出现
-            # 98 格一段的大跳，人瞬间被拽进内陆。探路完成后主任务应该
-            # 交回建家/科技/补货，别再让探图继续抢方向盘。
+            # 海岸一圈完成 ≠ 全图完成（用户 2026-11-27：沿着海岸线探索全图）。
+            # 只要还有“已知陆地但没探”的 cell，且是白天/不饿，就让 explore
+            # 继续用 fog 航点扫内圈。fog 规划器现在按全图已知海排环序
+            # （0 环海岸→内圈），不会像旧版那样 98 格大跳。
+            _unk_land = self._fog_unknown_land(w)
+            _can_sweep = (_unk_land is not None and _unk_land > 2
+                          and w.is_day and w.hunger >= 0.35
+                          and (w.fire() or w.equipped == "torch" or not w.is_night))
             for o in opts:
                 if o.skill == "explore":
-                    o.gain = min(o.gain, 0.10)
-                    o.cost += 1.0
+                    if _can_sweep:
+                        o.gain = max(o.gain, 1.15)
+                        o.cost = min(o.cost, 0.15)
+                    else:
+                        o.gain = min(o.gain, 0.10)
+                        o.cost += 1.0
 
         best = max(opts, key=lambda o: o.score)
         # 选中了多步目标 → 设为聚焦，下一轮起享受聚焦保护。
@@ -416,6 +429,47 @@ class Drive:
                   "cook", "hunt", "cook_and_eat"}
         _say = "" if best.skill in _quiet else self.p.line(best.skill, "")
         return self._guard(Plan(best.skill, dict(best.args), best.why, _say))
+
+    def _fog_unknown_land(self, w: World | None = None) -> int | None:
+        """已知陆地但 rev 还没探的 cell 数；None = 雾图不可用。
+
+        只数 `ter=='0'`（已知陆地），不把永远走不到的远海算进来——
+        否则“全图探完”永远达不到，AI 会一直往海里找边界。
+        新世界 boot 之后的雾图才算数，上一局的文件先当不可用。
+        """
+        import time as _time
+        now = _time.time()
+        if self._fog is None:
+            try:
+                from fog import Fog
+                from bridge import GAME_MOD_DIR
+                self._fog = Fog(GAME_MOD_DIR)
+            except Exception:
+                return None
+        if now - self._fog_at >= 1.0:
+            try:
+                self._fog.load()
+            except Exception:
+                pass
+            self._fog_at = now
+        if not getattr(self._fog, "ok", False):
+            return None
+        if w is not None:
+            boot = int(getattr(w, "boot", 0) or 0)
+            if (boot and float(getattr(self._fog, "mtime", 0.0) or 0.0)
+                    < boot - 2):
+                return None
+        try:
+            n = 0
+            for gz in range(self._fog.gh):
+                tr = self._fog.ter[gz]
+                rr = self._fog.rev[gz]
+                for gx, ch in enumerate(tr):
+                    if ch == "0" and rr[gx] == "0":
+                        n += 1
+            return n
+        except Exception:
+            return None
 
     def _options(self, w: World) -> list[Option]:
         out: list[Option] = []

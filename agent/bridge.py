@@ -153,7 +153,11 @@ class FileBridge:
 
     @staticmethod
     def _atomic_write(path: Path, text: str) -> None:
-        tmp = path.with_suffix(path.suffix + ".tmp")
+        # ★ 临时文件名必须每进程唯一：操作台、标注层、覆盖 mission 都可能
+        #   同时写 cmd.json；以前固定叫 cmd.json.tmp，两个写者撞上就是
+        #   PermissionError: cmd.json.tmp（真机 2026-11-28 切换覆盖任务时）。
+        #   唯一 tmp + os.replace 仍然保持原子性，mod 永远只看到完整文件。
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{time.time_ns()}.tmp")
         tmp.write_text(text, encoding="utf-8")
         # ★★ 重试 os.replace（用户 2026-11-07 14:05 真机铁证）：
         #   PermissionError: [WinError 5] 拒绝访问 cmd.json —— 游戏进程

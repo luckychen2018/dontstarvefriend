@@ -160,8 +160,10 @@ class Console:
         self.log_pos = 0
         self.ai_state = ""
         self.plan_key = ""
-        # 决策模式：drive = 状态驱动的效用制；llm = 模型选意图。热重启沿用同一个值。
-        self.agent_mode = "drive"
+        # 决策模式：coast = 覆盖式海岸 mission（L0/L1/L2，默认）；
+        # drive/llm 仍保留给旧内核对照。用户 2026-11-28：探路必须用
+        # CoverageMap + 持久 target，而不是旧 mode 的定距海岸巡线。
+        self.agent_mode = "coast"
         # 代码指纹：agent/*.py 一改就自动重启内核（不用我手动杀进程）
         self._code_sig = ""
         self._code_check_at = 0.0
@@ -472,6 +474,10 @@ class Console:
         tk.Button(head, text="设置", command=self.open_settings, fg=DIM, bg=PANEL,
                   activebackground=EDGE, activeforeground=FG, bd=0,
                   font=FONT_SMALL, cursor="hand2").pack(side="right", padx=(0, 6))
+        # 重启面板自己（不杀游戏/AI/标注层）。找不到启动批处理时点这里。
+        tk.Button(head, text="↻ 重启", command=self.restart_self, fg=DIM, bg=PANEL,
+                  activebackground=EDGE, activeforeground=FG, bd=0,
+                  font=FONT_SMALL, cursor="hand2").pack(side="right", padx=(0, 6))
 
         self.lbl_vitals = tk.Label(st, text="—", fg=FG, bg=PANEL,
                                    font=FONT_MONO, anchor="w")
@@ -513,6 +519,11 @@ class Console:
                                   fg="white", bg="#4a2020", activebackground=DANGER,
                                   bd=0, font=FONT_BOLD, cursor="hand2")
         self.btn_stop.pack(side="left", padx=(5, 0), ipady=5)
+        # 覆盖式探索：不和旧 drive 的 coast 定时巡线混用；target/visited 持久。
+        self.btn_coast = tk.Button(ctl, text="覆盖探索", command=self.start_coverage,
+                                   fg="#0d1117", bg=ACCENT, activebackground="#79c0ff",
+                                   bd=0, font=FONT_SMALL, cursor="hand2")
+        self.btn_coast.pack(side="left", padx=(5, 0), ipady=5)
 
         # ---- 启动游戏 ----
         # 放在这里是因为它属于"把 AI 跑起来"这条流程的第一步：
@@ -554,7 +565,7 @@ class Console:
         prow.pack(fill="x", pady=(3, 0))
         tk.Label(prow, text="识别周期", fg=DIM, bg=BG, font=FONT_SMALL).pack(side="left")
         self._period_btns: dict[float, tk.Button] = {}
-        for sec in (0.5, 0.3, 0.1):
+        for sec in (0.5, 0.3, 0.1, 0.05):
             b = tk.Button(prow, text=f"{sec:g}s",
                           command=lambda s=sec: self.set_period(s),
                           fg=DIM, bg=PANEL, activebackground=EDGE,
@@ -709,7 +720,7 @@ class Console:
             v = float(self.play_cfg().get("sample_period") or 0.5)
         except Exception:  # noqa: BLE001
             v = 0.5
-        return v if v in (0.5, 0.3, 0.1) else 0.5
+        return v if v in (0.5, 0.3, 0.1, 0.05) else 0.5
 
     def resample(self) -> None:
         """把当前周期重新发一遍。
@@ -721,7 +732,7 @@ class Console:
         self.log(f"已重发采样周期 {self.sample_period:g}s", "info")
 
     def set_period(self, sec: float, announce: bool = True) -> None:
-        """切换识别周期：0.5s / 0.3s / 0.1s。
+        """切换识别周期：0.5s / 0.3s / 0.1s / 0.05s。
 
         只发一次命令。mod 的 poll_command 挂在 0.5 秒的周期任务上，所以
         从发命令到生效最多晚半秒；之后 mod 自己按 DoPeriodicTask(sec) 写盘，
@@ -731,7 +742,7 @@ class Console:
             sec = float(sec)
         except Exception:  # noqa: BLE001
             return
-        if sec not in (0.5, 0.3, 0.1):
+        if sec not in (0.5, 0.3, 0.1, 0.05):
             return
         self.sample_period = sec
         # 写进 play.json：面板重启 / 覆盖层重启都不用再选一次
@@ -1169,6 +1180,23 @@ class Console:
         except OSError as e:
             self.log(f"写 autoload.txt 失败：{e}", "err")
 
+    def _clear_session_files(self) -> None:
+        """关游戏后清掉上一局的状态/地图交换文件。
+
+        state/fog/coast/mapapi 都是“一局”的数据，不是跨局知识；不删的话，
+        新游戏第一帧还没写出来时，overlay/AI 会读到上一局的框、雾图和海岸线。
+        autoload/cmd/ack/seq 不动——它们属于控制通道，不是世界数据。
+        """
+        for name in ("state.json", "fog.json", "coast.json",
+                     "mapapi.json", "death.json"):
+            try:
+                (GAME_MOD_DIR / name).unlink()
+            except FileNotFoundError:
+                pass
+            except OSError as e:  # noqa: BLE001
+                self.log(f"清理 {name} 失败：{e}", "warn")
+        self.log("已清理上一局的状态/雾图/海岸数据", "info")
+
     def close_game(self) -> None:
         """关掉游戏。就一件事，不做别的。"""
         if not self._game_running():
@@ -1185,6 +1213,7 @@ class Console:
         except Exception as e:  # noqa: BLE001
             self.log(f"关闭失败：{e}", "err")
             return
+        self._clear_session_files()
         self.log("已关闭游戏（存档由游戏自己保存）", "info")
 
     def clear_log(self) -> None:
@@ -1210,11 +1239,67 @@ class Console:
             self._ov_stop_requested = True
             if self.overlay_proc is not None and self.overlay_proc.poll() is None:
                 self.overlay_proc.terminate()
+            else:
+                # 面板重启后 overlay 是"外部进程"（只有 pid 文件），
+                # 关面板也得能收掉它，否则置顶穿透窗会留在桌面上。
+                pid = self._ov_pid
+                if pid is None:
+                    try:
+                        pid = int((ROOT / "logs" / "overlay.pid")
+                                  .read_text(encoding="utf-8").strip())
+                    except Exception:  # noqa: BLE001
+                        pid = 0
+                if pid and pid_alive(pid):
+                    threading.Thread(target=self._kill_pid_bg, args=(pid,),
+                                     daemon=True).start()
         except Exception:  # noqa: BLE001
             pass
         self.root.destroy()
 
-    # ------------------------------------------------------------------ 托管
+    def restart_self(self) -> None:
+        """重启操作台面板本身，但**不杀游戏 / AI / 标注层**。
+
+        做法：先拉一个 detached 的新面板进程，旧进程只关 HTTP / Tk 后退出。
+        新面板在 __main__ 里看到 PLAYSTARVE_RELAUNCH_AFTER，会先等旧 PID
+        退出（单实例互斥体和 8765 端口都是随进程释放的），再正常启动。
+        AI 内核和 overlay 有 kernel.pid / overlay.pid 登记，新面板会按
+        "外部进程"接管，不需要重启它们。
+        """
+        exe = sys.executable
+        if os.name == "nt" and not exe.lower().endswith("pythonw.exe"):
+            cand = Path(exe).with_name("pythonw.exe")
+            if cand.exists():
+                exe = str(cand)
+        env = dict(os.environ)
+        env["PLAYSTARVE_RELAUNCH_AFTER"] = str(os.getpid())
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUTF8"] = "1"
+        try:
+            log = open(ROOT / "logs" / "console_restart.log", "a", encoding="utf-8")
+            subprocess.Popen(
+                [exe, str(Path(__file__).resolve())],
+                cwd=str(ROOT), env=env, stdout=log, stderr=subprocess.STDOUT,
+                # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP：旧面板退出后
+                # 新面板继续跑，不跟父进程一起收走。
+                creationflags=0x00000008 | 0x00000200,
+                close_fds=True,
+            )
+        except Exception as e:  # noqa: BLE001
+            self.log(f"重启失败：{e}", "err")
+            return
+        self.log("操作台重启中…（AI / 标注层保持运行）", "info")
+        try:
+            if self.http_srv is not None:
+                self.http_srv.shutdown()
+                self.http_srv.server_close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            self.root.destroy()
+        except Exception:  # noqa: BLE001
+            pass
+        os._exit(0)
+
     def _external_kernel(self) -> int | None:
         """内核是不是已经被别人拉起来了（比如我从命令行直接启动）。
 
@@ -1241,8 +1326,63 @@ class Console:
             return None
         return pid
 
+    def _focus_game_window(self) -> None:
+        """点「开始 AI」后把游戏切回前台。
+
+        覆盖层只在游戏前台时显示；焦点留在 Tk 面板上会让框整层隐藏，
+        看起来就像"开始 AI 后标注没了"。这里只 SetForegroundWindow，
+        只有最小化才 SW_RESTORE，绝不改游戏窗口大小。
+        """
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            u = ctypes.windll.user32
+            found = []
+
+            @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            def cb(h, _l):
+                n = u.GetWindowTextLengthW(h)
+                if n > 0:
+                    b = ctypes.create_unicode_buffer(n + 1)
+                    u.GetWindowTextW(h, b, n + 1)
+                    t = b.value or ""
+                    if "Starve" in t and "PlayStarve" not in t:
+                        found.append(h)
+                return True
+
+            u.EnumWindows(cb, 0)
+            if not found:
+                return
+            h = found[0]
+            if u.IsIconic(h):
+                u.ShowWindow(h, 9)        # 仅从最小化恢复
+            u.SetForegroundWindow(h)
+            self.log("已把游戏切回前台（标注层恢复显示）", "info")
+        except Exception:  # noqa: BLE001
+            pass
+
+    def start_coverage(self) -> None:
+        """启动覆盖式海岸任务（L0/L1/L2），不再用旧 drive 的定距巡线。"""
+        self.agent_mode = "coast"
+        if ((self.proc is not None and self.proc.poll() is None)
+                or self._external_kernel()):
+            self.log("先停掉旧 AI，停稳后自动启动覆盖探索", "info")
+            self.stop_agent()
+            # stop_agent 会清 _pending_start；这里在它之后重新排队，
+            # _kill_kernels_bg 的 report() 停稳后会 start_agent。
+            self._pending_start = True
+            return
+        self.log("启动覆盖探索（CoverageMap + 持久 target）", "info")
+        self.start_agent()
+
     def start_agent(self) -> None:
         self.ai_stopped = False
+        # 先排一次切前台：即使 AI 已经在跑，用户点「开始」也应当看到标注层。
+        try:
+            self.root.after(350, self._focus_game_window)
+        except Exception:  # noqa: BLE001
+            pass
         # 停止/热重启还在后台跑时点「开始」：此刻 self.proc 还活着（或正被替换），
         # 走下面的判断会得到"AI 已经在跑了"并直接返回，随后后台把进程杀掉——
         # 想启动却被自己拦下，用户看到的就是「点开始没反应」。
@@ -1294,6 +1434,9 @@ class Console:
         except OSError:
             pass
         self.log_pos = 0
+        # 清掉 UI 里上一轮（可能是修复前）的旧失败日志，避免用户把历史
+        # 的 "✗ 半径15内没有..." 当成当前还在卡。
+        self.clear_log()
         self.lbl_plan.config(text="启动中…", fg=DIM)
         self.lbl_why.config(text="")
         self.lbl_say.config(text="")
@@ -1301,6 +1444,10 @@ class Console:
         self._spawn_kernel()
         if self.proc is not None:
             self.log(f"AI 已接管（pid {self.proc.pid}）", "ok")
+        try:
+            self.root.after(900, self._focus_game_window)
+        except Exception:  # noqa: BLE001
+            pass
 
     def _spawn_kernel(self) -> None:
         """拉起决策内核。启动、手动重启、代码热重启共用这一段。"""
@@ -1322,7 +1469,10 @@ class Console:
                 if cand.exists():
                     exe = str(cand)
             self.proc = subprocess.Popen(
-                [exe, str(ROOT / "agent" / "kernel.py"), "--agent", self.agent_mode],
+                ([exe, "-u", str(ROOT / "tools" / "coast_mission.py"),
+                  "--minutes", "240", "--legs", "1000", "--no-stop-ai", "--retry"]
+                 if self.agent_mode == "coast" else
+                 [exe, str(ROOT / "agent" / "kernel.py"), "--agent", self.agent_mode]),
                 cwd=str(ROOT),
                 stdout=out,
                 stderr=subprocess.STDOUT,
@@ -1730,6 +1880,20 @@ def _single_instance() -> bool:
 
 
 if __name__ == "__main__":
+    # 从「重启操作台」按钮拉起时：先等旧面板进程退出。单实例互斥体
+    # （Local\AIPlayStarveConsole）和 8765 端口都随旧进程释放，必须等。
+    _relaunch = os.environ.pop("PLAYSTARVE_RELAUNCH_AFTER", "")
+    if _relaunch:
+        try:
+            _old = int(_relaunch)
+        except ValueError:
+            _old = 0
+        if _old > 0:
+            for _ in range(150):        # 最多等 15 秒
+                if not pid_alive(_old):
+                    break
+                time.sleep(0.1)
+            time.sleep(0.2)             # 让互斥体/端口彻底释放
     if not _single_instance():
         sys.exit(0)
 

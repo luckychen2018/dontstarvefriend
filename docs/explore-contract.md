@@ -184,8 +184,10 @@ class Fog:
         返回沿"海岸环线"继续前进的**连续航点序列**，None = 已探无可探。
 
         算法（必须照这个实现，这是"不回头"的来源）：
-        1. `dist_from_sea`：对**已探陆地**做多源 BFS，源 = 所有已探海 cell
-           （4 连通）。得到一个 cell 离海岸有多深。
+        1. `dist_from_sea`：对**已知陆地**（ter=='0'）做多源 BFS，源 = 所有
+           **已知海** cell（ter=='1'，含 mod 后台补全的全图 8-tile 粗地形）。
+           这样整座岛的离岸深度都能算出来，探索优先 0 环海岸；**路径 BFS 仍然
+           只走已探陆地**，不会用未探地形抄近路。
         2. `ring(cell) = dist_from_sea // ring_width`。
         3. **frontier 集合** = 所有 `is_frontier()` 为真的 cell。
            每个 frontier 带上自己的 ring 号与 dist_from_sea。
